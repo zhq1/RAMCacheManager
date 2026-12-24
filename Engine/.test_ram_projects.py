@@ -533,7 +533,7 @@ class TestMediaAutoClean(unittest.TestCase):
 
 class TestUiAndWiringContracts(unittest.TestCase):
     def test_p10_widget_projects_click_open_and_rw(self):
-        swift = read("Scripts/ram_monitor.swift")
+        swift = read("Sources/App/RamMonitorCore.swift")
         for token in ("struct ProjectItem", "struct ProjectRow", "loadProjects()",
                       '"--projects"', "NSWorkspace.shared.open",
                       "func openProject", "项目分区（点击打开）",
@@ -974,8 +974,8 @@ class TestBackingAndAggregate(unittest.TestCase):
                            ("Engine/.ram_apps.py", "_record_backing"),
                            ("Engine/.ram_writeback.py", "_record_backing"),
                            ("Engine/.ram_learn.py", "_record_backing"),
-                           ("Scripts/ram_monitor.swift", "此内存盘 ⇄ 真实磁盘读写"),
-                           ("Scripts/ram_monitor.swift", "write_bytes")):
+                           ("Sources/App/RamMonitorCore.swift", "此内存盘 ⇄ 真实磁盘读写"),
+                           ("Sources/App/RamMonitorCore.swift", "write_bytes")):
             self.assertIn(token, read(rel), (rel, token))
 
 
