@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.wb.ram-shutdown-guard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/Scripts/ram_shutdown_guard</string>
+    <string>__REPO__</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Application Support/RAMCacheManager/logs/ram_writeback_shutdown.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Application Support/RAMCacheManager/logs/ram_writeback_shutdown.log</string>
+</dict>
+</plist>

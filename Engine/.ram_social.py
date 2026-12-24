@@ -1,0 +1,1588 @@
+#!/usr/bin/env python3
+"""微信 / QQ 容器内独立内存盘（参考 ramdisk-v46.command 级别1 媒体子集）。
+
+微信设计（2026-12-23 三次实测后收敛）：
+  1) 每个身份挂载独立 ram:// 设备到容器内 .wx_ramdisk，不共享 /Volumes/ChromeRAMCache；
+     单卷写满只影响该身份，不会导致其它微信/Chrome mmap 崩溃。
+  2) 无需 sudo：hdiutil attach -nomount + newfs_hfs + mount -t hfs -o noatime 到用户自有目录，
+     挂载后立即 chmod 777 并做写入校验（参考项目关键步骤）。
+  3) 仅纳管 msg/attach 与 msg/video（聊天图片/视频缓存），历史内容复制到内存盘 + 磁盘 backing，
+     30s + 关机强制回写；聊天图片/视频由 auto_clean_media 自动清理（30 天 TTL + 80% 高水位降到
+     65%，24h 内访问/写入保护），删除时同步删除 backing 副本避免回灌复活；cache（含 HttpResource
+     本地化资源）、business/xweb、temp、app_data/config、表情/头像/资源等全部保持磁盘真实目录。
+  4) 沿用参考项目两级黑名单、月份目录跳过、/msg/file 路径段跳过、父子去重与相对 symlink。
+  5) QQ 保留独立 896MiB 卷，图片/视频/表情/日志等目录按策略写入内存盘。
+  6) 回写策略（2026-12-23 起）：默认 manual——图片/视频仅写内存盘，
+     不再常态 30s 回写 SSD；仅关机/睡眠守护、手动 flush、rollback、rebalance、CRITICAL 退避时
+     强制回写（参数 force=True）。设 WB_SOCIAL_FLUSH_MODE=writeback 可回退旧行为。
+  7) 缓存/日志入内存盘（2026-12-24 起，“用完即删”）：除 media（msg/attach、msg/video、QQ
+     nt_data/Pic|Video|Emoji|avatar，复制历史 + backing）外，新增纳管可再生的垃圾缓存：
+       微信 per 身份 cache/<YYYY-MM>/{Sns,Message,Emoticon,WeAppIcon}（朋友圈/聊天预览/表情/
+     小程序图标，排除 HttpResource 本地化资源）、business/emoticon/{Persist,PersistStore,
+     ThumbStore}（排除 xweb/mmkv）、app_data/log（xlog，12h TTL）、app_data/radium/web/
+     profiles/*/Chromium 缓存（Cache/Code Cache/GPUCache/Dawn*Cache/Shared Dictionary；排除
+     IndexedDB/Local Storage/Cookies/Service Worker）；
+       QQ Partitions/{qq-browser-*,qqnt_*}/Chromium 缓存、nt_data/log、global/nt_data/
+     {Emoji,WeatherBgCache,PokeFace,Log}。
+     这类 cache/log 迁移时**直接丢弃历史内容、不写 backing、空盘起步**（不再占 SSD 与
+     backing）；仅写内存盘，关机也不回写；清理：cache 24h / log 12h TTL + 卷 >60% 高水位按
+     mtime 从旧到新删到 40%，daemon 每 30s 做高水位检查。应用运行中绝不改 symlink（历史
+     SIGBUS 风险），由 daemon 在应用退出后 60s 内自动迁移，或手动 social migrate。
+  8) 每日自动清理（daily-clean，daemon 每天首次循环执行）：内存盘图片/视频（30 天 TTL，
+     24h 访问/写入保护，>80% 高水位到 65%）+ 内存盘 cache/log + 残留真实磁盘可下载缓存
+     （7 天 TTL 兜底）。
+
+用法：.ram_social.py [--plan|--migrate|--rollback|--flush|--clean|--clean-media|--daily-clean|--daemon|--status]
+"""
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
+BACK_ROOT = os.environ.get("WB_SOCIAL_BACKING", os.path.join(RAM_HOME, "内存盘社交数据"))
+STATE = os.environ.get("WB_SOCIAL_STATE", os.path.join(RAM_HOME, "日志", "ram_social.state"))
+LOG = os.environ.get("WB_SOCIAL_LOG", os.path.join(RAM_HOME, "日志", "ram_social.log"))
+ARCHIVE_PARENT = os.environ.get("WB_SOCIAL_ARCHIVE", os.path.join(RAM_HOME, "归档"))
+MIN_BYTES = int(os.environ.get("WB_SOCIAL_MIN_BYTES", str(256 * 1024)))
+MAX_INTERVAL = int(os.environ.get("WB_SOCIAL_MAX_INTERVAL", "30"))
+TICK = int(os.environ.get("WB_SOCIAL_TICK", "5"))
+CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CLEAN_INTERVAL", "300"))
+MOUNT_NAME = ".wx_ramdisk"
+# 右调：ram:// 挂载即预占全部物理内存（实测 128MiB 卷挂载即消耗 ~135MiB），
+# 因此按实际占用 + 余量计算目标容量，避免 192MiB 卷只用 5MiB 也占满 192MiB。
+SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "64"))
+SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "32"))
+SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "35"))
+SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "32"))
+
+# 复用 .ram_apps.py 中已验证的白名单/两级黑名单/父子去重/相对路径计算
+_spec = importlib.util.spec_from_file_location("wb_ram_apps_lib", os.path.join(HERE, ".ram_apps.py"))
+_apps = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_apps)
+WX_LEVEL_EXTRA_SKIP = _apps.WX_LEVEL_EXTRA_SKIP
+WX_SKIP_DIRNAME = _apps.WX_SKIP_DIRNAME
+WX_CACHE_NAMES = _apps.WX_CACHE_NAMES
+WX_LEVEL_EXTRA_WHITELIST = _apps.WX_LEVEL_EXTRA_WHITELIST
+
+# 微信实测：wxid_*/cache 含 2026-12/HttpResource 等本地化资源缓存，迁至空内存盘会导致
+# 微信语言回退英文、图片无法自动下载；business/xweb 同样影响内嵌资源。
+# 当前仅纳管 msg/attach + msg/video（聊天图片/视频缓存），其余目录维持磁盘真实目录。
+WX_CACHE_ONLY_NAMES = frozenset((
+    "temp", "tmp", "inputtemp", "crashpad", "crashinfo",
+))
+WX_MEDIA_PREFIXES = ("msg/attach", "msg/video")
+WX_MEDIA_ONLY_NAMES = frozenset(("attach", "attachment", "video", "videos"))
+WX_FORBIDDEN_WECHAT_NAMES = frozenset((
+    "cache", "caches", "xweb", "httpresource", "weappicon", "opensdk",
+))
+WX_MEDIA_NAMES = frozenset((
+    "image", "images", "photo", "photos", "picture", "pictures", "video", "videos",
+    "audio", "media", "attach", "attachment", "avatar", "avator", "head_image",
+    "headimages", "emoticon", "sns", "profile", "ann", "resource", "resources",
+))
+# 内存盘 cache/log 清理：容量本位（用完即删）
+#   cache（朋友圈/公众号/QQ空间等可下载缓存）：24h TTL；log（xlog/QQ日志）：12h TTL；
+#   卷占用 >60% 时不等 TTL，立即按 mtime 从旧到新删到 40%；daemon 每 30s 做一次高水位检查。
+CACHE_CLEAN_AGE_HOURS = int(os.environ.get("WB_SOCIAL_CACHE_AGE_HOURS", "24"))
+# 日志不落盘且尽快删除：默认 1 小时 TTL（daemon 每 5 分钟 TTL 扫描 + 30s 高水位）
+LOG_CLEAN_AGE_HOURS = int(os.environ.get("WB_SOCIAL_LOG_AGE_HOURS", "1"))
+CACHE_HIGH_WATER = 0.60
+CACHE_LOW_WATER = 0.40
+CACHE_CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CACHE_CLEAN_INTERVAL", "30"))
+# 应用退出后自动迁移 interval
+AUTO_MIGRATE_INTERVAL = int(os.environ.get("WB_SOCIAL_AUTO_MIGRATE_INTERVAL", "60"))
+# 微信 app_data 目录（xlog/radium/web）在 data_root 之外，用 @appdata/ 前缀标记目标 rel
+APP_PREFIX = "@appdata/"
+WX_CACHE_MONTH_NAMES = frozenset(("sns", "message", "emoticon", "weappicon"))
+WX_EMOTICON_CACHE_SUBS = ("Persist", "PersistStore", "ThumbStore")
+CHROMIUM_CACHE_DIRS = frozenset((
+    "Cache", "Code Cache", "GPUCache",
+    "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "Shared Dictionary",
+))
+QQ_GLOBAL_CACHE_SUBS = ("Emoji", "WeatherBgCache", "PokeFace", "Log")
+# 聊天图片/视频缓存自动清理（微信 msg/attach、msg/video；QQ nt_data/Pic、Video）
+MEDIA_CLEAN_AGE_DAYS = int(os.environ.get("WB_SOCIAL_MEDIA_AGE_DAYS", "30"))
+MEDIA_PROTECT_HOURS = int(os.environ.get("WB_SOCIAL_MEDIA_PROTECT_HOURS", "24"))
+MEDIA_HIGH_WATER = 0.80
+MEDIA_LOW_WATER = 0.65
+MEDIA_CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_MEDIA_CLEAN_INTERVAL", "1800"))
+# 回写策略：manual=仅关机/手动 force 回写（默认）；writeback=旧行为（≥256KiB 或 30s 周期回写）
+FLUSH_MODE = os.environ.get("WB_SOCIAL_FLUSH_MODE", "manual")
+# 每日自动清理：真实磁盘残留的兜底TTL（正常都已迁入内存盘；未迁移的残留每天清理）
+DISK_CACHE_TTL_DAYS = int(os.environ.get("WB_SOCIAL_DISK_CACHE_TTL_DAYS", "1"))
+# media（聊天图片/视频）迁移前若真实磁盘总量超容量上限，按最旧删掉超出的部分（近期 1h 保留）
+MIGRATE_PRUNE_PROTECT_SEC = int(os.environ.get("WB_SOCIAL_MIGRATE_PRUNE_PROTECT_SEC", "3600"))
+WX_DISK_CACHE_NAMES = frozenset(("sns", "message", "emoticon", "weappicon"))
+DAILY_MARK_NAME = "social_daily_day"
+
+
+def _daily_mark_path():
+    """每日清理标记放内存盘 runtime（不写 SSD）；可用 WB_RAM_RUNTIME_DIR 覆盖。"""
+    rt = os.environ.get("WB_RAM_RUNTIME_DIR", "/Volumes/ChromeRAMCache/.wb_runtime")
+    return os.path.join(rt, DAILY_MARK_NAME)
+
+
+def daily_due(today=None):
+    """当天是否尚未执行每日清理（无标记视为到期）。"""
+    today = today or time.strftime("%Y-%m-%d")
+    try:
+        with open(_daily_mark_path(), encoding="utf-8") as f:
+            return f.read().strip() != today
+    except OSError:
+        return True
+
+
+def mark_daily(today=None):
+    today = today or time.strftime("%Y-%m-%d")
+    try:
+        p = _daily_mark_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(today)
+    except OSError:
+        pass
+
+
+def roots(include_wechat=None):
+    """逐身份枚举独立内存盘数据根：4 微信（仅 msg/attach、msg/video）+ QQ，默认全部启用。
+
+    微信仅纳管聊天图片/视频缓存并回写磁盘；cache（本地化资源）、xweb、temp、配置等不动，
+    避免 2026-12-23 的语言回退英文与共享卷 SIGBUS 崩溃。
+    如需临时禁用微信，可设 WB_SOCIAL_DISABLE_WECHAT=1。
+    """
+    if include_wechat is None:
+        include_wechat = os.environ.get("WB_SOCIAL_DISABLE_WECHAT", "0") != "1"
+    out = []
+    if include_wechat:
+        for wid in ("yo", "tang", "yoxiao", "zhq"):
+            base = os.path.join(HOME, "Library/Containers", "com.tencent.xinWeChat." + wid, "Data")
+            out.append({
+                "key": "wechat-" + wid,
+                "app": "WeChat",
+                "kind": "wechat",
+                "mib": int(os.environ.get("WB_SOCIAL_WECHAT_MIB", "192")),
+                "data_root": os.path.join(base, "Documents", "xwechat_files"),
+                "mount": os.path.join(base, "Documents", "xwechat_files", MOUNT_NAME),
+                # 公共数据目录（xlog 日志 / radium web 缓存）不在 data_root 下，经 @appdata/ 前缀映射
+                "annex": {"appdata": os.path.join(base, "Documents", "app_data")},
+            })
+    qq = os.path.join(HOME, "Library/Containers", "com.tencent.qq", "Data", "Library",
+                      "Application Support", "QQ")
+    out.append({
+        "key": "qq",
+        "app": "QQ",
+        "kind": "qq",
+        "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
+        "data_root": qq,
+        "mount": os.path.join(qq, MOUNT_NAME),
+    })
+    return out
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def _run(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def mounted(mount_path):
+    rc, out, _ = _run(["/sbin/mount"], timeout=5)
+    return rc == 0 and (" on %s (" % mount_path) in out
+
+
+def app_running(app):
+    for p in _apps.APP_PROCS.get(app, []):
+        rc, out, _ = _run(["pgrep", "-x", p], timeout=3)
+        if rc == 0 and out:
+            return True
+    return False
+
+
+def read_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_state(state):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def mounted_stats(mount_path):
+    """返回已挂载卷 (总容量 MiB, 已用 MiB)；失败返回 (0, 0)。"""
+    try:
+        st = os.statvfs(mount_path)
+        total = int(st.f_blocks * st.f_frsize // 1048576)
+        used = int((st.f_blocks - st.f_bfree) * st.f_frsize // 1048576)
+        return total, max(0, used)
+    except OSError:
+        return 0, 0
+
+
+def right_size_mib(used_mib, ceiling_mib):
+    """实际占用 + 余量（35%，至少 32MiB）向上取整到 32MiB，夹在 [64, ceiling]。"""
+    used = max(0, int(used_mib))
+    want = used + max(SIZE_HEADROOM_MIN_MIB, used * SIZE_HEADROOM_PCT // 100)
+    step = max(1, SIZE_STEP_MIB)
+    size = ((want + step - 1) // step) * step
+    return min(int(ceiling_mib), max(SIZE_MIN_MIB, size))
+
+
+def target_mib(r, used_mib=None):
+    """该卷的目标容量：默认按当前卷已用（未挂载时按 backing 实际字节）。"""
+    if used_mib is None:
+        if mounted(r["mount"]):
+            _, used_mib = mounted_stats(r["mount"])
+        else:
+            used_mib = sum(dir_size(backing_of(r, rel))
+                           for rel, kind in plan_targets(r) if kind == "media") // 1048576
+    return right_size_mib(used_mib, r["mib"])
+
+
+def mount_root(r, size_mib=None):
+    """创建并挂载容器内独立 ram 设备；已挂载则复用。size_mib 为空时用配置上限。"""
+    mp = r["mount"]
+    if mounted(mp):
+        return True, "already mounted"
+    os.makedirs(mp, exist_ok=True)
+    size = int(size_mib or r["mib"])
+    sectors = size * 2048
+    rc, out, err = _run(["/usr/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors])
+    dev = ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("/dev/disk") and line[9:].isdigit():
+            dev = line
+            break
+    if not dev:
+        return False, "hdiutil attach failed: %s %s" % (err, out)
+    # 等待 IOKit 注册
+    for _ in range(15):
+        rc2, _, _ = _run(["/usr/sbin/diskutil", "list", dev], timeout=3)
+        if rc2 == 0:
+            break
+        time.sleep(0.3)
+    rc2, _, err2 = _run(["/sbin/newfs_hfs", "-v", "WBRAM_" + r["key"], dev])
+    if rc2 != 0:
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+        return False, "newfs_hfs failed: %s" % err2
+    # 不设 noatime：自学习算法依赖 atime 区分只读(头像/资源)与高频写(图片/视频)；
+    # 卷位于 RAM，atime 更新不产生物理磁盘写入。
+    # nobrowse：卷只挂载给容器内路径使用，不在 Finder 桌面/侧边栏显示图标。
+    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", dev, mp])
+    if rc2 != 0 or not mounted(mp):
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+        return False, "mount failed: %s" % err2
+    # 参考项目关键步骤：挂载后 ram 卷默认属主/权限偏严，chmod 777 + 写入校验
+    _run(["/bin/chmod", "777", mp])
+    probe = os.path.join(mp, ".wb_write_test")
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.unlink(probe)
+    except OSError as e:
+        _run(["/sbin/umount", mp])
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+        return False, "mount not writable: %s" % e
+    return True, "mounted %s (%d MiB) on %s" % (dev, size, mp)
+
+
+def _ram_device_for(mp):
+    """解析挂载在 mp 上的 ram 设备（/dev/diskN）；找不到返回空串。"""
+    rc, out, _ = _run(["/usr/bin/hdiutil", "info"])
+    if rc != 0:
+        return ""
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("/dev/disk"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip() == mp:
+            return parts[0]
+    return ""
+
+
+def unmount_root(r):
+    mp = r["mount"]
+    if not mounted(mp):
+        return True
+    dev = _ram_device_for(mp)
+    rc, _, err = _run(["/sbin/umount", mp])
+    if rc != 0:
+        return False
+    # umount 后必须 detach ram 设备，否则旧盘继续占用物理内存并残留在 diskutil 列表
+    if dev:
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+    try:
+        os.rmdir(mp)
+    except OSError:
+        pass
+    return True
+
+
+def user_dirs(r):
+    """返回该数据根下需要扫描的用户/账号目录相对路径。"""
+    base = r["data_root"]
+    if not os.path.isdir(base):
+        return []
+    if r["kind"] == "wechat":
+        return sorted(d for d in os.listdir(base)
+                      if d.startswith("wxid_") and os.path.isdir(os.path.join(base, d)))
+    return sorted(d for d in os.listdir(base)
+                  if d.startswith("nt_qq_") and os.path.isdir(os.path.join(base, d)))
+
+
+def resolve_target(r, rel):
+    """目标在真实磁盘上的源路径；@appdata/ 前缀映射微信容器 Documents/app_data。"""
+    if rel.startswith(APP_PREFIX):
+        base = (r.get("annex") or {}).get("appdata") or ""
+        if not base:
+            return os.path.join(r["data_root"], rel.lstrip("@"))
+        return os.path.join(base, rel[len(APP_PREFIX):])
+    return os.path.join(r["data_root"], rel)
+
+
+def _present(p):
+    """目录存在或是 symlink（已迁移）均需纳入枚举，保证回写/清理/回滚覆盖。"""
+    return os.path.isdir(p) or os.path.islink(p)
+
+
+def plan_targets(r, level=1):
+    """枚举纳管目录：media（复制+backing+30 天 TTL）与 cache/log（空盘起步+用完即删）。
+
+    微信：
+      media = msg/attach、msg/video；
+      cache/log = cache/<YYYY-MM>/{Sns,Message,Emoticon,WeAppIcon}（排除 HttpResource 与非月份目录）、
+                  business/emoticon/{Persist,PersistStore,ThumbStore}（排除 xweb/mmkv 状态）、
+                  app_data/log（xlog 日志）、app_data/radium/web/profiles/*/Chromium 缓存
+                  （Cache/Code Cache/GPUCache/Dawn*Cache/Shared Dictionary；排除 IndexedDB/
+                  Local Storage/Cookies/Session Storage/Service Worker）。
+    QQ：
+      media = nt_qq_*/nt_data/{Pic,Video,Emoji,avatar}；
+      cache/log = nt_qq_*/nt_data/log、Partitions/{qq-browser-*,qqnt_*}/Chromium 缓存目录、
+                  global/nt_data/{Emoji,WeatherBgCache,PokeFace,Log}。
+    """
+    base = r["data_root"]
+    out = []
+    if not os.path.isdir(base):
+        return out
+    if r["kind"] == "wechat":
+        for u in user_dirs(r):
+            udir = os.path.join(base, u)
+            paths = []
+            for dp, dn, fn in os.walk(udir, followlinks=False):
+                # 已迁移的目录是 symlink；os.walk 会将其放入 filenames 而非 dirnames
+                for d in dn:
+                    paths.append(os.path.join(dp, d))
+                for f in fn:
+                    p = os.path.join(dp, f)
+                    if os.path.islink(p):
+                        paths.append(p)
+            for rel in _apps.wx_filter_paths(udir, paths, 1):
+                if rel.split("/")[-1].lower() not in WX_MEDIA_ONLY_NAMES:
+                    continue
+                if not any(rel.startswith(p) for p in WX_MEDIA_PREFIXES):
+                    continue
+                out.append((os.path.join(u, rel), "media"))
+            # 朋友圈/消息预览/表情/小程序图标缓存
+            croot = os.path.join(udir, "cache")
+            if os.path.isdir(croot) and not os.path.islink(croot):
+                try:
+                    months = sorted(os.listdir(croot))
+                except OSError:
+                    months = []
+                for month in months:
+                    if not (len(month) == 7 and month[4] == "-"
+                            and month[:4].isdigit() and month[5:].isdigit()):
+                        continue
+                    mdir = os.path.join(croot, month)
+                    if not os.path.isdir(mdir) or os.path.islink(mdir):
+                        continue
+                    try:
+                        subs = sorted(os.listdir(mdir))
+                    except OSError:
+                        continue
+                    for sub in subs:
+                        if sub.lower() not in WX_CACHE_MONTH_NAMES:
+                            continue
+                        sp = os.path.join(mdir, sub)
+                        if _present(sp):
+                            out.append((os.path.join(u, "cache", month, sub), "cache"))
+            # 表情缓存（Persist/PersistStore/ThumbStore；xweb/mmkv 等状态排除）
+            eroot = os.path.join(udir, "business", "emoticon")
+            for sub in WX_EMOTICON_CACHE_SUBS:
+                sp = os.path.join(eroot, sub)
+                if _present(sp):
+                    out.append((os.path.join(u, "business", "emoticon", sub), "cache"))
+        # 微信公共数据目录：xlog 日志 + 公众号/小程序 webview Chromium 缓存
+        abase = (r.get("annex") or {}).get("appdata")
+        if abase and os.path.isdir(abase):
+            if _present(os.path.join(abase, "log")):
+                out.append((APP_PREFIX + "log", "log"))
+            webp = os.path.join(abase, "radium", "web", "profiles")
+            if os.path.isdir(webp) and not os.path.islink(webp):
+                try:
+                    profs = sorted(os.listdir(webp))
+                except OSError:
+                    profs = []
+                for prof in profs:
+                    pd = os.path.join(webp, prof)
+                    if not os.path.isdir(pd) or os.path.islink(pd):
+                        continue
+                    for sub in sorted(CHROMIUM_CACHE_DIRS):
+                        sp = os.path.join(pd, sub)
+                        if _present(sp):
+                            out.append((APP_PREFIX + "radium/web/profiles/%s/%s" % (prof, sub), "cache"))
+    else:
+        for u in user_dirs(r):
+            nd = os.path.join(base, u, "nt_data")
+            if not os.path.isdir(nd):
+                continue
+            for sub in ("Pic", "Video", "Emoji", "avatar", "log"):
+                p = os.path.join(nd, sub)
+                # 迁移后为 symlink，仍须枚举以保证回写/清理/回滚覆盖
+                if _present(p):
+                    out.append((os.path.join(u, "nt_data", sub),
+                                "media" if sub != "log" else "log"))
+        # QQ 内嵌浏览器（QQ空间/内嵌网页/广告）Chromium 缓存
+        part = os.path.join(base, "Partitions")
+        if os.path.isdir(part) and not os.path.islink(part):
+            try:
+                parts = sorted(os.listdir(part))
+            except OSError:
+                parts = []
+            for nm in parts:
+                if not (nm.startswith("qq-browser-") or nm.startswith("qqnt_")):
+                    continue
+                pd = os.path.join(part, nm)
+                if not os.path.isdir(pd) or os.path.islink(pd):
+                    continue
+                for sub in sorted(CHROMIUM_CACHE_DIRS):
+                    sp = os.path.join(pd, sub)
+                    if _present(sp):
+                        out.append(("Partitions/%s/%s" % (nm, sub), "cache"))
+        # QQ 全局资源/日志（表情包、天气背景、戳一戳动画、日志）
+        gnd = os.path.join(base, "global", "nt_data")
+        if os.path.isdir(gnd) and not os.path.islink(gnd):
+            for sub in QQ_GLOBAL_CACHE_SUBS:
+                sp = os.path.join(gnd, sub)
+                if _present(sp):
+                    out.append(("global/nt_data/" + sub, "log" if sub == "Log" else "cache"))
+    return out
+
+
+def rel_symlink(rel):
+    """相对 symlink 目标。
+
+    普通 rel（含一级账号目录，如 wxid_*/msg/attach）：从 dirname(data_root/<rel>) 回退
+    rel.count("/") 层到 data_root，再进 .wx_ramdisk/<rel>；
+    @appdata/ 前缀（微信公共目录）：源在 Documents/app_data/<inner>，目标在
+    Documents/xwechat_files/.wx_ramdisk/appdata/<inner>，回退 1 + inner.count("/") 层。
+    """
+    if rel.startswith(APP_PREFIX):
+        inner = rel[len(APP_PREFIX):]
+        return ("../" * (1 + inner.count("/"))) + "xwechat_files/" + MOUNT_NAME + "/appdata/" + inner
+    depth = rel.count("/")
+    return ("../" * depth) + MOUNT_NAME + "/" + rel
+
+
+def is_linked(src, rel):
+    if not os.path.islink(src):
+        return False
+    return os.readlink(src) == rel_symlink(rel)
+
+
+def _unlink_backing_copy(r, rel, ram_dir, ram_file):
+    """同步删除 backing 中对应副本，避免 flush 回灌/断电恢复把已清理文件复活。"""
+    try:
+        broot = backing_of(r, rel)
+        sub = os.path.relpath(ram_file, ram_dir)
+        if not sub or sub.startswith("../"):
+            return False
+        back = os.path.join(broot, sub)
+        real_root = os.path.realpath(broot)
+        real_back = os.path.realpath(back)
+        if not (real_back == real_root or real_back.startswith(real_root.rstrip("/") + "/")):
+            return False
+        if os.path.islink(back) or not os.path.isfile(back):
+            return False
+        os.unlink(back)
+        return True
+    except OSError:
+        return False
+
+
+def volume_used_bytes(r):
+    """卷实际已用字节：仅当 mount 是独立挂载点（st_dev 与父目录不同）时采信 statvfs，
+    否则回退目录求和（测试临时目录与容器目录同盘时避免把宿主盘用量当卷用量）。"""
+    mp = r["mount"].rstrip("/")
+    try:
+        total_m, used_m = mounted_stats(mp)
+        if total_m > 0:
+            parent = os.path.dirname(mp) or "/"
+            if os.stat(mp).st_dev != os.stat(parent).st_dev:
+                return max(0, used_m) * 1048576
+    except OSError:
+        pass
+    return dir_size(mp)
+
+
+def dir_size(path):
+    total = 0
+    for dp, _, fns in os.walk(path, followlinks=False):
+        for fn in fns:
+            try:
+                total += os.lstat(os.path.join(dp, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def snapshot(path):
+    out = {}
+    if not os.path.isdir(path):
+        return out
+    for dp, _, fns in os.walk(path, followlinks=False):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            # 存秒级 mtime：rsync 拷贝会截断纳秒，避免每次回写被误判为全量变更
+            out[os.path.relpath(p, path)] = (st.st_size, st.st_mtime_ns // 1000000000)
+    return out
+
+
+def changed_bytes(a, b):
+    total = 0
+    for rel in set(a) | set(b):
+        if rel not in b:
+            total += a[rel][0]
+        elif rel not in a:
+            total += b[rel][0]
+        elif a[rel][0] != b[rel][0] or a[rel][1] != b[rel][1]:
+            total += max(a[rel][0], b[rel][0])
+    return total
+
+
+def backing_of(r, rel):
+    if rel.startswith(APP_PREFIX):
+        return os.path.join(BACK_ROOT, r["key"], "appdata", rel[len(APP_PREFIX):])
+    return os.path.join(BACK_ROOT, r["key"], rel)
+
+
+def ram_of(r, rel):
+    if rel.startswith(APP_PREFIX):
+        return os.path.join(r["mount"], "appdata", rel[len(APP_PREFIX):])
+    return os.path.join(r["mount"], rel)
+
+
+def _ram_learn_state():
+    p = os.environ.get("WB_RAM_LEARN_STATE",
+                       os.path.join(RAM_HOME, "日志", "ram_learn.state"))
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def learned_quota(r):
+    """读取自学习配额计划：返回 (target_mib, action)；无有效计划返回 (0, "keep")。"""
+    st = _ram_learn_state()
+    q = (st.get("quota") or {}).get("spaces") if isinstance(st.get("quota"), dict) else {}
+    item = q.get(r["key"]) if isinstance(q, dict) else None
+    if not isinstance(item, dict):
+        return 0, "keep"
+    action = str(item.get("action") or "keep")
+    target = int(item.get("target_mib", 0) or 0)
+    if action in ("shrink", "grow") and target > 0:
+        return max(SIZE_MIN_MIB, min(int(r["mib"]), target)), action
+    return 0, action
+
+
+def _files_in(path):
+    """返回目录下普通文件数（不跟随 symlink）。"""
+    if not os.path.isdir(path) or os.path.islink(path):
+        return 0
+    n = 0
+    for dp, _, fns in os.walk(path, followlinks=False):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if not os.path.islink(p) and os.path.isfile(p):
+                n += 1
+    return n
+
+
+def _record_backing(to_disk=0, from_disk=0):
+    """记录内存盘<->真实磁盘搬运字节（供桌面控件三类读写拆分统计）。"""
+    if to_disk <= 0 and from_disk <= 0:
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("wb_social_io", os.path.join(HERE, ".ram_io.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        try:
+            _caller = sys._getframe(1).f_code.co_name
+        except Exception:
+            _caller = "?"
+        mod.record_backing(ram_to_disk=int(to_disk), disk_to_ram=int(from_disk),
+                           path=os.path.join(os.path.dirname(STATE), "ram_backing_io.json"), source="social:" + _caller)
+    except Exception:
+        pass
+
+
+def _tree_bytes(path):
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for dp, _, fns in os.walk(path, followlinks=False):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if os.path.islink(p):
+                continue
+            try:
+                total += os.lstat(p).st_size
+            except OSError:
+                pass
+    return total
+
+
+def recover_empty_targets(r):
+    """断电/重挂保护：RAM 目录为空但磁盘 backing 非空时先回灌，禁止后续回写清空 backing。"""
+    if not mounted(r["mount"]):
+        return 0
+    restored = 0
+    restored_bytes = 0
+    for rel, kind in plan_targets(r):
+        if kind != "media":
+            continue  # cache/log 无 backing（用完即删，空盘起步）
+        src = resolve_target(r, rel)
+        if not is_linked(src, rel):
+            continue
+        ram, back = ram_of(r, rel), backing_of(r, rel)
+        if _files_in(ram) == 0 and _files_in(back) > 0:
+            sz = _tree_bytes(back)
+            os.makedirs(os.path.dirname(ram), exist_ok=True)
+            rc, _, err = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            if rc == 0:
+                restored += 1
+                restored_bytes += sz
+                log("RECOVER_EMPTY_RAM %s/%s <- backing" % (r["key"], rel))
+            else:
+                log("RECOVER_ERR %s/%s %s" % (r["key"], rel, err))
+    _record_backing(from_disk=restored_bytes)
+    return restored
+
+
+def flush_root(r, force=False):
+    # manual 模式：缓存只写内存盘，日常不回写；仅 force（关机守护/手动 flush/rollback/退避）落盘
+    if not force and FLUSH_MODE != "writeback":
+        return 0
+    if not mounted(r["mount"]):
+        return 0
+    state = read_state()
+    day = time.strftime("%Y-%m-%d")
+    prev = state.get(r["key"], {})
+    last = float(prev.get("last_flush", 0) or 0)
+    elapsed = time.time() - last
+    flushed = 0
+    written_bytes = 0
+    restored_bytes = 0
+    for rel, kind in plan_targets(r):
+        if kind != "media":
+            continue  # cache/log 永不回写 SSD（空盘起步 + 用完即删）
+        src = resolve_target(r, rel)
+        ram, back = ram_of(r, rel), backing_of(r, rel)
+        if not is_linked(src, rel) or not os.path.isdir(ram):
+            continue
+        os.makedirs(back, exist_ok=True)
+        # 断电/异常重挂后 RAM 为空：先回灌，绝不用空目录 --delete 抹掉磁盘备份
+        if _files_in(ram) == 0 and _files_in(back) > 0:
+            sz = _tree_bytes(back)
+            rc, _, err = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            if rc != 0:
+                log("RECOVER_ERR %s/%s %s" % (r["key"], rel, err))
+            else:
+                restored_bytes += sz
+                log("RECOVER_EMPTY_RAM %s/%s <- backing" % (r["key"], rel))
+            continue
+        changed = changed_bytes(snapshot(back), snapshot(ram))
+        # 无任何变更则完全跳过 rsync（避免空闲时仍每 30s 扫描/更新目录元数据写 SSD）
+        if not force and changed == 0:
+            continue
+        if not force and changed < MIN_BYTES and elapsed < MAX_INTERVAL:
+            continue
+        rc, _, err = _run(["/usr/bin/rsync", "-a", "--delete", ram + "/", back + "/"])
+        if rc != 0:
+            log("RSYNC_ERR %s/%s %s" % (r["key"], rel, err))
+            continue
+        flushed += 1
+        written_bytes += changed
+    _record_backing(to_disk=written_bytes, from_disk=restored_bytes)
+    if flushed:
+        state[r["key"]] = {"last_flush": time.time(), "last_bytes": flushed, "day": day}
+        write_state(state)
+    return flushed
+
+
+def flush_all(force=True):
+    return sum(flush_root(r, force=force) for r in roots())
+
+
+def clean_root(r, dry_run=False, now=None):
+    """清理内存盘 cache/log（用完即删）：cache 24h、log 12h TTL；卷占用 >60% 时按 mtime 从旧到新删到 40%。
+
+    仅处理 cache/log 目标；media（聊天图片/视频）由 auto_clean_media 单独管理，永不在此删除。
+    """
+    if not mounted(r["mount"]):
+        return 0, 0.0
+    now = now if now is not None else time.time()
+    limit = r["mib"] * 1048576
+    used = volume_used_bytes(r)
+    high_water = used > limit * CACHE_HIGH_WATER
+    target_bytes = int(limit * CACHE_LOW_WATER)
+    cut_cache = now - CACHE_CLEAN_AGE_HOURS * 3600
+    cut_log = now - LOG_CLEAN_AGE_HOURS * 3600
+    freed = 0
+    deleted = 0
+    files = []
+    for rel, kind in plan_targets(r):
+        if kind not in ("cache", "log"):
+            continue
+        ram = ram_of(r, rel)
+        if not os.path.isdir(ram):
+            continue
+        for dp, _, fns in os.walk(ram, followlinks=False):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                files.append((st.st_mtime, st.st_size, p, rel, ram, kind))
+    # 过期文件先删；高水位时按 mtime 从旧到新补删，直到降到低水位
+    for mtime, size, p, rel, ram, kind in sorted(files, key=lambda x: x[0]):
+        expired = mtime <= (cut_log if kind == "log" else cut_cache)
+        over = high_water and used - freed > target_bytes
+        if not expired and not over:
+            continue
+        if not dry_run:
+            try:
+                os.unlink(p)
+            except OSError:
+                continue
+            _unlink_backing_copy(r, rel, ram, p)
+        freed += size
+        deleted += 1
+    return deleted, round(freed / 1048576.0, 2)
+
+
+def clean_all(dry_run=False, now=None):
+    res = {}
+    for r in roots():
+        d, mb = clean_root(r, dry_run=dry_run, now=now)
+        if d:
+            res[r["key"]] = {"deleted_files": d, "freed_mib": mb}
+            if not dry_run:
+                log("CACHE_CLEAN %s files=%d freed=%.1fMiB" % (r["key"], d, mb))
+    return res
+
+
+def clean_all_high_water():
+    """高频高水位保护（daemon 每 CACHE_CLEAN_INTERVAL 秒）：仅卷占用超过高水位才触发清理。
+
+    Chromium 网页缓存写速快（微信 radium/web Cache 单身份可到 500MiB），不能等 5 分钟周期。
+    """
+    res = {}
+    for r in roots():
+        if not mounted(r["mount"]):
+            continue
+        limit = r["mib"] * 1048576
+        if volume_used_bytes(r) <= limit * CACHE_HIGH_WATER:
+            continue
+        d, mb = clean_root(r)
+        if d:
+            res[r["key"]] = {"deleted_files": d, "freed_mib": mb}
+            log("CACHE_HIGH_WATER %s files=%d freed=%.1fMiB" % (r["key"], d, mb))
+    return res
+
+
+def pending_migrate_keys():
+    """应用未运行且仍有未迁移目标（真实目录）的数据根 key；运行中的 App 绝不改 symlink。"""
+    keys = []
+    for r in roots():
+        if not mounted(r["mount"]) or app_running(r["app"]):
+            continue
+        for rel, _ in plan_targets(r):
+            src = resolve_target(r, rel)
+            if os.path.isdir(src) and not os.path.islink(src):
+                keys.append(r["key"])
+                break
+    return keys
+
+
+def auto_clean_media(r, dry_run=False, now=None):
+    """聊天图片/视频缓存自动清理（仅 media 目标：微信 msg/attach+msg/video；QQ Pic/Video）。
+
+    规则：
+      1) 过期：最后访问/修改早于 MEDIA_CLEAN_AGE_DAYS 天（默认 30 天）→ 删除；
+      2) 高水位：卷占用 > 80% 时按最后访问时间从旧到新删到 65%；
+      3) 保护：最近 MEDIA_PROTECT_HOURS 小时（默认 24h）内写入或访问的文件永不删除；
+      4) 仅普通文件、不跟随 symlink；Emoji/avatar/资源目录不在 media 目标内。
+    """
+    if not mounted(r["mount"]):
+        return {"deleted_files": 0, "freed_mib": 0.0, "expired": 0, "high_water": 0}
+    now = now if now is not None else time.time()
+    protect_cut = now - MEDIA_PROTECT_HOURS * 3600
+    age_cut = now - MEDIA_CLEAN_AGE_DAYS * 86400
+    limit = r["mib"] * 1048576
+    used = volume_used_bytes(r)
+    high_water = used > limit * MEDIA_HIGH_WATER
+    target = int(limit * MEDIA_LOW_WATER)
+    files = []
+    for rel, kind in plan_targets(r):
+        if kind != "media":
+            continue
+        ram = ram_of(r, rel)
+        if not os.path.isdir(ram):
+            continue
+        for dp, _, fns in os.walk(ram, followlinks=False):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                if st.st_mtime > protect_cut or st.st_atime > protect_cut:
+                    continue
+                files.append((max(st.st_mtime, st.st_atime), st.st_size, p))
+    files.sort(key=lambda x: x[0])
+    freed = 0
+    deleted = expired = hw = 0
+    for last, size, p in files:
+        is_expired = last <= age_cut
+        over = high_water and used - freed > target
+        if not is_expired and not over:
+            continue
+        if not dry_run:
+            try:
+                os.unlink(p)
+            except OSError:
+                continue
+            _unlink_backing_copy(r, rel, ram, p)
+        freed += size
+        deleted += 1
+        if is_expired:
+            expired += 1
+        else:
+            hw += 1
+    return {"deleted_files": deleted, "freed_mib": round(freed / 1048576.0, 2),
+            "expired": expired, "high_water": hw}
+
+
+def clean_all_media(dry_run=False):
+    res = {}
+    for r in roots():
+        out = auto_clean_media(r, dry_run=dry_run)
+        if out.get("deleted_files"):
+            res[r["key"]] = out
+            if not dry_run:
+                log("MEDIA_CLEAN %s files=%d freed=%.1fMiB expired=%d high_water=%d" % (
+                    r["key"], out["deleted_files"], out["freed_mib"],
+                    out["expired"], out["high_water"]))
+    return res
+
+
+def _iter_expired_files(path, cutoff):
+    """产出 path 下 mtime 早于 cutoff 的普通文件 (p, size)；不跟随 symlink。"""
+    if os.path.islink(path) or not os.path.isdir(path):
+        return
+    for dp, dns, fns in os.walk(path, followlinks=False):
+        dns[:] = [d for d in dns if not os.path.islink(os.path.join(dp, d))]
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_mtime <= cutoff:
+                yield p, st.st_size
+
+
+def _clean_tree_expired(path, cutoff, dry_run=False):
+    deleted = 0
+    freed = 0
+    for p, sz in _iter_expired_files(path, cutoff):
+        if not dry_run:
+            try:
+                os.unlink(p)
+            except OSError:
+                continue
+        deleted += 1
+        freed += sz
+    return deleted, freed
+
+
+def clean_disk_caches(dry_run=False, now=None):
+    """清理真实磁盘上的可再下载缓存（每日一次，默认 7 天未修改；只删文件不删目录）。
+
+    范围（均未进内存盘，属于落 SSD 的可下载缓存）：
+      - 微信每身份 cache/YYYY-MM/{Sns,Message,Emoticon,WeAppIcon}：朋友圈图片/聊天图片视频预览/表情/
+        小程序图标；**排除 HttpResource（本地化资源，删改会影响语言/资源加载）**与其它月份外目录；
+      - QQ 每身份 nt_qq_*/nt_data/log-cache 与 Partitions/qq-browser-*/Cache（QQ空间/内嵌网页缓存）；
+        排除 IndexedDB/Local Storage/Code Cache/数据库/配置。
+    不触碰 db_storage、config、business、app_data、versions、nt_db；symlink 目录一律跳过。
+    """
+    now = now if now is not None else time.time()
+    cutoff = now - DISK_CACHE_TTL_DAYS * 86400
+    deleted = 0
+    freed = 0
+    touched = 0
+    for r in roots():
+        base = r["data_root"]
+        if r["kind"] == "wechat":
+            for u in user_dirs(r):
+                croot = os.path.join(base, u, "cache")
+                if os.path.islink(croot) or not os.path.isdir(croot):
+                    continue
+                try:
+                    months = sorted(os.listdir(croot))
+                except OSError:
+                    continue
+                for month in months:
+                    if not (len(month) == 7 and month[4] == "-"
+                            and month[:4].isdigit() and month[5:].isdigit()):
+                        continue
+                    mdir = os.path.join(croot, month)
+                    if os.path.islink(mdir) or not os.path.isdir(mdir):
+                        continue
+                    try:
+                        subs = sorted(os.listdir(mdir))
+                    except OSError:
+                        continue
+                    for sub in subs:
+                        if sub.lower() not in WX_DISK_CACHE_NAMES:
+                            continue
+                        p = os.path.join(mdir, sub)
+                        d, f = _clean_tree_expired(p, cutoff, dry_run)
+                        if d:
+                            touched += 1
+                            deleted += d
+                            freed += f
+        elif r["kind"] == "qq":
+            for u in user_dirs(r):
+                p = os.path.join(base, u, "nt_data", "log-cache")
+                d, f = _clean_tree_expired(p, cutoff, dry_run)
+                if d:
+                    touched += 1
+                    deleted += d
+                    freed += f
+            part = os.path.join(base, "Partitions")
+            if os.path.isdir(part) and not os.path.islink(part):
+                try:
+                    parts = sorted(os.listdir(part))
+                except OSError:
+                    parts = []
+                for nm in parts:
+                    if not nm.startswith("qq-browser-"):
+                        continue
+                    p = os.path.join(part, nm, "Cache")
+                    d, f = _clean_tree_expired(p, cutoff, dry_run)
+                    if d:
+                        touched += 1
+                        deleted += d
+                        freed += f
+    if deleted and not dry_run:
+        log("DAILY_DISK_CLEAN dirs=%d files=%d freed=%.1fMiB ttl=%dd" % (
+            touched, deleted, freed / 1048576.0, DISK_CACHE_TTL_DAYS))
+    return {"deleted_files": deleted, "freed_mib": round(freed / 1048576.0, 2),
+            "dirs_touched": touched}
+
+
+def run_daily_clean(dry_run=False, now=None):
+    """每日自动清理：内存盘图片/视频(TTL+高水位) + 日志缓存 + 磁盘可下载缓存(TTL)。"""
+    res = {
+        "media": clean_all_media(dry_run=dry_run),
+        "cache": clean_all(dry_run=dry_run),
+        "disk_cache": clean_disk_caches(dry_run=dry_run, now=now),
+    }
+    if not dry_run:
+        log("DAILY_CLEAN media=%d cache=%d disk_files=%d dry=%s" % (
+            sum(v.get("deleted_files", 0) for v in res["media"].values()),
+            sum(v.get("deleted_files", 0) for v in res["cache"].values()),
+            res["disk_cache"]["deleted_files"], dry_run))
+    return res
+
+
+def _prune_media_to_fit(r, rels, limit, dry_run=False):
+    """真实磁盘 media 总量超容量上限时，按 mtime 从旧到新删文件直到可迁入内存盘。
+
+    返回 (removed_files, remaining_bytes)。最近 MIGRATE_PRUNE_PROTECT_SEC 秒内写入的文件不删；
+    仍超限则调用方跳过迁移（不冒险丢正在使用的文件）。
+    """
+    files = []
+    total = 0
+    for rel in rels:
+        src = resolve_target(r, rel)
+        if os.path.islink(src) or not os.path.isdir(src):
+            continue
+        for dp, _, fns in os.walk(src, followlinks=False):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                try:
+                    if os.path.islink(p) or not os.path.isfile(p):
+                        continue
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                total += st.st_size
+                files.append((st.st_mtime, st.st_size, p))
+    if total <= limit:
+        return 0, total
+    protect_cut = time.time() - MIGRATE_PRUNE_PROTECT_SEC
+    freed = 0
+    removed = 0
+    for mtime, size, p in sorted(files):
+        if total - freed <= limit:
+            break
+        if mtime > protect_cut:
+            continue
+        if not dry_run:
+            try:
+                os.unlink(p)
+            except OSError:
+                continue
+        freed += size
+        removed += 1
+    return removed, max(0, total - freed)
+
+
+def migrate(only_keys=None):
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    archive = os.path.join(ARCHIVE_PARENT, "内存盘社交迁移_" + stamp)
+    archived = False
+    failures = 0
+    for r in roots():
+        if only_keys and r["key"] not in only_keys:
+            continue
+        if app_running(r["app"]):
+            print("SKIP running %s（%s 运行中，退出后再迁移）" % (r["key"], r["app"]))
+            continue
+        if not os.path.isdir(r["data_root"]):
+            print("SKIP missing %s" % r["key"])
+            continue
+        # 容量闸门：仅 media（需复制历史内容）不得超过该卷 75%；cache/log 空盘起步不占历史空间
+        targets = plan_targets(r)
+        media_rels = [rel for rel, kind in targets if kind == "media"]
+        need = sum(dir_size(resolve_target(r, rel)) for rel in media_rels)
+        limit = r["mib"] * 1048576 * 0.75
+        if need > limit:
+            # 太大搬不进内存盘：按最旧直接删除原缓存数据直到放得下
+            removed, remain = _prune_media_to_fit(r, media_rels, limit)
+            if removed:
+                print("PRUNED %s media files=%d remaining=%.1f MiB (limit %.1f MiB)" % (
+                    r["key"], removed, remain / 1048576.0, limit / 1048576.0))
+                log("PRUNE_MEDIA %s files=%d remaining=%.1fMiB limit=%.1fMiB discarded=%.1fMiB" % (
+                    r["key"], removed, remain / 1048576.0, limit / 1048576.0,
+                    (need - remain) / 1048576.0))
+                need = remain
+        if need > limit:
+            print("SKIP capacity %s（需 %.1f MiB > 上限 %.1f MiB；调高 WB_SOCIAL_*_MIB）"
+                  % (r["key"], need / 1048576.0, limit / 1048576.0))
+            failures += 1
+            continue
+        ok, why = mount_root(r)
+        if not ok:
+            print("错误：挂载 %s 失败: %s" % (r["key"], why), file=sys.stderr)
+            failures += 1
+            continue
+        _ensure_cache_dirs(r)
+        for rel, kind in targets:
+            src = resolve_target(r, rel)
+            ram, back = ram_of(r, rel), backing_of(r, rel)
+            if is_linked(src, rel):
+                continue
+            if os.path.islink(src):
+                print("错误：%s 是指向其它位置的 symlink，拒绝覆盖" % src, file=sys.stderr)
+                failures += 1
+                continue
+            if not os.path.isdir(src):
+                continue
+            if kind in ("cache", "log"):
+                # 纯缓存/日志：不保留历史、不写 backing（用完即删）。删旧目录后空盘起步再链到内存盘。
+                old_bytes = dir_size(src)
+                try:
+                    shutil.rmtree(src)
+                    os.makedirs(ram, exist_ok=True)
+                    os.symlink(rel_symlink(rel), src)
+                except OSError as e:
+                    print("错误：缓存迁移失败 %s/%s: %s" % (r["key"], rel, e), file=sys.stderr)
+                    failures += 1
+                    continue
+                if not is_linked(src, rel) or not os.path.isdir(src):
+                    print("错误：cache symlink 校验失败 %s/%s" % (r["key"], rel), file=sys.stderr)
+                    failures += 1
+                    continue
+                print("MIGRATED %s/%s [%s:discarded %.1fMiB] -> %s" % (
+                    r["key"], rel, kind, old_bytes / 1048576.0, rel_symlink(rel)))
+                log("MIGRATE_CACHE %s/%s kind=%s discarded=%.1fMiB" % (
+                    r["key"], rel, kind, old_bytes / 1048576.0))
+                continue
+            if os.path.exists(back) and os.listdir(back):
+                print("错误：backing 非空，拒绝覆盖 %s" % back, file=sys.stderr)
+                failures += 1
+                continue
+            if not archived:
+                os.makedirs(archive, exist_ok=True)
+                archived = True
+            safe = rel.replace("/", "__")
+            bak = os.path.join(r["data_root"], ".wb_bak_" + safe + "_" + stamp)
+            # 微信图片/视频与 QQ 媒体同策略：历史内容复制到内存盘 + 磁盘 backing，30s 回写不丢附件
+            os.makedirs(os.path.dirname(back), exist_ok=True)
+            shutil.copytree(src, back, symlinks=True)
+            try:
+                shutil.copytree(src, ram, symlinks=True, dirs_exist_ok=True)
+            except OSError as e:
+                print("错误：复制到内存盘失败 %s/%s: %s" % (r["key"], rel, e), file=sys.stderr)
+                failures += 1
+                continue
+            try:
+                shutil.move(src, bak)
+            except OSError as e:
+                print("错误：移动源目录失败 %s/%s: %s" % (r["key"], rel, e), file=sys.stderr)
+                failures += 1
+                continue
+            try:
+                os.symlink(rel_symlink(rel), src)
+            except OSError as e:
+                shutil.move(bak, src)
+                print("错误：建链失败已回滚 %s/%s: %s" % (r["key"], rel, e), file=sys.stderr)
+                failures += 1
+                continue
+            if not is_linked(src, rel):
+                os.unlink(src)
+                shutil.move(bak, src)
+                print("错误：symlink 校验失败已回滚 %s/%s" % (r["key"], rel), file=sys.stderr)
+                failures += 1
+                continue
+            print("MIGRATED %s/%s [%s] -> %s" % (r["key"], rel, kind, rel_symlink(rel)))
+        flush_root(r, force=True)
+    if archived:
+        print("备份目录：%s" % archive)
+    return 1 if failures else 0
+
+
+def rollback(only_keys=None):
+    flush_all(force=True)
+    failures = 0
+    for r in roots():
+        if only_keys and r["key"] not in only_keys:
+            continue
+        for rel, kind in plan_targets(r):
+            src = resolve_target(r, rel)
+            back = backing_of(r, rel)
+            if is_linked(src, rel):
+                os.unlink(src)
+            elif os.path.islink(src):
+                print("错误：非本方案链接，跳过 %s" % src, file=sys.stderr)
+                continue
+            if kind in ("cache", "log"):
+                # cache/log 无 backing：恢复为空真实目录（应用启动会重新生成缓存/日志）
+                try:
+                    os.makedirs(src, exist_ok=True)
+                except OSError as e:
+                    print("错误：重建目录失败 %s: %s" % (src, e), file=sys.stderr)
+                    failures += 1
+                continue
+            restore_from = back
+            if r["kind"] == "wechat" and not os.path.isdir(back):
+                safe = rel.replace("/", "__")
+                cands = sorted(
+                    (p for p in __import__("glob").glob(
+                        os.path.join(r["data_root"], ".wb_bak_" + safe + "_*")) if os.path.isdir(p)),
+                    reverse=True)
+                if cands:
+                    restore_from = cands[0]
+            if os.path.isdir(restore_from):
+                if os.path.exists(src):
+                    print("错误：目标已存在，拒绝覆盖 %s" % src, file=sys.stderr)
+                    failures += 1
+                    continue
+                shutil.move(restore_from, src)
+                print("RESTORED %s/%s" % (r["key"], rel))
+        unmount_root(r)
+    return 1 if failures else 0
+
+
+def plan():
+    state = read_state()
+    out = []
+    for r in roots():
+        targets = plan_targets(r)
+        linked = broken = 0
+        for rel, _ in targets:
+            src = resolve_target(r, rel)
+            if is_linked(src, rel):
+                if os.path.isdir(src):
+                    linked += 1
+                else:
+                    broken += 1
+        cur_mib, used_mib = mounted_stats(r["mount"]) if mounted(r["mount"]) else (0, 0)
+        want = right_size_mib(used_mib, r["mib"]) if cur_mib else target_mib(r)
+        out.append({
+            "key": r["key"], "mib": r["mib"], "mount": r["mount"],
+            "mounted": mounted(r["mount"]), "running": app_running(r["app"]),
+            "mounted_mib": cur_mib, "used_mib": used_mib, "target_mib": want,
+            "reclaim_mib": max(0, cur_mib - want) if cur_mib else 0,
+            "targets": len(targets), "linked": linked, "broken": broken,
+            "last_flush": state.get(r["key"], {}).get("last_flush", 0),
+        })
+    print(json.dumps({"roots": out}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _ensure_cache_dirs(r):
+    """重挂/缩容后重建 cache/log 在内存盘的空目录骨架，修复已建缓存 symlink 悬空断链。
+
+    只处理“真实路径是规范 rel_symlink 指向内存盘、但目标目录缺失”的断链；不动未迁移目录。
+    """
+    if not mounted(r["mount"]):
+        return 0
+    healed = 0
+    for rel, kind in plan_targets(r):
+        if kind not in ("cache", "log"):
+            continue
+        src = resolve_target(r, rel)
+        if not os.path.islink(src):
+            continue
+        if os.readlink(src) != rel_symlink(rel):
+            continue
+        if os.path.isdir(src):
+            continue
+        try:
+            os.makedirs(ram_of(r, rel), exist_ok=True)
+        except OSError:
+            continue
+        if os.path.isdir(src):
+            healed += 1
+            log("HEAL_LINK %s/%s -> %s" % (r["key"], rel, rel_symlink(rel)))
+    return healed
+
+
+def _restore_from_backing(r):
+    """把 backing 里的历史图片/视频回灌到已挂载内存卷；重建 cache/log 空目录保持链接有效。"""
+    restored_bytes = 0
+    _ensure_cache_dirs(r)
+    for rel, kind in plan_targets(r):
+        if kind != "media":
+            continue  # cache/log 无 backing
+        src = resolve_target(r, rel)
+        back, ram = backing_of(r, rel), ram_of(r, rel)
+        if not is_linked(src, rel):
+            continue
+        os.makedirs(os.path.dirname(ram), exist_ok=True)
+        if os.path.isdir(back):
+            sz = _tree_bytes(back)
+            rc, _, _ = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            if rc == 0:
+                restored_bytes += sz
+    _record_backing(from_disk=restored_bytes)
+
+
+def restore_root(r):
+    """开机/掉盘自愈：按配置容量挂载并回灌历史图片/视频附件（cache/log 空盘起步）。
+
+    不再仅按 backing 体积右调：cache/log 无 backing，按 backing 缩小会把卷压到最小容量导致缓存
+    频繁写满；配置上限已由挪迹/学习配额管理。
+    """
+    ok, why = mount_root(r, size_mib=r["mib"])
+    if not ok:
+        log("MOUNT_FAIL %s %s" % (r["key"], why))
+        return False
+    _restore_from_backing(r)
+    return True
+
+
+def rebalance(only_keys=None, apply=False):
+    """按学习配额/实际占用右调已挂载容器内卷（仅应用未运行时）；先回写校验，失败回滚。"""
+    out = []
+    for r in roots():
+        if only_keys and r["key"] not in only_keys:
+            continue
+        if not mounted(r["mount"]):
+            continue
+        cur, used = mounted_stats(r["mount"])
+        lq, la = learned_quota(r)
+        if lq > 0 and la in ("shrink", "grow"):
+            want = lq
+        else:
+            want = right_size_mib(used, r["mib"])
+        item = {
+            "key": r["key"], "current_mib": cur, "used_mib": used,
+            "target_mib": want, "reclaim_mib": max(0, cur - want),
+            "grow_mib": max(0, want - cur), "quota_action": la,
+            "running": app_running(r["app"]), "applied": False,
+        }
+        out.append(item)
+        if not apply or want == cur or item["running"]:
+            continue
+        flush_root(r, force=True)
+        # 只有 media 有 backing；cache/log 用完即删本就无磁盘副本，重挂后为空即可（不会丢业务数据）
+        media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
+        back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
+        ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+        if back_bytes + 1048576 < ram_media:
+            item["error"] = "backing incomplete"
+            continue
+        if not unmount_root(r):
+            item["error"] = "umount failed"
+            continue
+        ok, why = mount_root(r, size_mib=want)
+        if not ok:
+            if mount_root(r, size_mib=cur)[0]:
+                _restore_from_backing(r)
+            item["error"] = "mount failed: %s" % why
+            continue
+        _restore_from_backing(r)
+        # 只校验 media 字节：cache/log 无 backing、空盘起步，重挂后本就为空，不得因缓存文件
+        # 消失而触发整卷回滚重挂（否则每次缩容都会被缓存体积判失败并反复重挂清空）
+        media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
+        now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+        if now_media + 1048576 < back_bytes:
+            unmount_root(r)
+            if mount_root(r, size_mib=cur)[0]:
+                _restore_from_backing(r)
+            item["error"] = "verify failed, rolled back"
+            continue
+        item["applied"] = True
+        log("REBALANCE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
+    return out
+
+
+def backoff_guard():
+    """真实物理内存退避：CRITICAL 时强制回写，仅在应用未运行时卸载容器内卷。"""
+    p = os.path.join(HERE, ".ram_learn.py")
+    if not os.path.isfile(p):
+        return {}
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_learn_backoff", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        b = mod.backoff_decision()
+    except Exception as e:
+        log("BACKOFF_ERR %r" % e)
+        return {}
+    if b.get("level") == "CRITICAL":
+        flush_all(force=True)
+        for r in roots():
+            if not app_running(r["app"]):
+                if unmount_root(r):
+                    log("BACKOFF_UNMOUNT %s" % r["key"])
+    elif b.get("level") in ("CAUTION", "PRESSURE"):
+        # 内存偏紧且应用未运行：按实际占用右调，释放预分配浪费
+        if any(app_running(r["app"]) is False for r in roots()):
+            lock = _apps.acquire_lock(STATE + ".lock")
+            if lock:
+                try:
+                    rebalance(apply=True)
+                finally:
+                    _apps.release_lock(lock)
+    return b
+
+
+def apply_learned_quotas():
+    """按学习配额自动右调（应用运行中由 rebalance 内部跳过，不打断活进程）。"""
+    pending = False
+    for r in roots():
+        if not mounted(r["mount"]):
+            continue
+        lq, la = learned_quota(r)
+        if lq <= 0 or la not in ("shrink", "grow"):
+            continue
+        cur, _ = mounted_stats(r["mount"])
+        if lq != cur:
+            pending = True
+            break
+    if not pending:
+        return []
+    lock = _apps.acquire_lock(STATE + ".lock")
+    if not lock:
+        return []
+    try:
+        res = rebalance(apply=True)
+    finally:
+        _apps.release_lock(lock)
+    applied = [x["key"] for x in res if x.get("applied")]
+    if applied:
+        log("LEARN_QUOTA_APPLY %s" % ",".join(applied))
+    return res
+
+
+def daemon():
+    lock = _apps.acquire_lock(STATE + ".daemon.lock")
+    if not lock:
+        return 0
+    running = [True]
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: running.__setitem__(0, False))
+    last_clean = 0.0
+    last_fast = 0.0
+    last_migrate = 0.0
+    last_backoff = 0.0
+    last_quota = 0.0
+    last_media = 0.0
+    last_daily = ""
+    while running[0]:
+        try:
+            # 每日自动清理（图片/视频/日志/磁盘可下载缓存）：按自然日一次，标记写内存盘 runtime
+            today = time.strftime("%Y-%m-%d")
+            if today != last_daily and daily_due(today):
+                run_daily_clean()
+                mark_daily(today)
+                last_daily = today
+            # 高频高水位保护：内存盘缓存/日志写满前按最旧删除（Chromium 网页缓存写速快）
+            if time.time() - last_fast >= CACHE_CLEAN_INTERVAL:
+                clean_all_high_water()
+                last_fast = time.time()
+            # 应用退出后自动迁移：把未纳管的 cache/log 并入对应内存盘（运行中绝不改 symlink）
+            if time.time() - last_migrate >= AUTO_MIGRATE_INTERVAL:
+                keys = pending_migrate_keys()
+                if keys:
+                    lock = _apps.acquire_lock(STATE + ".lock")
+                    if lock:
+                        try:
+                            migrate(only_keys=set(keys))
+                        finally:
+                            _apps.release_lock(lock)
+                last_migrate = time.time()
+            if time.time() - last_backoff >= 30:
+                backoff_guard()
+                last_backoff = time.time()
+            if time.time() - last_quota >= 60:
+                for r in roots():
+                    if mounted(r["mount"]):
+                        _ensure_cache_dirs(r)
+                        recover_empty_targets(r)
+                apply_learned_quotas()
+                last_quota = time.time()
+            for r in roots():
+                if not mounted(r["mount"]):
+                    restore_root(r)
+                elif FLUSH_MODE == "writeback":
+                    # manual（默认）不回写，仅写入内存盘；关机/手动 flush 强制回写
+                    flush_root(r, force=False)
+            if time.time() - last_clean >= CLEAN_INTERVAL:
+                clean_all()
+                last_clean = time.time()
+            if time.time() - last_media >= MEDIA_CLEAN_INTERVAL:
+                clean_all_media()
+                last_media = time.time()
+        except Exception as e:
+            log("DAEMON_ERR %r" % e)
+        for _ in range(max(1, int(TICK))):
+            if not running[0]:
+                break
+            time.sleep(1)
+    flush_all(force=True)
+    _apps.release_lock(lock)
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for flag in ("plan", "migrate", "rollback", "flush", "clean", "daemon", "status",
+                 "rebalance", "clean-media", "daily-clean"):
+        p.add_argument("--" + flag, action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--only", default="")
+    a = p.parse_args()
+    only = set(x.strip() for x in a.only.split(",") if x.strip()) or None
+    if a.plan or a.status:
+        return plan()
+    if a.rebalance:
+        lock = _apps.acquire_lock(STATE + ".lock")
+        if not lock:
+            print("错误：另一实例正在迁移/回滚/右调", file=sys.stderr)
+            return 1
+        try:
+            res = rebalance(only, apply=bool(a.apply) and not bool(a.dry_run))
+        finally:
+            _apps.release_lock(lock)
+        print(json.dumps({"volumes": res,
+                          "reclaim_mib": sum(x["reclaim_mib"] for x in res),
+                          "applied": [x["key"] for x in res if x["applied"]]},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if a.migrate or a.rollback:
+        lock = _apps.acquire_lock(STATE + ".lock")
+        if not lock:
+            print("错误：另一实例正在迁移/回滚", file=sys.stderr)
+            return 1
+        try:
+            return migrate(only) if a.migrate else rollback(only)
+        finally:
+            _apps.release_lock(lock)
+    if a.flush:
+        # 手动/关机守护调用（ram_shutdown_guard 传 --flush 无 --force）：一律强制回写
+        print("FLUSHED", flush_all(force=True))
+        return 0
+    if a.clean:
+        print(json.dumps(clean_all(dry_run=a.dry_run), ensure_ascii=False))
+        return 0
+    if a.clean_media:
+        print(json.dumps(clean_all_media(dry_run=a.dry_run), ensure_ascii=False))
+        return 0
+    if a.daily_clean:
+        print(json.dumps(run_daily_clean(dry_run=a.dry_run), ensure_ascii=False))
+        return 0
+    if a.daemon:
+        return daemon()
+    p.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

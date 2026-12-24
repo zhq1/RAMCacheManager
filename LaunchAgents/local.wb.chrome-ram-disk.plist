@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.wb.chrome-ram-disk</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/Scripts/chrome_ram_disk.sh</string>
+    <string>watch-chrome</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <!-- Chrome 退出会删除 SingletonLock：WatchPaths 立即触发换链，避免等 300s 定时窗口被用户重新打开 Chrome 抢跑 -->
+  <key>WatchPaths</key>
+  <array>
+    <string>__HOME__/Library/Application Support/Google/Chrome/SingletonLock</string>
+  </array>
+</dict>
+</plist>

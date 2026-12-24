@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "ChromeRAMCache 状态",
+  "version": "1.3.1",
+  "description": "在标签栏最右侧工具栏图标显示内存盘已用/剩余（只读本机指标）",
+  "action": {
+    "default_title": "ChromeRAMCache 状态",
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}

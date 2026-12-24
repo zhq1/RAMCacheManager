@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""微信/QQ 容器内独立内存盘契约与行为测试（隔离到临时 HOME）。"""
+import importlib.util
+import os
+import shutil
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOCIAL_PY = os.path.join(ROOT, "Engine", ".ram_social.py")
+
+
+def load_mod():
+    spec = importlib.util.spec_from_file_location("wb_ram_social_test", SOCIAL_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+class TestSocialContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_mod()
+
+    def test_c01_five_roots_by_default_wechat_disable_opt_in(self):
+        r = self.m.roots()
+        self.assertEqual({x["key"] for x in r},
+                         {"wechat-yo", "wechat-tang", "wechat-yoxiao", "wechat-zhq", "qq"})
+        old = os.environ.get("WB_SOCIAL_DISABLE_WECHAT")
+        try:
+            os.environ["WB_SOCIAL_DISABLE_WECHAT"] = "1"
+            self.assertEqual({x["key"] for x in self.m.roots()}, {"qq"})
+        finally:
+            if old is None:
+                os.environ.pop("WB_SOCIAL_DISABLE_WECHAT", None)
+            else:
+                os.environ["WB_SOCIAL_DISABLE_WECHAT"] = old
+        for x in r:
+            self.assertTrue(x["mount"].endswith("/.wx_ramdisk"))
+            self.assertGreater(x["mib"], 0)
+        self.assertEqual(len({x["mount"] for x in r}), 5)
+
+    def test_c02_relative_symlink_depth(self):
+        m = self.m
+        # rel 已含一级账号目录；回退层数 = rel.count("/")，多一层会越过 data_root
+        self.assertEqual(m.rel_symlink("wxid_a/msg/video"), "../../.wx_ramdisk/wxid_a/msg/video")
+        self.assertEqual(m.rel_symlink("wxid_a/msg/attach"), "../../.wx_ramdisk/wxid_a/msg/attach")
+        self.assertEqual(m.rel_symlink("nt_qq_test/nt_data/Pic"),
+                         "../../.wx_ramdisk/nt_qq_test/nt_data/Pic")
+        self.assertEqual(m.rel_symlink("nt_qq_test/nt_data/Pic/2026-12"),
+                         "../../../.wx_ramdisk/nt_qq_test/nt_data/Pic/2026-12")
+
+    def test_c03_blacklist_never_matches(self):
+        m = self.m
+        paths = ["/u/db_storage/message", "/u/config/xlab", "/u/favorite/data",
+                 "/u/msg/file", "/u/msg/text", "/u/account/login", "/u/sqlite/db",
+                 "/u/Backup/wxid_a", "/u/CloudKit/cache"]
+        self.assertEqual(m._apps.wx_filter_paths("/u", paths, 1), [])
+
+    def test_c04_wechat_media_only_attach_and_video(self):
+        m = self.m
+        self.assertEqual(m.WX_MEDIA_PREFIXES, ("msg/attach", "msg/video"))
+        for forbidden in ("cache", "caches", "xweb", "httpresource", "weappicon", "opensdk"):
+            self.assertIn(forbidden, m.WX_FORBIDDEN_WECHAT_NAMES)
+        raw = m._apps.wx_filter_paths("/u", ["/u/msg/attach", "/u/msg/video", "/u/msg/file",
+                                             "/u/cache", "/u/business/xweb", "/u/temp",
+                                             "/u/resource", "/u/config/db", "/u/2026-12/video"], 1)
+        self.assertNotIn("msg/file", raw)
+        self.assertNotIn("2026-12/video", raw)
+        self.assertNotIn("config/db", raw)
+        kept = [r for r in raw if r.split("/")[-1].lower() in m.WX_MEDIA_ONLY_NAMES
+                and any(r.startswith(p) for p in m.WX_MEDIA_PREFIXES)]
+        self.assertEqual(kept, ["msg/attach", "msg/video"])
+
+    def test_c05_wiring_and_mount_chmod(self):
+        self.assertIn("__REPO__/Engine/.ram_social.py", read("LaunchAgents/local.wb.social-ram.plist"))
+        self.assertIn("<key>RunAtLoad</key>", read("LaunchAgents/local.wb.social-ram.plist"))
+        guard = read("Scripts/ram_shutdown_guard.swift")
+        self.assertIn(".ram_social.py", guard)
+        self.assertIn('flushOne(reason, socialScript, "social")', guard)
+        entry = read("Scripts/内存盘.command")
+        for token in ("social plan", "social migrate", "social rollback", "social flush",
+                      "social clean", "social daily-clean", "local.wb.social-ram",
+                      'social)               shift; cmd_social "$@" ;;'):
+            self.assertIn(token, entry)
+        s = read("Engine/.ram_social.py")
+        self.assertIn('"/bin/chmod", "777", mp', s)
+        self.assertIn(".wb_write_test", s)
+        self.assertIn("HttpResource", s)
+        self.assertNotIn('if r["kind"] == "wechat" or not mounted(r["mount"]):', s)
+        self.assertIn("(signal.SIGTERM, signal.SIGINT, signal.SIGHUP)", s)
+        self.assertNotIn("for s in (SIGTERM,", s)
+        self.assertIn('"-o", "nobrowse"', s, "容器内卷必须 nobrowse，不在桌面显示图标")
+        self.assertIn("def recover_empty_targets(r):", s)
+        self.assertIn("RECOVER_EMPTY_RAM", s)
+        self.assertIn("def apply_learned_quotas():", s)
+        self.assertIn("def learned_quota(r):", s)
+        self.assertIn("def volume_used_bytes(r):", s)
+        self.assertIn("def _unlink_backing_copy(", s)
+
+
+class TestSocialBehavior(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = self.tmp.name
+        m = load_mod()
+        self.m = m
+        m.HOME = base
+        m.BACK_ROOT = os.path.join(base, "backing")
+        m.STATE = os.path.join(base, "state.json")
+        m.LOG = os.path.join(base, "social.log")
+        m.ARCHIVE_PARENT = os.path.join(base, "archive")
+        m.MIN_BYTES = 1
+        m.MAX_INTERVAL = 0
+        m.mounted = lambda mp: os.path.isdir(mp)
+        m.mount_root = lambda r: (True, "mock")
+        m.unmount_root = lambda r: True
+        m.app_running = lambda app: False
+        self.root = {
+            "key": "wechat-test", "app": "WeChat", "kind": "wechat", "mib": 64,
+            "data_root": os.path.join(base, "xwechat_files"),
+            "mount": os.path.join(base, "xwechat_files", ".wx_ramdisk"),
+        }
+        os.makedirs(self.root["mount"])
+        self.user = "wxid_test_1234"
+        self.vdir = os.path.join(self.root["data_root"], self.user, "msg/video")
+        os.makedirs(self.vdir)
+        with open(os.path.join(self.vdir, "a.mp4"), "wb") as f:
+            f.write(b"video-data")
+        self.adir = os.path.join(self.root["data_root"], self.user, "msg/attach")
+        os.makedirs(self.adir)
+        with open(os.path.join(self.adir, "a.jpg"), "wb") as f:
+            f.write(b"image-data")
+        self.cdir = os.path.join(self.root["data_root"], self.user, "cache")
+        os.makedirs(self.cdir)
+        with open(os.path.join(self.cdir, "HttpResource.dat"), "wb") as f:
+            f.write(b"localization-resource")
+        self.tdir = os.path.join(self.root["data_root"], self.user, "temp")
+        os.makedirs(self.tdir)
+        with open(os.path.join(self.tdir, "old.tmp"), "wb") as f:
+            f.write(b"x" * 1024)
+        past = time.time() - 200 * 3600
+        os.utime(os.path.join(self.tdir, "old.tmp"), (past, past))
+        m.roots = lambda: [self.root]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_b01_migrate_media_only_writeback_rollback(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        src = os.path.join(r["data_root"], rel)
+        self.assertTrue(m.is_linked(src, rel))
+        self.assertEqual(os.readlink(src), m.rel_symlink(rel))
+        # 关键回归：symlink 必须真实解析到内存盘目标，不得断链
+        self.assertTrue(os.path.isdir(src), "微信 symlink 断链")
+        self.assertEqual(os.path.realpath(src), os.path.realpath(m.ram_of(r, rel)))
+        self.assertTrue(m.is_linked(os.path.join(r["data_root"], self.user, "msg/attach"),
+                                    self.user + "/msg/attach"))
+        self.assertTrue(os.path.isdir(os.path.join(r["data_root"], self.user, "msg/attach")))
+        # cache(HttpResource)、temp 保持磁盘真实目录
+        self.assertFalse(os.path.islink(self.cdir))
+        self.assertFalse(os.path.islink(self.tdir))
+        self.assertTrue(os.path.isfile(os.path.join(self.cdir, "HttpResource.dat")))
+        # 历史图片视频已复制到内存盘 + backing，新增附件按 30s 回写
+        self.assertTrue(os.path.isfile(os.path.join(m.ram_of(r, rel), "a.mp4")))
+        with open(os.path.join(m.ram_of(r, rel), "new.mp4"), "wb") as f:
+            f.write(b"new-video")
+        self.assertGreater(m.flush_root(r, force=True), 0)
+        self.assertTrue(os.path.isfile(os.path.join(m.backing_of(r, rel), "new.mp4")))
+        bk_path = os.path.join(os.path.dirname(m.STATE), "ram_backing_io.json")
+        import json as _json
+        bk = _json.load(open(bk_path, encoding="utf-8"))
+        day = time.strftime("%F")
+        self.assertGreaterEqual(bk["days"][day]["to_disk"], 8,
+                                "回写字节必须计入内存盘往真实磁盘流量")
+        self.assertEqual(m.rollback(), 0)
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isfile(os.path.join(src, "a.mp4")))
+
+    def test_b02_running_app_refuses_migration(self):
+        m = self.m
+        m.app_running = lambda app: True
+        self.assertEqual(m.migrate(), 0)
+        self.assertFalse(os.path.islink(os.path.join(self.root["data_root"], self.user, "msg/video")))
+
+    def test_b03_capacity_guard(self):
+        m = self.m
+        self.root["mib"] = 1
+        with open(os.path.join(self.vdir, "big.mp4"), "wb") as f:
+            f.write(b"x" * (900 * 1024))
+        self.assertEqual(m.migrate(), 1)
+        self.assertFalse(os.path.islink(os.path.join(self.root["data_root"], self.user, "msg/video")))
+
+    def test_b04_clean_never_deletes_media(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        p = os.path.join(m.ram_of(r, self.user + "/msg/video"), "a.mp4")
+        past = time.time() - 200 * 3600
+        os.utime(p, (past, past))
+        d, mb = m.clean_root(r)
+        self.assertEqual(d, 0)
+        self.assertTrue(os.path.isfile(p))
+        self.assertTrue(os.path.isfile(os.path.join(self.cdir, "HttpResource.dat")))
+        # QQ 的 cache 类（log）按高水位清理
+        r["kind"] = "qq"
+        r["app"] = "QQ"
+        r["mib"] = 2
+        logdir = os.path.join(r["data_root"], "nt_qq_test", "nt_data", "log")
+        os.makedirs(logdir)
+        for i in range(2):
+            fp = os.path.join(logdir, "l%d.log" % i)
+            with open(fp, "wb") as f:
+                f.write(b"y" * (300 * 1024))
+        self.assertEqual(m.migrate(), 0)
+        ram_log = m.ram_of(r, "nt_qq_test/nt_data/log")
+        # 迁移时旧 log 已丢弃（cache/log 空盘起步），此处写 5 个新日志触发 >60% 高水位
+        for i in range(2, 7):
+            fp = os.path.join(ram_log, "l%d.log" % i)
+            with open(fp, "wb") as f:
+                f.write(b"y" * (300 * 1024))
+            now = time.time() - (6 - i) * 10
+            os.utime(fp, (now, now))
+        d2, _ = m.clean_root(r)
+        self.assertGreater(d2, 0)
+        self.assertLess(m.dir_size(r["mount"]), r["mib"] * 1048576 * 0.75)
+
+    def test_c06_manual_flush_only_on_force_or_writeback_mode(self):
+        """默认 manual：日常不回写 SSD，仅 force（关机/手动 flush/回滚/退避）才写磁盘。"""
+        m = self.m
+        src = read("Engine/.ram_social.py")
+        self.assertIn('os.environ.get("WB_SOCIAL_FLUSH_MODE", "manual")', src)
+        self.assertIn("def daily_due(today=None):", src)
+        self.assertIn("def run_daily_clean(dry_run=False, now=None):", src)
+        self.assertIn("def clean_disk_caches(dry_run=False, now=None):", src)
+        self.assertIn('print("FLUSHED", flush_all(force=True))', src,
+                      "手动/关机 --flush 必须强制回写")
+        self.assertIn("elif FLUSH_MODE == \"writeback\":", src,
+                      "daemon 日常仅 writeback 模式才调用 flush_root")
+        self.assertIn("run_daily_clean()\n                mark_daily(today)", src)
+
+    def test_c06b_clean_disk_caches_scope_ttl_and_symlink(self):
+        m, r = self.m, self.root
+        now = time.time()
+        old = now - 8 * 86400
+        rel_cache = os.path.join(self.user, "cache", "2026-12")
+
+        def mk(rel, old_file=True, data=b"x" * 32):
+            p = os.path.join(r["data_root"], rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            if old_file:
+                os.utime(p, (old, old))
+            return p
+
+        wx_old = [mk(rel_cache + "/Sns/old.jpg"), mk(rel_cache + "/Message/old.mp4"),
+                  mk(rel_cache + "/Emoticon/old.gif"), mk(rel_cache + "/WeAppIcon/old.png")]
+        wx_new = mk(rel_cache + "/Sns/new.jpg", old_file=False)
+        wx_http = mk(rel_cache + "/HttpResource/loc.txt")
+        wx_non_month = mk(self.user + "/cache/foo/Sns/old.jpg")
+        wx_biz = mk(self.user + "/business/sns/keep.dat")
+        # 例外目录名（大小写不敏感）与 symlink 文件不得跟随删除
+        target = os.path.join(self.tmp.name, "outside.dat")
+        with open(target, "wb") as f:
+            f.write(b"target")
+        os.utime(target, (old, old))
+        linkp = os.path.join(r["data_root"], rel_cache, "Sns", "link.jpg")
+        os.symlink(target, linkp)
+        os.utime(linkp, (old, old), follow_symlinks=False)
+
+        qq = {"key": "qq-test", "app": "QQ", "kind": "qq", "mib": 64,
+              "data_root": os.path.join(self.tmp.name, "QQ"),
+              "mount": os.path.join(self.tmp.name, "QQ", ".wx_ramdisk")}
+        os.makedirs(qq["mount"], exist_ok=True)
+        q = qq["data_root"]
+
+        def mkq(rel, old_file=True):
+            p = os.path.join(q, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b"q" * 32)
+            if old_file:
+                os.utime(p, (old, old))
+            return p
+
+        qq_old = [mkq("nt_qq_x/nt_data/log-cache/old.log"),
+                  mkq("Partitions/qq-browser-1/Cache/old.bin"),
+                  mkq("Partitions/qq-browser-1/Code Cache/old.js"),
+                  mkq("Partitions/qq-browser-1/IndexedDB/old.db"),
+                  mkq("Partitions/qqnt_1/Cache/old.bin")]
+        qq_new = mkq("Partitions/qq-browser-1/Cache/new.bin", old_file=False)
+        m.roots = lambda: [r, qq]
+
+        # dry-run 只统计不删除
+        d0 = m.clean_disk_caches(dry_run=True, now=now)
+        self.assertEqual(d0["deleted_files"], 6)
+        for p in wx_old + qq_old[:2]:
+            self.assertTrue(os.path.isfile(p), "dry-run 不得删除: " + p)
+
+        d = m.clean_disk_caches(now=now)
+        self.assertEqual(d["deleted_files"], 6)
+        for p in wx_old:
+            self.assertFalse(os.path.exists(p), "过期微信 Sns/Message/Emoticon/WeAppIcon 应删: " + p)
+        for p in qq_old[:2]:
+            self.assertFalse(os.path.exists(p), "过期 QQ log-cache / qq-browser Cache 应删: " + p)
+        for p in (wx_new, wx_http, wx_non_month, wx_biz, qq_new) + tuple(qq_old[2:]):
+            self.assertTrue(os.path.isfile(p), "不在清理范围/未过期不得删除: " + p)
+        self.assertTrue(os.path.isfile(target), "symlink 目标不得被删")
+        self.assertTrue(os.path.islink(linkp))
+
+    def test_c06c_daily_clean_includes_media_and_backing_sync(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        ram_p = os.path.join(m.ram_of(r, rel), "a.mp4")
+        back_p = os.path.join(m.backing_of(r, rel), "a.mp4")
+        old = time.time() - 200 * 86400
+        os.utime(ram_p, (old, old))
+        res = m.run_daily_clean()
+        self.assertGreaterEqual(res["media"].get(r["key"], {}).get("deleted_files", 0), 1)
+        self.assertFalse(os.path.exists(ram_p), "过期媒体应从内存盘删除")
+        self.assertFalse(os.path.exists(back_p), "同步删除 backing 副本防止回灌复活")
+        self.assertIn("disk_cache", res)
+        self.assertIn("cache", res)
+
+    def test_c06d_daily_mark_prevents_repeat_same_day(self):
+        m = self.m
+        rt = os.path.join(self.tmp.name, "runtime")
+        old_env = os.environ.get("WB_RAM_RUNTIME_DIR")
+        os.environ["WB_RAM_RUNTIME_DIR"] = rt
+        try:
+            self.assertTrue(m.daily_due("2026-12-23"))
+            m.mark_daily("2026-12-23")
+            self.assertFalse(m.daily_due("2026-12-23"))
+            self.assertTrue(m.daily_due("2026-12-24"), "跨日必须再次触发")
+            with open(os.path.join(rt, m.DAILY_MARK_NAME), encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "2026-12-23")
+        finally:
+            if old_env is None:
+                os.environ.pop("WB_RAM_RUNTIME_DIR", None)
+            else:
+                os.environ["WB_RAM_RUNTIME_DIR"] = old_env
+
+    def test_c06_manual_flush_runtime_behavior(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        ram_new = os.path.join(m.ram_of(r, rel), "manual_only.mp4")
+        back_new = os.path.join(m.backing_of(r, rel), "manual_only.mp4")
+        with open(ram_new, "wb") as f:
+            f.write(b"only-in-ram")
+        old_mode = m.FLUSH_MODE
+        try:
+            m.FLUSH_MODE = "manual"
+            self.assertEqual(m.flush_root(r), 0, "manual 模式非 force 不得回写")
+            self.assertEqual(m.flush_root(r, force=False), 0)
+            self.assertFalse(os.path.exists(back_new), "未 force 时不得落盘")
+            self.assertGreaterEqual(m.flush_root(r, force=True), 1, "force 必须回写")
+            self.assertTrue(os.path.isfile(back_new))
+            # writeback 模式回退旧行为
+            m.FLUSH_MODE = "writeback"
+            ram_b = os.path.join(m.ram_of(r, rel), "wb_mode.mp4")
+            back_b = os.path.join(m.backing_of(r, rel), "wb_mode.mp4")
+            with open(ram_b, "wb") as f:
+                f.write(b"x" * 2048)
+            self.assertGreaterEqual(m.flush_root(r), 1)
+            self.assertTrue(os.path.isfile(back_b))
+        finally:
+            m.FLUSH_MODE = old_mode
+
+    def test_b06_restore_root_recovers_media_from_backing(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        back = m.backing_of(r, rel)
+        with open(os.path.join(back, "history.mp4"), "wb") as f:
+            f.write(b"history")
+        shutil.rmtree(m.ram_of(r, rel))
+        m.mounted = lambda mp: False
+        seen = {}
+
+        def fake_mount(root, size_mib=None):
+            seen["size"] = size_mib
+            return True, "mock remount"
+
+        m.mount_root = fake_mount
+        self.assertTrue(m.restore_root(r))
+        self.assertIsNotNone(seen.get("size"), "恢复挂载必须按实际占用右调容量")
+        self.assertLessEqual(seen["size"], r["mib"])
+        self.assertGreaterEqual(seen["size"], m.SIZE_MIN_MIB)
+        self.assertTrue(os.path.isfile(os.path.join(m.ram_of(r, rel), "history.mp4")))
+
+    def test_b07_right_size_mib_matrix(self):
+        m = self.m
+        cases = [
+            (0, 192, 64), (5, 192, 64), (12, 192, 64), (20, 192, 64),
+            (58, 192, 96), (100, 192, 160), (160, 192, 192), (672, 896, 896),
+            (30, 64, 64), (500, 256, 256),
+        ]
+        for used, ceiling, want in cases:
+            with self.subTest(used=used, ceiling=ceiling):
+                self.assertEqual(m.right_size_mib(used, ceiling), want)
+        # 目标容量必须能容纳当前占用 + 至少 32MiB 余量（未触顶时）
+        for used in (0, 10, 50, 100):
+            t = m.right_size_mib(used, 1024)
+            self.assertGreaterEqual(t, used + 32 if t < 1024 else t)
+
+    def test_b08_rebalance_dry_run_reports_reclaim_without_touching(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        r["mib"] = 192
+        m.mounted_stats = lambda mp: (192, 10)
+        m.app_running = lambda app: False
+        calls = {"umount": 0, "flush": 0}
+        m.unmount_root = lambda root: calls.__setitem__("umount", calls["umount"] + 1) or True
+        m.flush_root = lambda root, force=False: calls.__setitem__("flush", calls["flush"] + 1) or 0
+        res = m.rebalance(apply=False)
+        item = [x for x in res if x["key"] == r["key"]][0]
+        self.assertEqual(item["current_mib"], 192)
+        self.assertEqual(item["target_mib"], 64)
+        self.assertEqual(item["reclaim_mib"], 128)
+        self.assertFalse(item["applied"])
+        self.assertEqual(calls, {"umount": 0, "flush": 0}, "试算不得卸载或回写")
+        # 应用态：应用运行中必须跳过
+        m.app_running = lambda app: True
+        res2 = m.rebalance(apply=True)
+        self.assertFalse([x for x in res2 if x["key"] == r["key"]][0]["applied"])
+        self.assertEqual(calls["umount"], 0)
+
+    def test_b05_qq_targets_persist_after_link(self):
+        m, r = self.m, self.root
+        r["kind"] = "qq"
+        r["app"] = "QQ"
+        nd = os.path.join(r["data_root"], "nt_qq_test", "nt_data")
+        os.makedirs(os.path.join(nd, "Pic"))
+        os.makedirs(os.path.join(nd, "Video"))
+        with open(os.path.join(nd, "Pic", "a.jpg"), "wb") as f:
+            f.write(b"img")
+        rels = [p for p, _ in m.plan_targets(r)]
+        self.assertIn("nt_qq_test/nt_data/Pic", rels)
+        self.assertIn("nt_qq_test/nt_data/Video", rels)
+        self.assertEqual(m.migrate(), 0)
+        after = [p for p, _ in m.plan_targets(r)]
+        self.assertIn("nt_qq_test/nt_data/Pic", after)
+        self.assertIn("nt_qq_test/nt_data/Video", after)
+        for rel in ("nt_qq_test/nt_data/Pic", "nt_qq_test/nt_data/Video"):
+            src = os.path.join(r["data_root"], rel)
+            self.assertTrue(os.path.isdir(src), "QQ symlink 断链: " + rel)
+            self.assertEqual(os.path.realpath(src), os.path.realpath(m.ram_of(r, rel)))
+        with open(os.path.join(m.ram_of(r, "nt_qq_test/nt_data/Pic"), "b.jpg"), "wb") as f:
+            f.write(b"img2")
+        self.assertGreaterEqual(m.flush_root(r, force=True), 1)
+
+
+    def test_b06_learned_quota_drives_rebalance(self):
+        m, r = self.m, self.root
+        r["mib"] = 192
+        m.mounted = lambda mp: True
+        m.mounted_stats = lambda mp: (192, 58)
+        st = os.path.join(self.tmp.name, "learn_quota.state")
+        with open(st, "w", encoding="utf-8") as f:
+            import json
+            json.dump({"quota": {"spaces": {
+                "wechat-test": {"action": "shrink", "target_mib": 64}}}}, f)
+        old_env = os.environ.get("WB_RAM_LEARN_STATE")
+        os.environ["WB_RAM_LEARN_STATE"] = st
+        try:
+            res = m.rebalance(apply=False)
+            item = [x for x in res if x["key"] == "wechat-test"][0]
+            self.assertEqual(item["quota_action"], "shrink")
+            self.assertEqual(item["target_mib"], 64, "学习配额优先于即时右调 96")
+            self.assertEqual(item["reclaim_mib"], 128)
+            # 无学习配额时回退即时右调
+            with open(st, "w", encoding="utf-8") as f:
+                json.dump({}, f)
+            res2 = m.rebalance(apply=False)
+            item2 = [x for x in res2 if x["key"] == "wechat-test"][0]
+            self.assertEqual(item2["target_mib"], m.right_size_mib(58, 192))
+        finally:
+            if old_env is None:
+                os.environ.pop("WB_RAM_LEARN_STATE", None)
+            else:
+                os.environ["WB_RAM_LEARN_STATE"] = old_env
+
+    def test_b08_snapshot_seconds_ignore_nanosecond_jitter(self):
+        m = self.m
+        d1 = os.path.join(self.tmp.name, "snap1")
+        d2 = os.path.join(self.tmp.name, "snap2")
+        os.makedirs(d1)
+        os.makedirs(d2)
+        base = 1797685489
+        for d, ns in ((d1, base * 1000000000 + 628157307),
+                      (d2, base * 1000000000)):
+            p = os.path.join(d, "f.bin")
+            with open(p, "wb") as f:
+                f.write(b"x" * 512)
+            os.utime(p, ns=(ns, ns))
+        a, b = m.snapshot(d1), m.snapshot(d2)
+        self.assertEqual(a["f.bin"], b["f.bin"], "快照 mtime 必须为秒级整数")
+        self.assertEqual(m.changed_bytes(a, b), 0,
+                         "仅纳秒差异不得误判为变更（否则每次回写重复计数/全量 rsync）")
+        with open(os.path.join(d2, "f.bin"), "wb") as f:
+            f.write(b"y" * 600)
+        m2 = m.snapshot(d2)
+        self.assertEqual(m.changed_bytes(a, m2), 600)
+
+    def test_b07_power_loss_empty_ram_restores_backing(self):
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        ram_video = m.ram_of(r, self.user + "/msg/video")
+        back_video = m.backing_of(r, self.user + "/msg/video")
+        self.assertTrue(os.path.isfile(os.path.join(ram_video, "a.mp4")))
+        # 模拟突然断电重启：RAM 卷内容全空，磁盘 backing 完整
+        for name in os.listdir(ram_video):
+            os.unlink(os.path.join(ram_video, name))
+        self.assertEqual(m.recover_empty_targets(r), 1)
+        self.assertTrue(os.path.isfile(os.path.join(ram_video, "a.mp4")), "应从 backing 恢复")
+        # 再次清空后直接 flush：不得用空目录 --delete 抹掉 backing
+        for name in os.listdir(ram_video):
+            os.unlink(os.path.join(ram_video, name))
+        m.flush_root(r, force=True)
+        self.assertTrue(os.path.isfile(os.path.join(back_video, "a.mp4")), "backing 不得被清空")
+        self.assertTrue(os.path.isfile(os.path.join(ram_video, "a.mp4")), "flush 前先恢复 RAM")
+
+    def test_b08_unmount_root_detaches_ram_device(self):
+        # 使用独立模块实例：setUp 将 self.m.unmount_root 替换为 mock
+        m = load_mod()
+        r = self.root
+        calls = []
+
+        def fake_run(args, **kw):
+            calls.append(list(args))
+            if args[:3] == ["/usr/bin/hdiutil", "info"]:
+                return 0, ("image-path      : ram://393216\n"
+                           "/dev/disk16\t\t%s\n" % r["mount"]), ""
+            return 0, "", ""
+
+        m._run = fake_run
+        m.mounted = lambda mp: True
+        self.assertEqual(m._ram_device_for(r["mount"]), "/dev/disk16")
+        self.assertTrue(m.unmount_root(r))
+        self.assertIn(["/sbin/umount", r["mount"]], calls)
+        self.assertIn(["/usr/bin/hdiutil", "detach", "/dev/disk16", "-force"], calls,
+                      "umount 后必须 detach，避免残留 ram 设备占用内存")
+        # 未挂载时不动作
+        calls.clear()
+        m.mounted = lambda mp: False
+        self.assertTrue(m.unmount_root(r))
+        self.assertEqual(calls, [])
+
+    # ---------- 2026-12-24：微信/QQ 垃圾缓存与日志入内存盘（用完即删） ----------
+
+    def _make_wx_cache_fixture(self):
+        m, r, base = self.m, self.root, self.tmp.name
+        appdata = os.path.join(base, "app_data")
+        r["annex"] = {"appdata": appdata}
+
+        def mk(path, data=b"cache-data"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+
+        udir = os.path.join(r["data_root"], self.user)
+        mk(os.path.join(udir, "cache/2026-12/Sns/s.jpg"))
+        mk(os.path.join(udir, "cache/2026-12/Message/m.mp4"))
+        mk(os.path.join(udir, "cache/2026-12/Emoticon/e.gif"))
+        mk(os.path.join(udir, "cache/2026-12/WeAppIcon/w.png"))
+        mk(os.path.join(udir, "cache/2026-12/HttpResource/zh.txt"))
+        mk(os.path.join(udir, "cache/other/Sns/x.jpg"))
+        for sub in m.WX_EMOTICON_CACHE_SUBS:
+            mk(os.path.join(udir, "business/emoticon", sub, "x.dat"))
+        mk(os.path.join(udir, "business/xweb/mmkv/state"))
+        mk(os.path.join(udir, "business/sns/feed.dat"))
+        mk(os.path.join(appdata, "log/mm_20261224.xlog"))
+        webprof = os.path.join(appdata, "radium/web/profiles/multitab_abc")
+        for sub in ("Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache",
+                    "DawnWebGPUCache", "Shared Dictionary", "IndexedDB", "Local Storage",
+                    "Cookies", "Service Worker"):
+            mk(os.path.join(webprof, sub, "f.bin"))
+        return appdata, udir, webprof
+
+    def test_c07_wechat_cache_and_appdata_targets_scope(self):
+        m, r = self.m, self.root
+        appdata, udir, webprof = self._make_wx_cache_fixture()
+        rels = dict(m.plan_targets(r))
+        u = self.user
+        for sub in ("Sns", "Message", "Emoticon", "WeAppIcon"):
+            rel = "%s/cache/2026-12/%s" % (u, sub)
+            self.assertEqual(rels.get(rel), "cache", rel)
+        for sub in m.WX_EMOTICON_CACHE_SUBS:
+            self.assertEqual(rels.get("%s/business/emoticon/%s" % (u, sub)), "cache", sub)
+        self.assertEqual(rels.get(m.APP_PREFIX + "log"), "log")
+        for sub in ("Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache",
+                    "DawnWebGPUCache", "Shared Dictionary"):
+            self.assertEqual(
+                rels.get(m.APP_PREFIX + "radium/web/profiles/multitab_abc/" + sub), "cache", sub)
+        joined = "\n".join(rels)
+        for banned in ("HttpResource", "cache/other", "xweb", "business/sns",
+                       "IndexedDB", "Local Storage", "Cookies", "Service Worker"):
+            self.assertNotIn(banned, joined, "禁止纳管: " + banned)
+        self.assertNotIn("temp", joined)
+
+    def test_c08_appdata_symlink_and_cache_empty_start_migration(self):
+        m, r = self.m, self.root
+        appdata, udir, webprof = self._make_wx_cache_fixture()
+        # 相对 symlink 必须解析到内存盘真实目标（无断链）
+        for rel in (m.APP_PREFIX + "log",
+                    m.APP_PREFIX + "radium/web/profiles/multitab_abc/Cache",
+                    "%s/cache/2026-12/Sns" % self.user,
+                    "%s/business/emoticon/Persist" % self.user):
+            src = m.resolve_target(r, rel)
+            link = m.rel_symlink(rel)
+            self.assertTrue(link.startswith("../"), link)
+            self.assertEqual(os.path.normpath(os.path.join(os.path.dirname(src), link)),
+                             os.path.normpath(m.ram_of(r, rel)), rel)
+        self.assertEqual(m.migrate(), 0)
+        for rel, kind in m.plan_targets(r):
+            src = m.resolve_target(r, rel)
+            self.assertTrue(m.is_linked(src, rel), "未迁移: " + rel)
+            self.assertTrue(os.path.isdir(src), "断链: " + rel)
+            self.assertEqual(os.path.realpath(src), os.path.realpath(m.ram_of(r, rel)), rel)
+            if kind in ("cache", "log"):
+                self.assertFalse(os.path.exists(m.backing_of(r, rel)),
+                                 "cache/log 不得写 backing: " + rel)
+        # 旧缓存已丢弃（空盘起步）；状态目录仍在真实磁盘且未被链接
+        sns_ram = m.ram_of(r, "%s/cache/2026-12/Sns" % self.user)
+        self.assertFalse(os.path.exists(os.path.join(sns_ram, "s.jpg")))
+        idb = os.path.join(webprof, "IndexedDB")
+        self.assertFalse(os.path.islink(idb))
+        self.assertTrue(os.path.isfile(os.path.join(idb, "f.bin")))
+        self.assertTrue(os.path.isfile(os.path.join(webprof, "Cookies", "f.bin")))
+        # media 仍复制历史 + backing
+        self.assertTrue(os.path.isfile(
+            os.path.join(m.backing_of(r, self.user + "/msg/video"), "a.mp4")))
+        # 新写入的缓存/日志 force flush 不回写 SSD
+        log_ram = m.ram_of(r, m.APP_PREFIX + "log")
+        with open(os.path.join(log_ram, "new.xlog"), "wb") as f:
+            f.write(b"log-new")
+        with open(os.path.join(sns_ram, "new.jpg"), "wb") as f:
+            f.write(b"img-new")
+        m.flush_root(r, force=True)
+        self.assertFalse(os.path.exists(m.backing_of(r, m.APP_PREFIX + "log")))
+        self.assertFalse(os.path.exists(m.backing_of(r, "%s/cache/2026-12/Sns" % self.user)))
+        self.assertTrue(os.path.isfile(os.path.join(log_ram, "new.xlog")))
+
+    def test_c09_clean_root_cache_log_ttl_and_high_water(self):
+        m, r = self.m, self.root
+        self._make_wx_cache_fixture()
+        self.assertEqual(m.migrate(), 0)
+        now = time.time()
+        sns = m.ram_of(r, "%s/cache/2026-12/Sns" % self.user)
+        logd = m.ram_of(r, m.APP_PREFIX + "log")
+
+        def put(d, name, age_h, size=100):
+            p = os.path.join(d, name)
+            with open(p, "wb") as f:
+                f.write(b"x" * size)
+            os.utime(p, (now - age_h * 3600, now - age_h * 3600))
+            return p
+
+        old_cache = put(sns, "old.jpg", 25)
+        fresh_cache = put(sns, "fresh.jpg", 1)
+        old_log = put(logd, "old.xlog", 2)
+        fresh_log = put(logd, "fresh.xlog", 0.2)
+        media_old = os.path.join(m.ram_of(r, self.user + "/msg/video"), "a.mp4")
+        os.utime(media_old, (now - 200 * 86400, now - 200 * 86400))
+        d, _ = m.clean_root(r, now=now)
+        self.assertEqual(d, 2)
+        self.assertFalse(os.path.exists(old_cache), "cache 24h TTL 应删")
+        self.assertFalse(os.path.exists(old_log), "log 12h TTL 应删")
+        self.assertTrue(os.path.isfile(fresh_cache))
+        self.assertTrue(os.path.isfile(fresh_log))
+        self.assertTrue(os.path.isfile(media_old), "clean_root 不得删 media")
+        # 高水位：mib=1 → 占用 >60% 触发，按 mtime 最旧删到 <=40%
+        r["mib"] = 1
+        for p in (fresh_cache, fresh_log):
+            os.unlink(p)
+        for i in range(10):
+            put(sns, "c%02d.bin" % i, 0.5 - i * 0.01, 100 * 1024)
+        self.assertGreater(m.dir_size(r["mount"]), int(1048576 * m.CACHE_HIGH_WATER))
+        d2, _ = m.clean_root(r, now=now)
+        self.assertGreater(d2, 0)
+        self.assertLessEqual(m.dir_size(r["mount"]), int(1048576 * m.CACHE_LOW_WATER))
+        self.assertFalse(os.path.exists(os.path.join(sns, "c00.bin")), "最旧应先删")
+        self.assertTrue(os.path.isfile(os.path.join(sns, "c09.bin")), "最新应保留")
+        # daemon 高频高水位钩子可独立调用
+        if hasattr(m, "clean_all_high_water"):
+            self.assertIsInstance(m.clean_all_high_water(), dict)
+
+    def test_c10_qq_cache_targets_and_state_excluded(self):
+        m, r = self.m, self.root
+        r["kind"] = "qq"
+        r["app"] = "QQ"
+        base = r["data_root"]
+
+        def mk(rel, data=b"q" * 64):
+            p = os.path.join(base, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            return p
+
+        mk("nt_qq_test/nt_data/Pic/a.jpg")
+        mk("nt_qq_test/nt_data/log/l.log")
+        for sub in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache",
+                    "DawnWebGPUCache", "Shared Dictionary"):
+            mk("Partitions/qq-browser-1/%s/f.bin" % sub)
+        for sub in ("IndexedDB", "Local Storage", "Cookies", "Session Storage"):
+            mk("Partitions/qq-browser-1/%s/f.bin" % sub)
+        mk("Partitions/qq-browser-1/Preferences")
+        mk("Partitions/qqnt_2/Cache/f.bin")
+        mk("Partitions/qqnt_2/IndexedDB/x.db")
+        mk("Partitions/other/Cache/f.bin")
+        for sub in ("Emoji", "WeatherBgCache", "PokeFace", "Log"):
+            mk("global/nt_data/%s/f.bin" % sub)
+        mk("global/nt_data/mmkv/state.bin")
+        rels = dict(m.plan_targets(r))
+        for sub in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache",
+                    "DawnWebGPUCache", "Shared Dictionary"):
+            self.assertEqual(rels.get("Partitions/qq-browser-1/" + sub), "cache", sub)
+        self.assertEqual(rels.get("Partitions/qqnt_2/Cache"), "cache")
+        for sub in ("Emoji", "WeatherBgCache", "PokeFace"):
+            self.assertEqual(rels.get("global/nt_data/" + sub), "cache", sub)
+        self.assertEqual(rels.get("global/nt_data/Log"), "log")
+        self.assertEqual(rels.get("nt_qq_test/nt_data/log"), "log")
+        for banned in ("Partitions/qq-browser-1/IndexedDB",
+                       "Partitions/qq-browser-1/Local Storage",
+                       "Partitions/qq-browser-1/Cookies",
+                       "Partitions/qq-browser-1/Preferences",
+                       "Partitions/qqnt_2/IndexedDB", "Partitions/other/Cache",
+                       "global/nt_data/mmkv"):
+            self.assertNotIn(banned, rels, "禁止纳管: " + banned)
+        self.assertEqual(m.migrate(), 0)
+        # 状态目录仍为真实磁盘且文件保留
+        for sub in ("IndexedDB", "Local Storage", "Cookies", "Session Storage"):
+            p = os.path.join(base, "Partitions/qq-browser-1", sub)
+            self.assertFalse(os.path.islink(p), sub)
+            self.assertTrue(os.path.isfile(os.path.join(p, "f.bin")), sub)
+        self.assertTrue(os.path.isfile(os.path.join(base, "Partitions/qq-browser-1/Preferences")))
+        self.assertTrue(os.path.isfile(os.path.join(base, "Partitions/other/Cache/f.bin")))
+        qb_cache = os.path.join(base, "Partitions/qq-browser-1/Cache")
+        self.assertTrue(os.path.islink(qb_cache))
+        self.assertEqual(os.path.realpath(qb_cache),
+                         os.path.realpath(m.ram_of(r, "Partitions/qq-browser-1/Cache")))
+        self.assertFalse(os.path.exists(m.backing_of(r, "Partitions/qq-browser-1/Cache")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(m.backing_of(r, "nt_qq_test/nt_data/Pic"), "a.jpg")))
+
+    def test_c11_pending_detect_daemon_wiring_and_rollback_cache(self):
+        m, r = self.m, self.root
+        self._make_wx_cache_fixture()
+        self.assertIn(r["key"], m.pending_migrate_keys())
+        m.app_running = lambda app: True
+        self.assertEqual(m.pending_migrate_keys(), [], "应用运行中不得自动迁移/改 symlink")
+        m.app_running = lambda app: False
+        src = read("Engine/.ram_social.py")
+        for token in ("clean_all_high_water()", "pending_migrate_keys()", "AUTO_MIGRATE_INTERVAL",
+                      "CACHE_CLEAN_INTERVAL", "MIGRATE_CACHE", 'kind in ("cache", "log")'):
+            self.assertIn(token, src, token)
+        self.assertEqual(m.migrate(), 0)
+        self.assertEqual(m.pending_migrate_keys(), [])
+        self.assertEqual(m.rollback(), 0)
+        for rel in (m.APP_PREFIX + "log", "%s/cache/2026-12/Sns" % self.user):
+            p = m.resolve_target(r, rel)
+            self.assertFalse(os.path.islink(p), rel)
+            self.assertTrue(os.path.isdir(p), "rollback 后应为真实空目录: " + p)
+        self.assertTrue(os.path.isfile(os.path.join(r["data_root"], self.user, "msg/video/a.mp4")),
+                        "media 应从 backing 恢复历史")
+
+    def test_c12_oversize_prunes_media_and_discards_cache(self):
+        m, r = self.m, self.root
+        appdata, udir, webprof = self._make_wx_cache_fixture()
+        r["mib"] = 1
+        old = time.time() - 7200
+        files = []
+        for i in range(2):
+            p = os.path.join(self.vdir, "old%d.mp4" % i)
+            with open(p, "wb") as f:
+                f.write(b"x" * (500 * 1024))
+            os.utime(p, (old, old))
+            files.append(p)
+        # 2MiB 缓存 > 整卷 1MiB：也必须直接丢弃原目录，不阻塞迁移
+        big = os.path.join(udir, "cache/2026-12/Sns/big.bin")
+        with open(big, "wb") as f:
+            f.write(b"y" * (2 * 1024 * 1024))
+        self.assertEqual(m.migrate(), 0)
+        ram_v = m.ram_of(r, self.user + "/msg/video")
+        self.assertFalse(os.path.exists(files[0]), "最旧超限文件应直接删除")
+        self.assertFalse(os.path.exists(os.path.join(ram_v, "old0.mp4")))
+        self.assertTrue(os.path.isfile(os.path.join(ram_v, "old1.mp4")), "放得下的保留并迁移")
+        self.assertTrue(os.path.isfile(os.path.join(ram_v, "a.mp4")), "近期文件不得删除")
+        self.assertFalse(os.path.exists(big), "超大缓存原数据直接删除")
+        self.assertEqual(os.listdir(m.ram_of(r, "%s/cache/2026-12/Sns" % self.user)), [])
+        self.assertFalse(os.path.exists(m.backing_of(r, "%s/cache/2026-12/Sns" % self.user)))
+        self.assertTrue(m.is_linked(os.path.join(udir, "cache/2026-12/Sns"),
+                                    "%s/cache/2026-12/Sns" % self.user))
+
+
+    def test_c13_rebalance_remount_heals_cache_links_and_plan_reports_broken(self):
+        import contextlib
+        import io
+        import json
+        import shutil
+        m, r = self.m, self.root
+        appdata, udir, webprof = self._make_wx_cache_fixture()
+        self.assertEqual(m.migrate(), 0)
+        cache_rel = self.user + "/cache/2026-12/Sns"
+        cache_src = os.path.join(r["data_root"], cache_rel)
+        applog_src = os.path.join(appdata, "log")
+        self.assertTrue(os.path.isdir(cache_src), "迁移后缓存链接必须有效")
+        self.assertTrue(os.path.isdir(applog_src), "appdata/log 链接必须有效")
+
+        # 模拟重挂清空：卸载=清空并删 mount 目录，挂载=建空 mount 目录（newfs 后的空卷）
+        def fake_unmount(rr):
+            shutil.rmtree(rr["mount"], ignore_errors=True)
+            return True
+
+        def fake_mount(rr, size_mib=None):
+            os.makedirs(rr["mount"], exist_ok=True)
+            return True, "mock"
+
+        m.unmount_root = fake_unmount
+        m.mount_root = fake_mount
+        m.mounted_stats = lambda mp: (192, 58)
+        st = os.path.join(self.tmp.name, "learn_c13.state")
+        with open(st, "w", encoding="utf-8") as f:
+            json.dump({"quota": {"spaces": {"wechat-test": {"action": "shrink",
+                                                           "target_mib": 64}}}}, f)
+        old_env = os.environ.get("WB_RAM_LEARN_STATE")
+        os.environ["WB_RAM_LEARN_STATE"] = st
+        try:
+            res = m.rebalance(apply=True)
+            item = [x for x in res if x["key"] == "wechat-test"][0]
+            self.assertTrue(item["applied"], item)
+            # 缩容重挂后：media 从 backing 回灌，cache/log 空目录重建，链接全部有效
+            self.assertTrue(os.path.isdir(cache_src), "重挂后 cache symlink 不得断链")
+            self.assertTrue(os.path.isdir(applog_src), "重挂后 appdata/log symlink 不得断链")
+            self.assertTrue(os.path.isdir(m.ram_of(r, self.user + "/msg/video")))
+            self.assertTrue(os.path.isfile(os.path.join(m.ram_of(r, self.user + "/msg/video"),
+                                                        "a.mp4")))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                m.plan()
+            pr = json.loads(buf.getvalue())["roots"][0]
+            self.assertEqual(pr["broken"], 0)
+            self.assertEqual(pr["linked"], pr["targets"])
+
+            # 模拟异常清空卷后：plan 必须暴露 broken，_ensure_cache_dirs 一键自愈
+            shutil.rmtree(r["mount"])
+            os.makedirs(r["mount"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                m.plan()
+            pr2 = json.loads(buf.getvalue())["roots"][0]
+            self.assertGreater(pr2["broken"], 0, "断链必须在 plan 中可见")
+            self.assertLess(pr2["linked"], pr2["targets"])
+            self.assertGreater(m._ensure_cache_dirs(r), 0)
+            self.assertGreater(m.recover_empty_targets(r), 0, "media 空卷须从 backing 回灌")
+            self.assertTrue(os.path.isdir(cache_src))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                m.plan()
+            pr3 = json.loads(buf.getvalue())["roots"][0]
+            self.assertEqual(pr3["broken"], 0)
+        finally:
+            if old_env is None:
+                os.environ.pop("WB_RAM_LEARN_STATE", None)
+            else:
+                os.environ["WB_RAM_LEARN_STATE"] = old_env
+        src = read("Engine/.ram_social.py")
+        for token in ("def _ensure_cache_dirs(", "HEAL_LINK", '"broken": broken',
+                      "_ensure_cache_dirs(r)"):
+            self.assertIn(token, src, token)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
