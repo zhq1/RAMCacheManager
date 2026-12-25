@@ -6365,10 +6365,8 @@ print("SHARED_METRICS_DEDUP_OK")
                        'Text("分软件逻辑读写").tag("logical")',
                        '.pickerStyle(.menu)',
                        'accessibilityIdentifier("procLiveMetricPicker")',
-                       'accessibilityIdentifier("procLiveKernelRow")',
-                       'let rr = isPhys ? m.diskReadRateMiBps : m.ramReadRateMiBps',
-                       'let rw = isPhys ? m.diskWriteRateMiBps : m.ramWriteRateMiBps',
-                       '内核 ioreg 物理 SSD 全机真实速率'):
+                       'accessibilityIdentifier("procLiveContext")',
+                       '对应总览：真实硬盘读写（上方 ioreg 全机真实值）'):
             self.assertIn(needle, core, needle)
         picker = core.split('accessibilityIdentifier("procLiveMetricPicker")')[0]
         self.assertIn('Text("真实硬盘读写").tag("physical")', picker)
@@ -6378,19 +6376,22 @@ print("SHARED_METRICS_DEDUP_OK")
                         picker.index('Text("分软件逻辑读写").tag("logical")'))
 
 
-    def test_u175_activity_follows_selected_metric(self):
-        """分软件实时卡片下方活跃度跟随所选分类：真实盘/内存盘用目录 mtime 写入 Top，逻辑用 rusage 速率。"""
+    def test_u175_detail_rows_are_realtime_rates_for_all_metrics(self):
+        """分软件实时统一按应用名展示 10s 实时速率，不重复全机总速率、不展示当日累计总量。"""
         core = read(SRC)
-        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("下拉切换速率口径')[0]
-        self.assertIn("let topWrites = Array(cache.identities", card)
-        self.assertIn("isPhys ? $0.diskWriteMib : $0.ramWriteMib", card)
-        self.assertIn('今日真实盘写入 Top（目录 mtime 下界）：', card)
-        self.assertIn('今日内存盘写入 Top（目录 mtime 下界）：', card)
-        self.assertIn('accessibilityIdentifier("procLiveAppActivity")', card)
+        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("下拉选择对应总览分类')[0]
+        self.assertIn('accessibilityIdentifier("procLiveMetricPicker")', card)
+        self.assertIn("ForEach(live) { row in", card)
+        self.assertEqual(card.count('Text("↑ \\(fmtRate(row.readRate))")'), 1)
+        self.assertEqual(card.count('Text("↓ \\(fmtRate(row.writeRate))")'), 1)
+        self.assertIn('accessibilityIdentifier("procLiveContext")', card)
+        self.assertNotIn("accessibilityIdentifier(\"procLiveKernelRow\")", card)
+        self.assertNotIn("今日真实盘写入 Top", card)
+        self.assertNotIn("今日内存盘写入 Top", card)
         self.assertNotIn("分软件逻辑活跃度：", card)
-        self.assertIn("let rr = isPhys ? m.diskReadRateMiBps : m.ramReadRateMiBps", card)
-        self.assertIn("let rw = isPhys ? m.diskWriteRateMiBps : m.ramWriteRateMiBps", card)
-        self.assertIn("if !live.isEmpty || !cache.identities.isEmpty {", core)
+        self.assertNotIn("diskWriteMib", card)
+        self.assertNotIn("ramWriteMib", card)
+        self.assertNotIn("if cache.procLiveMetric == \"logical\"", card)
 
 
 if __name__ == "__main__":
