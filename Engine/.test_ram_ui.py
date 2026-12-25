@@ -5577,7 +5577,8 @@ class TestNightlySmartSubdivPortability(RamUiTestBase):
         for needle in ('static let keyTotals = "wb.ram.vram.totals"',
                        "totalWrites", "totalReads", "totalBytesWritten", "totalBytesRead",
                        "totalMirrorWrites", "totalMirrorBytes",
-                       "static let totalsPersistDelay: TimeInterval = 15.0",
+                       "static let totalsPersistDelay: TimeInterval = 2.0",
+                       "(store as? UserDefaults)?.synchronize()",
                        "private var totalsDay = \"\"", "static func dayStamp",
                        "func rolloverDailyIfNeeded()", "\"day\": totalsDay",
                        "func scheduleTotalsPersist()", "func flushStatsNow()", "func resetTotals()",
@@ -6202,6 +6203,7 @@ finally:
 
     def test_u171_vram_publish_deadlock_and_finder_mtime(self):
         """修复主线程/helper线程 @Published 锁序死锁；Finder 显示真实构建日期。"""
+        core = read(SRC)
         vp = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
         tier = read(os.path.join(SOURCES, "App", "VramLogTier.swift"))
         installer = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
@@ -6249,7 +6251,8 @@ print("DEADLOCK_FIX_SELFTEST_OK %.2fs" % (time.monotonic() - t0))
             self.assertIn(needle, pio, needle)
         for needle in ("private var procLivePrev: [String: [UInt64]] = [:]",
                        "private var procLiveLastTS: TimeInterval = 0",
-                       'args: ["--live-snapshot"]', "guard dt >= 2.0, dt <= 180.0",
+                       'args: ["--live-snapshot"]', "guard dt >= 8.0, dt <= 20.0, !prev.isEmpty else {",
+                       "let cap: Int64 = 256 * 1024 * 1024",
                        "guard start == old[0] else { continue }",
                        'SectionCard(title: "分软件实时"',
                        'Text("↑ \\(fmtRate(row.readRate))")',
