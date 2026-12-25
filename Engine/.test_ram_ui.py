@@ -6394,6 +6394,21 @@ print("SHARED_METRICS_DEDUP_OK")
         self.assertNotIn("if cache.procLiveMetric == \"logical\"", card)
 
 
+    def test_u176_proc_live_window_guard_and_vram_totals_persistence(self):
+        """分软件实时仅接受约10s窗口+单PID上限+EMA平滑；显存今日累计2s落盘并synchronize。"""
+        core = read(SRC)
+        vp = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
+        for needle in ("guard dt >= 8.0, dt <= 20.0, !prev.isEmpty else {",
+                       "let cap: Int64 = 256 * 1024 * 1024",
+                       "p.readRate * 0.6 + r.readRate * 0.4",
+                       "p.writeRate * 0.6 + r.writeRate * 0.4",
+                       "无效窗口不更新基线"):
+            self.assertIn(needle, core, needle)
+        for needle in ("static let totalsPersistDelay: TimeInterval = 2.0",
+                       "(store as? UserDefaults)?.synchronize()"):
+            self.assertIn(needle, vp, needle)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

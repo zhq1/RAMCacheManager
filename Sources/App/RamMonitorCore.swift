@@ -448,6 +448,20 @@ final class MonitorModel: ObservableObject {
             let ts = (obj["ts"] as? NSNumber)?.doubleValue ?? 0
             let dt = ts - self.procLiveLastTS
             let prev = self.procLivePrev
+            // 仅接受约 10s 的有效窗口（8–20s），避免唤醒/重复触发产生小分母放大速率；
+            // 无效窗口不更新基线，等待下一次完整窗口。
+            guard dt >= 8.0, dt <= 20.0, !prev.isEmpty else {
+                if self.procLiveLastTS == 0 || dt > 20.0 {
+                    self.procLivePrev = byPid.compactMapValues { v -> [UInt64]? in
+                        guard let a = v as? [Any], a.count >= 3 else { return nil }
+                        return [(a[0] as? NSNumber)?.uint64Value ?? 0,
+                                (a[1] as? NSNumber)?.uint64Value ?? 0,
+                                (a[2] as? NSNumber)?.uint64Value ?? 0]
+                    }
+                    self.procLiveLastTS = ts
+                }
+                return
+            }
             self.procLivePrev = byPid.compactMapValues { v -> [UInt64]? in
                 guard let a = v as? [Any], a.count >= 3 else { return nil }
                 return [(a[0] as? NSNumber)?.uint64Value ?? 0,
@@ -455,7 +469,6 @@ final class MonitorModel: ObservableObject {
                         (a[2] as? NSNumber)?.uint64Value ?? 0]
             }
             self.procLiveLastTS = ts
-            guard dt >= 2.0, dt <= 180.0, !prev.isEmpty else { return }
             var agg: [String: (rd: Double, wr: Double)] = [:]
             for (pid, item) in byPid {
                 guard let a = item as? [Any], a.count >= 4,
@@ -465,8 +478,10 @@ final class MonitorModel: ObservableObject {
                 let rd = (a[1] as? NSNumber)?.uint64Value ?? 0
                 let wr = (a[2] as? NSNumber)?.uint64Value ?? 0
                 let name = (a[3] as? String) ?? "unknown"
-                let dr = min(max(0, Int64(rd) - Int64(old[1])), 2 << 30)
-                let dw = min(max(0, Int64(wr) - Int64(old[2])), 2 << 30)
+                // 单 PID 单 10s 窗口上限 256 MiB（25 MiB/s）：抑制 rusage 页缓存突发造成的离谱尖峰
+                let cap: Int64 = 256 * 1024 * 1024
+                let dr = min(max(0, Int64(rd) - Int64(old[1])), cap)
+                let dw = min(max(0, Int64(wr) - Int64(old[2])), cap)
                 var e = agg[name] ?? (0, 0)
                 e.rd += Double(dr) / 1048576.0 / dt
                 e.wr += Double(dw) / 1048576.0 / dt
@@ -478,10 +493,19 @@ final class MonitorModel: ObservableObject {
             }.sorted { $0.writeRate + $0.readRate > $1.writeRate + $1.readRate }
             let win = dt
             DispatchQueue.main.async {
-                let sig = rows.prefix(5).map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
-                let oldSig = self.cache.procLiveRows.prefix(5).map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
+                // 三轮指数平滑，抑制单窗口 rusage 页缓存尖峰，同时保留趋势
+                let prevByName = Dictionary(uniqueKeysWithValues: self.cache.procLiveRows.map { ($0.id, $0) })
+                let smoothed = rows.map { r -> ProcLiveRow in
+                    guard let p = prevByName[r.id] else { return r }
+                    return ProcLiveRow(id: r.id,
+                                       readRate: p.readRate * 0.6 + r.readRate * 0.4,
+                                       writeRate: p.writeRate * 0.6 + r.writeRate * 0.4)
+                }
+                let rows5 = Array(smoothed.prefix(5))
+                let sig = rows5.map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
+                let oldSig = self.cache.procLiveRows.map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
                 if sig != oldSig || abs(self.cache.procLiveWindowSec - win) > 2 {
-                    self.cache.procLiveRows = Array(rows.prefix(5))
+                    self.cache.procLiveRows = rows5
                     self.cache.procLiveWindowSec = win
                 }
             }

@@ -300,7 +300,7 @@ final class VramAccelerator: ObservableObject {
     private var totalsDay = ""
     private var totalsDirty = false
     private var totalsPersistWork: DispatchWorkItem?
-    static let totalsPersistDelay: TimeInterval = 15.0
+    static let totalsPersistDelay: TimeInterval = 2.0
     @Published private(set) var statusReason: String = ""
     @Published private(set) var lastMessage: String = ""
     @Published private(set) var lastSelfTestOK: Bool?
@@ -593,6 +593,7 @@ final class VramAccelerator: ObservableObject {
                                 "verify_failures": totalVerifyFailures, "rejected": totalRejected,
                                 "mirror_writes": totalMirrorWrites, "mirror_bytes": totalMirrorBytes]
         store.set(d, forKey: Self.keyTotals)
+        (store as? UserDefaults)?.synchronize()
         totalsDirty = false
     }
 

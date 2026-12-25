@@ -28,7 +28,7 @@
 
 ### 2. 显存加速与独显冷日志分层（默认开启）
 - **默认开启**「启用显存加速」与「显存优先」；双显卡 Mac 优先选择独立 GPU（非统一内存、非低功耗）缓冲；Metal 不可用时跳过分配且**不清空用户偏好**。
-- 有界 Metal 热缓存（`VramAccelerator.swift`）：上限 `min(显存工作集 25%, 512 MiB)`，单条默认 4 MiB，FNV-1a 校验，按需扩容、关闭即释放；零真实硬盘读写。
+- 有界 Metal 热缓存（`VramAccelerator.swift`）：上限 `min(显存工作集 25%, 512 MiB)`，单条默认 4 MiB，FNV-1a 校验，按需扩容、关闭即释放；零真实硬盘读写。今日累计 2s 节流落盘并 `synchronize`，异常强杀最多损失 2s。
 - 缓存本程序可再生热索引（链接清单、项目分区、读写仪表、智能目录），并在 helper 短暂失效时从显存读回；每日累计读写按当天统计，跨重启保留、跨天归零，可「重置今日仪表」。
 - **显存冷日志分层（`VramLogTier.swift`）**：把本程序管理的、30 分钟以上未改动的低重要性 `.log/.old.log` 用 LZFSE 压缩迁入独显显存，从内存盘删除原文件以释放系统内存；上限 32 MiB，本次开机内可一键回读，重启随显存缓存自动丢弃；会话/凭据/数据库/活跃日志永不归档。
 - 技术边界：macOS 无用户态显存文件系统，系统统一日志（`logd`）和其它应用自行写入的日志无法由第三方进程安全重定向；Apple Silicon 统一内存迁往显存也不省内存。CPU 读写显存经总线，实测小文件 Metal 往返 0.5–1 ms，故不把浏览器缓存或活跃日志塞进显存。
@@ -80,7 +80,7 @@ RAMCacheManager/
 
 ## 回归验证
 
-- `Engine/.test_ram_ui.py`：175 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
+- `Engine/.test_ram_ui.py`：176 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
 - 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。
