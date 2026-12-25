@@ -6211,9 +6211,11 @@ finally:
                        "private func enqueueStatsPublish(",
                        "DispatchQueue.main.async { [weak self] in self?.flushStatsOnMain() }",
                        "private func flushStatsOnMain()",
-                       "func peekRaw(key: String) -> Data?"):
+                       "func peekRaw(key: String) -> Data?",
+                       "var syncStatsForSelfTest = false"):
             self.assertIn(needle, vp, needle)
         body = vp.split("private func refreshStats()")[1].split("private func enqueueStatsPublish(")[0]
+        self.assertIn("v.syncStatsForSelfTest = true", core)
         self.assertNotIn("capacityBytes = s.capacityBytes", body)
         self.assertNotIn("accumulateTotals(", body)
         self.assertIn("accelerator.peekRaw(key: Self.manifestKey)", tier)

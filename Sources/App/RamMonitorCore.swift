@@ -3308,6 +3308,7 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
     // 2) 真实设备（无 Metal 环境仅验证不可用路径并正常退出）
     let store = MemStore()
     let v = VramAccelerator(store: store)
+    v.syncStatsForSelfTest = true
     guard v.available, let info = v.deviceInfo, !info.name.isEmpty,
           info.recommendedWorkingSetBytes > 0, let rawDev = v.rawDevice else {
         print("SELFTEST_OK_VRAM available=0 reason=\(v.statusReason)")

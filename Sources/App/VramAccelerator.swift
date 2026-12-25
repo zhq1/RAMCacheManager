@@ -312,6 +312,8 @@ final class VramAccelerator: ObservableObject {
     private var pendingLimitBytes: Int = 0
     private var pendingStatsReset = false
     private var statsFlushScheduled = false
+    /// 仅启动自检实例置 true（NSApplication.run 前、无 SwiftUI 订阅者）：同步合并统计发布
+    var syncStatsForSelfTest = false
 
     init(store: AppAppearanceStore = UserDefaults.standard,
          deviceProvider: @escaping () -> MTLDevice? = { MTLCreateSystemDefaultDevice() },
@@ -621,9 +623,13 @@ final class VramAccelerator: ObservableObject {
         pendingStatsReset = reset
         let shouldSchedule = !statsFlushScheduled
         statsFlushScheduled = true
+        let sync = syncStatsForSelfTest && Thread.isMainThread
         statsPublishLock.unlock()
-        guard shouldSchedule else { return }
-        DispatchQueue.main.async { [weak self] in self?.flushStatsOnMain() }
+        if sync {
+            flushStatsOnMain()
+        } else if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in self?.flushStatsOnMain() }
+        }
     }
 
     private func flushStatsOnMain() {
@@ -635,7 +641,7 @@ final class VramAccelerator: ObservableObject {
         pendingStatsReset = false
         statsFlushScheduled = false
         statsPublishLock.unlock()
-        if needReset || s == nil {
+        if needReset {
             resetStats()
             limitBytes = 0
             return
