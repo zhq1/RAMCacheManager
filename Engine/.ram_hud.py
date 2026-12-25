@@ -84,11 +84,35 @@ def du_mib(path):
     return int(m.group(1)) // 1024 if m else 0
 
 
-def cache_used_mib():
-    """当前缓存占用 MiB：内存盘挂载时取内存盘 Default，否则取默认 profile 缓存目录。"""
+_SHARED_MOD = None
+_CACHE_MIB_TS = 0.0
+_CACHE_MIB_VAL = 0
+
+
+def _shared():
+    """加载共享采样模块（.ram_apps.py 与 .ram_hud.py 共用同一份 statvfs/vm_stat/pgrep 口径）。"""
+    global _SHARED_MOD
+    if _SHARED_MOD is None:
+        p = os.path.join(HERE, ".ram_shared_metrics.py")
+        if not os.path.isfile(p):
+            return None
+        spec = importlib.util.spec_from_file_location("wb_ram_hud_shared", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SHARED_MOD = mod
+    return _SHARED_MOD
+
+
+def cache_used_mib(now=None):
+    """当前缓存占用 MiB：内存盘挂载时取内存盘 Default，否则取默认 profile 缓存目录；10s 缓存避免重复 du。"""
+    global _CACHE_MIB_TS, _CACHE_MIB_VAL
+    now = time.time() if now is None else now
+    if _CACHE_MIB_TS and now - _CACHE_MIB_TS < 10.0:
+        return _CACHE_MIB_VAL
     target = os.path.join(MNT, "Default") if os.path.isdir(MNT) else None
     if target:
-        return du_mib(target)
+        _CACHE_MIB_TS, _CACHE_MIB_VAL = now, du_mib(target)
+        return _CACHE_MIB_VAL
     total = 0
     for base, subs in ((DEFAULT_PROFILE, PROFILE_CACHE_SUBS),
                        (DEFAULT_HTTP_CACHE, ("Cache", "Code Cache"))):
@@ -96,6 +120,7 @@ def cache_used_mib():
             p = os.path.join(base, sub)
             if os.path.isdir(p) and not os.path.islink(p):
                 total += du_mib(p)
+    _CACHE_MIB_TS, _CACHE_MIB_VAL = now, total
     return total
 
 
@@ -286,9 +311,19 @@ def learn_status():
 
 
 def collect_metrics():
-    """采集全部指标，返回 dict。任何失败返回零值，不抛异常。"""
-    ram_total, ram_used, ram_avail = df_mib(MNT) if os.path.isdir(MNT) else (0, 0, 0)
-    disk_total, _, disk_avail = df_mib(HOME)
+    """采集全部指标，返回 dict。优先复用共享 runtime 快照，避免重复 df/vm_stat/pgrep；任何失败返回零值。"""
+    mod = _shared()
+    shared = mod.read_runtime() if mod else None
+    if shared:
+        ram_total = int(shared.get("ram_total_mib", 0) or 0)
+        ram_used = int(shared.get("ram_used_mib", 0) or 0)
+        ram_avail = int(shared.get("ram_avail_mib", 0) or 0)
+        disk_avail = int(shared.get("disk_avail_mib", 0) or 0)
+        mem_avail = int(shared.get("mem_avail_mib", 0) or 0)
+    else:
+        ram_total, ram_used, ram_avail = df_mib(MNT) if os.path.isdir(MNT) else (0, 0, 0)
+        disk_total, _, disk_avail = df_mib(HOME)
+        mem_avail = available_mem_mib()
     cache = cache_used_mib()
     other = max(0, ram_used - cache) if ram_total else 0
     state = read_ram_state()
@@ -306,7 +341,7 @@ def collect_metrics():
         "chrome_cache_limit_mib": chrome_cache_limit_mib(ram_total, state["peak_other_mib"]),
         "cache_mib": cache,
         "disk_avail_mib": disk_avail,
-        "mem_avail_mib": available_mem_mib(),
+        "mem_avail_mib": mem_avail,
         **apps_status(),
         **learn_status(),
         **chrome_cache_status(),
@@ -481,7 +516,11 @@ def hud_js(text):
 
 
 def discover_ports():
-    """枚举本机所有带 --remote-debugging-port 的 Chrome 主进程端口。"""
+    """枚举本机所有带 --remote-debugging-port 的 Chrome 主进程端口（优先复用共享快照）。"""
+    mod = _shared()
+    shared = mod.read_runtime() if mod else None
+    if shared and isinstance(shared.get("chrome_ports"), list):
+        return sorted(int(x) for x in shared["chrome_ports"])
     out, rc = _run(["pgrep", "-fl", "Google Chrome"], timeout=3)
     if rc != 0 or not out:
         return []

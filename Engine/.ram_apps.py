@@ -1723,6 +1723,27 @@ def health_check(mnt):
 
 _LEARN_MOD = None
 _IO_MOD = None
+_SHARED_MOD = None
+
+
+def shared_metrics_tick():
+    """共享轻量指标采样（statvfs/vm_stat/pgrep 各一次）写内存盘 runtime，供 HUD 守护复用。"""
+    global _SHARED_MOD
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_shared_metrics.py")
+    if not os.path.isfile(p):
+        return None
+    try:
+        if _SHARED_MOD is None:
+            spec = importlib.util.spec_from_file_location("wb_ram_shared_metrics", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SHARED_MOD = mod
+        data = _SHARED_MOD.collect()
+        _SHARED_MOD.write_runtime(data)
+        return data
+    except Exception as e:
+        log("SHARED_METRICS_ERR %r" % e)
+        return None
 
 
 def io_tick():
@@ -2059,6 +2080,7 @@ def daemon():
             # 内核级 I/O 每 2s 采样（1s 循环粒度，不受 TICK=5 的重任务节流影响）
             if now - last_kernel >= KERNEL_INTERVAL:
                 kernel_tick()
+                shared_metrics_tick()
                 last_kernel = now
             if now - last_major >= max(1, int(TICK)):
                 last_major = now

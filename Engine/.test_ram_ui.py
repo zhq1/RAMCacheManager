@@ -6278,6 +6278,79 @@ print("PROC_LIVE_SNAPSHOT_OK pids=%d" % len(d["by_pid"]))
         self.assertIn("PROC_LIVE_SNAPSHOT_OK", r.stdout)
 
 
+    def test_u173_shared_metrics_deduplicates_hud_and_apps_sampling(self):
+        """合并 .ram_hud.py 与 .ram_apps.py 重复采样：statvfs/vm_stat/pgrep 单次采集，内存盘 runtime 交接。"""
+        sh = read(os.path.join(ROOT, "Engine", ".ram_shared_metrics.py"))
+        hud = read(os.path.join(ROOT, "Engine", ".ram_hud.py"))
+        apps = read(os.path.join(ROOT, "Engine", ".ram_apps.py"))
+        for needle in ("def statvfs_mib(path):", "def vm_stat_free_inactive_mib():",
+                       "def chrome_probe():", "def collect(now=None):",
+                       "def write_runtime(data, path=None):", "def read_runtime(max_age=6.0",
+                       "shared_metrics.json", "os.statvfs(path)"):
+            self.assertIn(needle, sh, needle)
+        self.assertIn("def shared_metrics_tick():", apps)
+        self.assertIn("shared_metrics_tick()", apps)
+        for needle in ("def _shared():", "shared = mod.read_runtime() if mod else None",
+                       "10s 缓存避免重复 du", "_CACHE_MIB_TS, _CACHE_MIB_VAL = now",
+                       "优先复用共享快照"):
+            self.assertIn(needle, hud, needle)
+        code = r"""
+import importlib.util, json, os, sys, tempfile, time
+ROOT = sys.argv[1]
+def load(n):
+    s = importlib.util.spec_from_file_location(n, os.path.join(ROOT, "Engine", n + ".py"))
+    m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
+sh = load(".ram_shared_metrics")
+d = sh.collect()
+for k in ("ts", "ram_total_mib", "ram_used_mib", "ram_avail_mib", "disk_avail_mib", "mem_avail_mib", "chrome_running", "chrome_ports"):
+    assert k in d, (k, d)
+assert d["disk_avail_mib"] > 0 and d["ts"] > 0, d
+tmp = tempfile.mkdtemp(prefix="ramcm-shared-")
+try:
+    p = os.path.join(tmp, "shared_metrics.json")
+    assert sh.write_runtime(d, p)
+    got = sh.read_runtime(path=p)
+    assert got and got["ts"] == d["ts"], got
+    assert sh.read_runtime(max_age=0.001, path=p) is None
+    hud = load(".ram_hud")
+    hud._SHARED_MOD = sh
+    # 共享 runtime 命中时 collect_metrics 不再 spawn df/vm_stat/pgrep
+    calls = []
+    orig = hud._run
+    hud._run = lambda cmd, timeout=3: (calls.append(cmd), ("", 1))[1]
+    hud.du_mib = lambda path: 0  # 隔离 du 扫描
+    orig_path = sh.runtime_path
+    sh.runtime_path = lambda: p
+    try:
+        m = hud.collect_metrics()
+        assert m["disk_avail_mib"] == d["disk_avail_mib"], m
+        assert m["mem_avail_mib"] == d["mem_avail_mib"], m
+        assert not [c for c in calls if c[0] in ("df", "vm_stat", "pgrep")], calls
+        assert hud.discover_ports() == d["chrome_ports"]
+    finally:
+        sh.runtime_path = orig_path
+        hud._run = orig
+    # 缓存 10s 内 du 只执行一次
+    hud._CACHE_MIB_TS = 0.0
+    n = [0]
+    def fake_du(path):
+        n[0] += 1
+        return 1024
+    hud.du_mib = fake_du
+    a = hud.cache_used_mib(now=1000.0)
+    b = hud.cache_used_mib(now=1005.0)
+    assert a == b, (a, b)
+    assert n[0] <= 1, n
+finally:
+    import shutil; shutil.rmtree(tmp, ignore_errors=True)
+print("SHARED_METRICS_DEDUP_OK")
+"""
+        r = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code, ROOT],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SHARED_METRICS_DEDUP_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

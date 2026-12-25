@@ -15,7 +15,7 @@
 1. **真实口径优先**：UI 主数字来自内核 `ioreg IOBlockStorageDriver` 的真实物理盘/内存盘块设备字节差分（排除 ram:// 虚拟盘，兼容中英文系统）；进程 `rusage` 逻辑写只作为「分软件活跃度/排名」参考，明确标注不冒充真实磁盘写。
 2. **按当天统计**：显存仪表、内核读写累计、分软件归属、每日自动分析、调试日志都以本地日期为界；同一天重启保留、跨天自动归零。
 3. **数据安全红线**：会话主体（如 `~/.workbuddy/projects`）、登录态/密钥/凭据/数据库、聊天记录、Cookie、头像与用户文档永不迁移、永不自动清理；日志轮转排除 `conversations/sessions/projects/workspace/auth/storage/...` 等保护段。
-4. **低资源占用**：指标按 `MetricsState` / `SettingsState` / `CacheState` 三个独立发布源拆分；2s 内核刷新带死区发布；后台 helper 单次 `--ui-snapshot` 聚合；自产日志 3 天/16 MiB 上限与临时文件每小时自动清理。
+4. **低资源占用**：指标按 `MetricsState` / `SettingsState` / `CacheState` 三个独立发布源拆分；2s 内核刷新带死区发布；`.ram_apps.py` 与 `.ram_hud.py` 共用 `.ram_shared_metrics.py` 单次 statvfs/vm_stat/pgrep 采样（内存盘 runtime 交接，HUD 不再重复启动 df/vm_stat/pgrep，du 10s 缓存）；后台 helper 单次 `--ui-snapshot` 聚合；自产日志 3 天/16 MiB 上限与临时文件每小时自动清理。
 5. **任意电脑可移植**：Python 解释器动态解析（`WB_RAM_PYTHON` > Homebrew/`/usr/local`/framework > 存在 CommandLineTools 时才用 `/usr/bin/python3`）；挂载点/状态目录均可通过 `WB_RAM_MNT`、`WB_RAM_VOLUME_NAME`、`WB_RAM_HOME` 覆盖；关机守卫为 x86_64+arm64 通用二进制。
 
 ## 功能总览
@@ -80,7 +80,7 @@ RAMCacheManager/
 
 ## 回归验证
 
-- `Engine/.test_ram_ui.py`：172 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件精确窗口实时速率与可读应用名、调试采集、隐私搜索、可移植性契约）。
+- `Engine/.test_ram_ui.py`：173 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件精确窗口实时速率与可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
 - 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。
