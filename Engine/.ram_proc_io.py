@@ -71,6 +71,74 @@ def _app_key(path):
     return "other"
 
 
+# 系统/网卡/后台守护进程不参与「分软件实时」排名；本程序自身采样开销同样排除
+_NETWORK_SYSTEM_NAMES = frozenset({
+    "kernel_task", "launchd", "window_server", "mds", "mdworker", "mdworker_shared",
+    "mdnsresponder", "networkd", "airportd", "configd", "usbmuxd", "ntpd", "syslogd",
+    "logd", "coreaudiod", "geoservicesd", "distnoted", "cfprefsd", "loginwindow",
+    "finder", "helpd", "powerd", "thermalmonitord", "wifiagent", "wifid", "bluetoothd",
+    "socketfilterfw", "softwareupdated", "sandboxd", "opendirectoryd", "securityd",
+    "trustd", "ocspd", "diskarbitrationd", "fseventsd", "notifyd", "sysmond", "assertioned",
+})
+
+
+def _display_app(path):
+    """可读应用名：优先 .app 包名 / 已知应用，否则取可执行文件名。"""
+    low = (path or "").lower()
+    name = os.path.basename(low)
+    if "google chrome" in low or name == "chrome":
+        return "Google Chrome"
+    if "cleanup_menu" in low or "cleanup.app" in low or name == "cleanup":
+        return "CleanUp"
+    if "workbuddy" in low:
+        return "WorkBuddy"
+    if name == "qq" or "com.tencent.qq" in low or name.startswith("qq"):
+        return "QQ"
+    if "wechat" in low or "xinwechat" in low or "微信" in path:
+        return "微信"
+    if "safari" in low:
+        return "Safari"
+    if "visual studio code" in low or name == "code":
+        return "VS Code"
+    if "cursor" in low:
+        return "Cursor"
+    if "ramcachemanager" in low:
+        return "RAMCacheManager"
+    if ".app/" in low:
+        bundle = low.split(".app/")[0].rsplit("/", 1)[-1]
+        return bundle.replace("_", " ").title() if bundle else name
+    return name or "unknown"
+
+
+def _skip_infra(path, display):
+    low = (path or "").lower()
+    name = os.path.basename(low)
+    if name in _NETWORK_SYSTEM_NAMES or display.lower() in _NETWORK_SYSTEM_NAMES:
+        return True
+    if low.startswith(("/usr/sbin/", "/usr/libexec/", "/system/library/")):
+        return True
+    if "ramcachemanager" in low:
+        return True  # 排除本程序自身采样与守护开销，避免自身逻辑写淹没真实应用
+    return False
+
+
+def live_snapshot(now=None):
+    """纯内存进程快照（零磁盘写入），供 Swift 常驻进程做精确窗口差分。"""
+    now = time.time() if now is None else now
+    cur = snapshot()
+    by_pid = {}
+    for pid, (start, rd, wr, path) in cur.items():
+        disp = _display_app(path)
+        if _skip_infra(path, disp):
+            continue
+        by_pid[str(pid)] = [int(start), int(rd), int(wr), disp]
+    return {
+        "ok": bool(_libc), "source": "rusage-v4-snapshot", "ts": round(now, 2),
+        "by_pid": by_pid,
+        "note": "进程逻辑读写快照（已排除系统/网卡后台与本程序自身采样开销），由主程序按真实窗口差分。",
+    }
+
+
 def snapshot():
     """返回 {pid: (start_abstime, read_bytes, write_bytes, path)}；只读，不创建目录。"""
     if not _libc:
@@ -289,8 +357,9 @@ def main():
     p.add_argument("--tick", action="store_true")
     p.add_argument("--summary", action="store_true")
     p.add_argument("--live", action="store_true")
+    p.add_argument("--live-snapshot", action="store_true")
     a = p.parse_args()
-    out = live() if a.live else (tick() if a.tick else summary())
+    out = live_snapshot() if a.live_snapshot else (live() if a.live else (tick() if a.tick else summary()))
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

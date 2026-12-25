@@ -6235,6 +6235,49 @@ print("DEADLOCK_FIX_SELFTEST_OK %.2fs" % (time.monotonic() - t0))
         self.assertIn("DEADLOCK_FIX_SELFTEST_OK", r.stdout)
 
 
+    def test_u172_proc_live_exact_window_readable_names_and_larger_ui(self):
+        """分软件实时：精确窗口差分、可读应用名、排除网卡/系统/自身、放大多行显示。"""
+        pio = read(os.path.join(ROOT, "Engine", ".ram_proc_io.py"))
+        core = read(SRC)
+        for needle in ("def live_snapshot(now=None):", 'p.add_argument("--live-snapshot", action="store_true")',
+                       "def _display_app(path):", "def _skip_infra(path, display):",
+                       "_NETWORK_SYSTEM_NAMES", "mdnsresponder", "networkd", "airportd",
+                       '"Google Chrome"', '"WorkBuddy"', '"CleanUp"', '"微信"',
+                       '已排除系统/网卡后台与本程序自身采样开销'):
+            self.assertIn(needle, pio, needle)
+        for needle in ("private var procLivePrev: [String: [UInt64]] = [:]",
+                       "private var procLiveLastTS: TimeInterval = 0",
+                       'args: ["--live-snapshot"]', "guard dt >= 2.0, dt <= 180.0",
+                       "guard start == old[0] else { continue }",
+                       'SectionCard(title: "分软件实时"',
+                       'Text("↑ \\(fmtRate(row.readRate))")',
+                       'Text("↓ \\(fmtRate(row.writeRate))")',
+                       '.font(.system(size: 12, weight: .semibold))'):
+            self.assertIn(needle, core, needle)
+        self.assertNotIn('Text(live.map { "\\($0.id) \\(fmtRate(max($0.readRate, $0.writeRate)))" }', core)
+        code = r"""
+import json, os, subprocess, sys
+ROOT = sys.argv[1]
+env = dict(os.environ, WB_RAM_HOME=os.path.join(ROOT, "build", "_selftest_ram_home"))
+r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "Engine", ".ram_proc_io.py"), "--live-snapshot"],
+                   env=env, capture_output=True, text=True, timeout=20)
+assert r.returncode == 0, r.stderr
+d = json.loads(r.stdout)
+assert d["ok"] and isinstance(d["by_pid"], dict) and d["ts"] > 0, d
+assert "by_app" not in d, "snapshot 不应返回摊薄的 60s 平均速率"
+for pid, v in d["by_pid"].items():
+    assert isinstance(v, list) and len(v) == 4 and all(isinstance(x, int) for x in v[:3])
+    assert isinstance(v[3], str) and v[3] and v[3] not in ("system", "other", "dev")
+    assert "ramcachemanager" not in v[3].lower(), v
+    assert v[3].lower() not in ("kernel_task", "mDNSResponder".lower(), "networkd", "airportd"), v
+print("PROC_LIVE_SNAPSHOT_OK pids=%d" % len(d["by_pid"]))
+"""
+        r = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code, ROOT],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PROC_LIVE_SNAPSHOT_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

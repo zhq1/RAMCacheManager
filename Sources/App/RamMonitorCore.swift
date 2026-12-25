@@ -216,6 +216,9 @@ final class MonitorModel: ObservableObject {
     private var tick = 0
     private var linksSignature = ""
     private     var identitiesSignature = ""
+    /// 分软件实时速率：主进程内存内维护上一轮 PID 快照，做精确窗口差分（零额外写盘）
+    private var procLivePrev: [String: [UInt64]] = [:]
+    private var procLiveLastTS: TimeInterval = 0
     var isBusy: Bool { cache.isBusy }
     private let queue = DispatchQueue(label: "wb.ram.ui.helper", qos: .utility)
     private let actionQueue = DispatchQueue(label: "wb.ram.ui.action", qos: .userInteractive, attributes: .concurrent)
@@ -425,23 +428,49 @@ final class MonitorModel: ObservableObject {
         }
     }
 
-    /// 分软件在线实时读写速率（进程逻辑口径，10s 轮询，不写磁盘）
+    /// 分软件在线实时读写速率：主进程内存保持上一轮快照，按真实轮询窗口差分（精确 10s 窗口、零写盘）。
+    /// 已排除系统/网卡后台与本程序自身采样开销；显示可读应用名与读/写两条速率。
     func refreshProcLive() {
         queue.async { [weak self] in
             guard let self = self else { return }
-            guard let obj = self.runEngineScript(".ram_proc_io.py", args: ["--live"], timeout: 12),
-                  let byApp = obj["by_app"] as? [String: Any] else { return }
-            let rows = byApp.compactMap { k, v -> ProcLiveRow? in
-                guard let d = v as? [String: Any] else { return nil }
-                let r = (d["read_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
-                let w = (d["write_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
-                return ProcLiveRow(id: k, readRate: r, writeRate: w)
+            guard let obj = self.runEngineScript(".ram_proc_io.py", args: ["--live-snapshot"], timeout: 12),
+                  let byPid = obj["by_pid"] as? [String: Any] else { return }
+            let ts = (obj["ts"] as? NSNumber)?.doubleValue ?? 0
+            let dt = ts - self.procLiveLastTS
+            let prev = self.procLivePrev
+            self.procLivePrev = byPid.compactMapValues { v -> [UInt64]? in
+                guard let a = v as? [Any], a.count >= 3 else { return nil }
+                return [(a[0] as? NSNumber)?.uint64Value ?? 0,
+                        (a[1] as? NSNumber)?.uint64Value ?? 0,
+                        (a[2] as? NSNumber)?.uint64Value ?? 0]
+            }
+            self.procLiveLastTS = ts
+            guard dt >= 2.0, dt <= 180.0, !prev.isEmpty else { return }
+            var agg: [String: (rd: Double, wr: Double)] = [:]
+            for (pid, item) in byPid {
+                guard let a = item as? [Any], a.count >= 4,
+                      let old = prev[pid], old.count >= 3 else { continue }
+                let start = (a[0] as? NSNumber)?.uint64Value ?? 0
+                guard start == old[0] else { continue }  // PID 复用不差分
+                let rd = (a[1] as? NSNumber)?.uint64Value ?? 0
+                let wr = (a[2] as? NSNumber)?.uint64Value ?? 0
+                let name = (a[3] as? String) ?? "unknown"
+                let dr = min(max(0, Int64(rd) - Int64(old[1])), 2 << 30)
+                let dw = min(max(0, Int64(wr) - Int64(old[2])), 2 << 30)
+                var e = agg[name] ?? (0, 0)
+                e.rd += Double(dr) / 1048576.0 / dt
+                e.wr += Double(dw) / 1048576.0 / dt
+                agg[name] = e
+            }
+            let rows = agg.compactMap { name, e -> ProcLiveRow? in
+                guard e.rd + e.wr >= 0.01 else { return nil }
+                return ProcLiveRow(id: name, readRate: e.rd, writeRate: e.wr)
             }.sorted { $0.writeRate + $0.readRate > $1.writeRate + $1.readRate }
-            let win = (obj["window_sec"] as? NSNumber)?.doubleValue ?? 0
+            let win = dt
             DispatchQueue.main.async {
                 let sig = rows.prefix(5).map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
                 let oldSig = self.cache.procLiveRows.prefix(5).map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
-                if sig != oldSig || abs(self.cache.procLiveWindowSec - win) > 5 {
+                if sig != oldSig || abs(self.cache.procLiveWindowSec - win) > 2 {
                     self.cache.procLiveRows = Array(rows.prefix(5))
                     self.cache.procLiveWindowSec = win
                 }
@@ -2815,22 +2844,33 @@ struct WidgetView: View {
                     writeSub: "实时 " + fmtRate(m.backingToDiskRateMiBps) + " · RAM→盘",
                     writeTint: cPurple,
                     writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；下方为最近 15 秒实时速度（内核块设备统计不包含本系统搬运归属，故按真实搬运事件记录）；不包含其它程序的磁盘写入。")
-                let live = Array(cache.procLiveRows.prefix(4))
+                let live = Array(cache.procLiveRows.prefix(5))
                 if !live.isEmpty {
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
-                    HStack(spacing: 4) {
-                        Text("分软件实时")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(cSub)
-                            .lineLimit(1)
-                        Text(live.map { "\($0.id) \(fmtRate(max($0.readRate, $0.writeRate)))" }.joined(separator: " · "))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundColor(cText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                    SectionCard(title: "分软件实时",
+                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · 逻辑读写",
+                                icon: "cpu", tint: cBlue) {
+                        ForEach(live) { row in
+                            HStack(spacing: 8) {
+                                Text(row.id)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(cText)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                Text("↑ \(fmtRate(row.readRate))")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(cGreen)
+                                    .lineLimit(1)
+                                Text("↓ \(fmtRate(row.writeRate))")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(cPurple)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                            .accessibilityIdentifier("procLiveRow")
+                        }
                     }
-                    .accessibilityIdentifier("procLiveRow")
-                    .help("在线按软件读写速率（rusage 逻辑写口径，含页缓存合并与内存盘写，仅用于活跃度与排名，不是真实物理盘写；真实物理盘写以第一行 ioreg 为准）。窗口约 \(Int(cache.procLiveWindowSec)) 秒，采样时间戳与离线缺口由 .ram_proc_io.py 记录；程序关闭期间已退出进程无法归属，内核 ioreg 物理盘差分作为兜底参考。")
+                    .help("在线按软件读写速率（rusage 逻辑口径，含页缓存合并与内存盘写，仅用于活跃度与排名，不是真实物理盘写；真实物理盘写以第一行 ioreg 为准）。主程序内存保持上一轮 PID 快照，按真实 \(Int(cache.procLiveWindowSec)) 秒窗口差分；已排除系统/网卡后台与本程序自身采样开销，显示可读应用名与读↑/写↓速率。程序关闭期间已退出进程无法归属，内核 ioreg 物理盘差分作为兜底参考。")
                 }
             }
         }
