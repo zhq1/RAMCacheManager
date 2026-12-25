@@ -31,6 +31,7 @@ jobs:
           APP="build/Release/RAMCacheManager.app"
           mkdir -p "$APP/Contents/MacOS"
           cp Sources/App/Info.plist "$APP/Contents/Info.plist"
+          plutil -replace WBBuildDate -string "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$APP/Contents/Info.plist"
           mkdir -p "$APP/Contents/Resources"
           cp Resources/daemon_manifest.json "$APP/Contents/Resources/daemon_manifest.json"
           SRC=(Sources/App/*.swift Sources/Views/*.swift)

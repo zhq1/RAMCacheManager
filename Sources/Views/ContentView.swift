@@ -898,6 +898,10 @@ struct SettingsView: View {
                 CacheCard(title: "关于与署名", icon: "info.circle.fill", tint: cPink) {
                     Text("RAMCacheManager · 个人二改独立版")
                         .font(.system(size: 13, weight: .bold)).foregroundColor(cText)
+                    Text(AppBuildInfo.summary)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(cBlue)
+                        .accessibilityIdentifier("aboutBuildInfo")
                     Text("基于 TalkCozy 的 RAMCacheManager（MIT 开源许可证）二次开发：独立内存盘能力，扩展微信/QQ 社交缓存、Chrome 多空间软链、内核读写指标、TTL 自动清理与桌面空间控件。")
                         .font(.caption).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)

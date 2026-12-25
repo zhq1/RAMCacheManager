@@ -411,6 +411,7 @@ cmd_ui() {
     build)
       mkdir -p "$app/Contents/MacOS"
       cp "$REPO/Sources/App/Info.plist" "$app/Contents/Info.plist"
+      plutil -replace WBBuildDate -string "$(date '+%Y-%m-%d %H:%M:%S')" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
       mkdir -p "$app/Contents/Resources"
       cp "$REPO/Resources/daemon_manifest.json" "$app/Contents/Resources/daemon_manifest.json"
       if command -v swiftc >/dev/null 2>&1; then

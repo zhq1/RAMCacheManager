@@ -6174,6 +6174,32 @@ finally:
         self.assertIn("UNITS_GPU_LIVE_CLEAN_OK", r.stdout)
 
 
+    def test_u170_build_info_and_unit_upgrade_selftest(self):
+        """版本/编译日期可见 + 构建脚本注入 + 超过 1024M 自动升 G/T 的真实运行自检。"""
+        core = read(SRC)
+        cv = read(CONTENTVIEW)
+        plist = read(os.path.join(SOURCES, "App", "Info.plist"))
+        installer = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
+        ci = read(os.path.join(ROOT, ".github", "workflows", "build.yml"))
+        for needle in ("enum AppBuildInfo", 'Bundle.main.infoDictionary?["CFBundleShortVersionString"]',
+                       'Bundle.main.infoDictionary?["CFBundleVersion"]',
+                       'Bundle.main.infoDictionary?["WBBuildDate"]',
+                       'accessibilityIdentifier("appBuildInfo")', 'Text(AppBuildInfo.version)',
+                       '(650.2, "650M")', '(99.9, "99.9M")',
+                       '(23326.2, "22.8G")', '(1048576.0, "1.00T")',
+                       'fmtMiB(23326.2) != "22.78 GiB"', 'fmtPair(152, 128) != "152M/128M"'):
+            self.assertIn(needle, core, needle)
+        for needle in ('Text(AppBuildInfo.summary)', 'accessibilityIdentifier("aboutBuildInfo")'):
+            self.assertIn(needle, cv, needle)
+        self.assertIn("<key>WBBuildDate</key>", plist)
+        self.assertIn('plutil -replace WBBuildDate -string', installer)
+        self.assertIn('plutil -replace WBBuildDate -string', ci)
+        env = dict(os.environ, WB_RAM_UI_SELFTEST_FMT="1")
+        r = subprocess.run([BIN], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SELFTEST_OK_FMT", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

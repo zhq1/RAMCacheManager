@@ -4,6 +4,23 @@
 import Cocoa
 import SwiftUI
 
+// MARK: - 版本与编译日期（由 Info.plist WBBuildDate 在构建时注入）
+
+enum AppBuildInfo {
+    static var version: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.0"
+    }
+    static var buildNumber: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "4"
+    }
+    static var buildDate: String {
+        (Bundle.main.infoDictionary?["WBBuildDate"] as? String) ?? "2026-12-25"
+    }
+    static var summary: String {
+        "版本 \(version)（build \(buildNumber)） · 编译 \(buildDate)"
+    }
+}
+
 // MARK: - 数据模型
 
 struct VolumeStat: Identifiable {
@@ -2689,6 +2706,9 @@ struct WidgetView: View {
                 Text("内存盘状态")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(cText)
+                Text(AppBuildInfo.version)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundColor(cSub)
                 Spacer(minLength: 4)
                 Text(levelLabel(m.level))
                     .font(.system(size: 9.5, weight: .bold))
@@ -2926,6 +2946,11 @@ struct WidgetView: View {
             .foregroundColor(cSub)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
+            Text(AppBuildInfo.summary)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundColor(cSub)
+                .lineLimit(1)
+                .accessibilityIdentifier("appBuildInfo")
             HStack(spacing: 7) {
                 pill("清理全部缓存 · 约 \(fmtMiB(m.cleanableMiB))", tint: cAmber,
                      disabled: model.isBusy, action: onCleanAll)
@@ -3444,6 +3469,18 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_FMT"] == "1" {
             print("SELFTEST_FAIL_FMT \(v) got=\(got) want=\(want)")
             exit(1)
         }
+    }
+    for (v, want) in [(99.9, "99.9M"), (650.2, "650M"), (1023.0, "1023M"), (1024.0, "1.0G"),
+                      (23326.2, "22.8G"), (1048576.0, "1.00T"), (0.5, "512K")] as [(Double, String)] {
+        let got = fmtCompact(v)
+        if got != want {
+            print("SELFTEST_FAIL_FMT_COMPACT \(v) got=\(got) want=\(want)")
+            exit(1)
+        }
+    }
+    if fmtMiB(23326.2) != "22.78 GiB" || fmtPair(152, 128) != "152M/128M" {
+        print("SELFTEST_FAIL_FMT_SIZE fmtMiB=\(fmtMiB(23326.2)) fmtPair=\(fmtPair(152, 128))")
+        exit(1)
     }
     print("SELFTEST_OK_FMT \(cases.count)")
     exit(0)

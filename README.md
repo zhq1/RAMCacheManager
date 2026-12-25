@@ -72,7 +72,7 @@ RAMCacheManager/
 ## 安装与使用
 
 1. `bash Scripts/安装.command`：通用二进制构建 `RAMCacheManager.app`、写入 `install_root`、停用旧独立守护（改名备份不删除）、仅安装主程序 LaunchAgent、启动主 App；7 个子守护由主程序统一托管。
-2. 主 App 设置页开关「显示桌面空间」控制桌面控件显示/隐藏；菜单栏 `D` 快捷键同样可切换；「重启面板」一键恢复。桌面空间面板**可拖动、可缩放**，点击临时置顶、空闲约 8 秒回落；状态页提供「清理全部缓存」按钮。
+2. 主 App 设置页开关「显示桌面空间」控制桌面控件显示/隐藏；菜单栏 `D` 快捷键同样可切换；「重启面板」一键恢复。桌面空间面板**可拖动、可缩放**，点击临时置顶、空闲约 8 秒回落；状态页提供「清理全部缓存」按钮。状态页顶部/底部与「设置 → 关于与署名」显示版本号与编译日期（构建时写入 `Info.plist` 的 `WBBuildDate`）。
 3. 命令行入口：`Scripts/内存盘.command`（`status|plan|ensure|trim|volatile-switch|clear|port|agent|ext|cleanup|apps|social|learn|ui|nettop`）；`social rebalance` / `learn rebalance` 只读评估各卷目标容量与可回收物理内存。
 4. 技术选型说明：macOS 无原生 `mount_tmpfs` 等价于 Linux tmpfs 的用户态命令；本程序用 `hdiutil` + `diskutil` 挂载 `ram://` 卷，不依赖 `SoftPerfect TmpDisk` 等第三方驱动。
 5. 主要环境变量：`WB_RAM_HOME`（状态/日志/归档根）、`WB_RAM_MNT`、`WB_RAM_VOLUME_NAME`、`WB_RAM_PYTHON`、`WB_RAM_VOLATILE_MNT`、`WB_RAM_VOLATILE_LOG_MAX_MIB`、`WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS`。
@@ -80,7 +80,7 @@ RAMCacheManager/
 
 ## 回归验证
 
-- `Engine/.test_ram_ui.py`：169 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、单位升级、GPU 开关、分软件实时、调试采集、隐私搜索、可移植性契约）。
+- `Engine/.test_ram_ui.py`：170 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、GPU 开关、分软件实时、调试采集、隐私搜索、可移植性契约）。
 - 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。
