@@ -2855,7 +2855,7 @@ struct WidgetView: View {
                     writeTint: cPurple,
                     writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；下方为最近 15 秒实时速度（内核块设备统计不包含本系统搬运归属，故按真实搬运事件记录）；不包含其它程序的磁盘写入。")
                 let live = Array(cache.procLiveRows.prefix(5))
-                if !live.isEmpty {
+                if !live.isEmpty || !cache.identities.isEmpty {
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                     SectionCard(title: "分软件实时",
                                 subtitle: cache.procLiveMetric == "logical" ? "窗口 \(Int(cache.procLiveWindowSec))s · 逻辑" : "内核 ioreg · 2s",
@@ -2913,15 +2913,24 @@ struct WidgetView: View {
                                  : "内核 ioreg ram:// 全部内存卷真实速率（共享卷 + 微信/QQ 容器卷）")
                                 .font(.system(size: 9.5)).foregroundColor(cSub)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if !live.isEmpty {
-                                Text("分软件逻辑活跃度：" + live.prefix(3).map { "\($0.id) \(fmtRate(max($0.readRate, $0.writeRate)))" }.joined(separator: " · "))
-                                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                            // 下方活跃度跟随所选分类：真实盘/内存盘用目录 mtime 当日写入下界按应用排名，不再是逻辑活跃度
+                            let topWrites = Array(cache.identities
+                                .map { ($0.title, isPhys ? $0.diskWriteMib : $0.ramWriteMib) }
+                                .filter { $0.1 >= 0.1 }
+                                .sorted { $0.1 > $1.1 }
+                                .prefix(3))
+                            if !topWrites.isEmpty {
+                                Text((isPhys
+                                      ? "今日真实盘写入 Top（目录 mtime 下界）："
+                                      : "今日内存盘写入 Top（目录 mtime 下界）：")
+                                     + topWrites.map { "\($0.0) \(fmtCompact($0.1))" }.joined(separator: " · "))
+                                    .font(.system(size: 10, design: .monospaced)).foregroundColor(cText)
                                     .lineLimit(2)
-                                    .accessibilityIdentifier("procLiveRow")
+                                    .accessibilityIdentifier("procLiveAppActivity")
                             }
                         }
                     }
-                    .help("下拉切换速率口径：默认「真实硬盘读写」显示内核 ioreg 物理 SSD 全机真实速率；「内存盘读写」显示内核 ioreg ram:// 全部内存卷真实速率；「分软件逻辑读写」显示按应用名聚合的 rusage 逻辑读写（窗口 \(Int(cache.procLiveWindowSec))s，已排除系统/网卡后台与本程序自身采样开销，仅作活跃度排名，不是真实物理盘写）。")
+                    .help("下拉切换速率口径：默认「真实硬盘读写」显示内核 ioreg 物理 SSD 全机真实速率，下方活跃度为今日真实盘写入 Top（目录 mtime 下界，按应用排名）；「内存盘读写」显示内核 ioreg ram:// 全部内存卷真实速率，下方活跃度为今日内存盘写入 Top；「分软件逻辑读写」显示按应用名聚合的 rusage 逻辑读写（窗口 \(Int(cache.procLiveWindowSec))s，已排除系统/网卡后台与本程序自身采样开销，仅作活跃度排名，不是真实物理盘写）。")
                 }
             }
         }

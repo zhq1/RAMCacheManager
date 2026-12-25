@@ -6378,6 +6378,21 @@ print("SHARED_METRICS_DEDUP_OK")
                         picker.index('Text("分软件逻辑读写").tag("logical")'))
 
 
+    def test_u175_activity_follows_selected_metric(self):
+        """分软件实时卡片下方活跃度跟随所选分类：真实盘/内存盘用目录 mtime 写入 Top，逻辑用 rusage 速率。"""
+        core = read(SRC)
+        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("下拉切换速率口径')[0]
+        self.assertIn("let topWrites = Array(cache.identities", card)
+        self.assertIn("isPhys ? $0.diskWriteMib : $0.ramWriteMib", card)
+        self.assertIn('今日真实盘写入 Top（目录 mtime 下界）：', card)
+        self.assertIn('今日内存盘写入 Top（目录 mtime 下界）：', card)
+        self.assertIn('accessibilityIdentifier("procLiveAppActivity")', card)
+        self.assertNotIn("分软件逻辑活跃度：", card)
+        self.assertIn("let rr = isPhys ? m.diskReadRateMiBps : m.ramReadRateMiBps", card)
+        self.assertIn("let rw = isPhys ? m.diskWriteRateMiBps : m.ramWriteRateMiBps", card)
+        self.assertIn("if !live.isEmpty || !cache.identities.isEmpty {", core)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
