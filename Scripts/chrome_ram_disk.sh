@@ -1312,7 +1312,7 @@ case "${1:-ensure}" in
         "$0" watch-chrome >/dev/null 2>&1 || true
       fi
       _prev="$_cur"
-      sleep 1
+      sleep 2
     done ;;
   ensure) ensure; ensure_writeback_daemon; ensure_writeback_guard; ensure_apps_daemon; ensure_chrome_bundle; ensure_hud ;;
   # 独立可变区即时轮转：不检查 Chrome、不重建卷、不换链；任意时刻可安全清理高频可删数据
