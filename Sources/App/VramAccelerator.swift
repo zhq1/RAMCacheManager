@@ -1,0 +1,796 @@
+import Foundation
+import Combine
+import Metal
+
+// MARK: - 显存加速（阶段 0 能力探测 + 阶段 1 有界热缓存原型）
+//
+// 约束：
+// - 不映射任何目录/文件，不保存用户文档、登录态、数据库；仅保存本程序小型可再生热索引。
+// - 默认开启（Metal 可用时）；关闭或 Metal 不可用时零分配，关闭即释放全部显存缓冲。
+// - 上限 = min(显存工作集 25%, 512 MiB)；「显存优先」把按需上限从 4 MiB 提升到该上限。
+// - 双显卡 Mac 优先选择独立显存；承载可再生热索引与低重要性冷日志分层（见 VramLogTier）。
+
+struct VramDeviceInfo: Equatable {
+    let name: String
+    let recommendedWorkingSetBytes: UInt64
+    let maxBufferLength: UInt64
+    let hasUnifiedMemory: Bool
+    let isLowPower: Bool
+}
+
+/// 有界显存热缓存：单块 MTLBuffer 内紧凑布局，按 64 KiB 步进懒扩容。
+/// 每次写入/读回均做 FNV-1a 校验；独立显存使用 managed 缓冲并 didModifyRange，统一内存使用 shared。
+final class VramHotCache {
+    struct Stats: Equatable {
+        var capacityBytes = 0
+        var usedBytes = 0
+        var entryCount = 0
+        var writes = 0
+        var reads = 0
+        var verifyFailures = 0
+        var rejected = 0
+        var bytesWritten = 0
+        var bytesRead = 0
+    }
+
+    private struct Slot {
+        var offset: Int
+        var length: Int
+        var hash: UInt64
+    }
+
+    static let unitBytes = 64 * 1024
+    let limitBytes: Int
+    let maxEntryBytes: Int
+    let storageMode: MTLResourceOptions
+    private let device: MTLDevice
+    private let lock = NSLock()
+    private var buffer: MTLBuffer?
+    private var slots: [String: Slot] = [:]
+    private var capacityBytes = 0
+    private var usedBytes = 0
+    private var writes = 0
+    private var reads = 0
+    private var verifyFailures = 0
+    private var rejected = 0
+    private var bytesWritten = 0
+    private var bytesRead = 0
+
+    init(device: MTLDevice, limitBytes: Int, maxEntryBytes: Int) {
+        self.device = device
+        self.limitBytes = max(0, limitBytes)
+        self.maxEntryBytes = max(0, min(maxEntryBytes, max(0, limitBytes)))
+        self.storageMode = device.hasUnifiedMemory ? .storageModeShared : .storageModeManaged
+    }
+
+    static func fnv1a(_ data: Data) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<p.count {
+                h ^= UInt64(p[i])
+                h = h &* 0x100000001b3
+            }
+        }
+        return h
+    }
+
+    private static func fnv1a(_ ptr: UnsafeRawPointer, _ count: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        let p = ptr.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<count {
+            h ^= UInt64(p[i])
+            h = h &* 0x100000001b3
+        }
+        return h
+    }
+
+    /// 已分配容量（按需扩容，未写入前为 0）
+    var allocatedBytes: Int { lock.lock(); defer { lock.unlock() }; return capacityBytes }
+    /// 当前有效数据占用
+    var used: Int { lock.lock(); defer { lock.unlock() }; return usedBytes }
+
+    private func ensureCapacityLocked(_ need: Int) -> Bool {
+        guard need > 0, need <= limitBytes else { return false }
+        if buffer != nil && need <= capacityBytes { return true }
+        var target = max(Self.unitBytes, capacityBytes)
+        while target < need { target *= 2 }
+        target = min(target, limitBytes)
+        guard target >= need,
+              let nb = device.makeBuffer(length: target, options: storageMode) else { return false }
+        nb.label = "wb.ram.vram.hot"
+        if let ob = buffer, usedBytes > 0 {
+            memcpy(nb.contents(), ob.contents(), usedBytes)
+            if storageMode == .storageModeManaged { nb.didModifyRange(0..<usedBytes) }
+        }
+        buffer = nb
+        capacityBytes = target
+        return true
+    }
+
+    @discardableResult
+    func put(key: String, data: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let len = data.count
+        guard !key.isEmpty, len > 0, len <= maxEntryBytes, len <= limitBytes else {
+            rejected += 1
+            return false
+        }
+        let existing = slots[key]
+        let baseUsed = usedBytes - (existing?.length ?? 0)
+        let newUsed = baseUsed + len
+        guard newUsed <= limitBytes,
+              ensureCapacityLocked(newUsed), let buf = buffer else {
+            rejected += 1
+            return false
+        }
+        // 同键同长度：原地覆盖
+        if let ex = existing, ex.length == len {
+            (data as NSData).getBytes(buf.contents().advanced(by: ex.offset), length: len)
+            if storageMode == .storageModeManaged {
+                buf.didModifyRange(ex.offset..<(ex.offset + len))
+            }
+            let h = Self.fnv1a(data)
+            let back = Self.fnv1a(buf.contents().advanced(by: ex.offset), len)
+            guard back == h else {
+                verifyFailures += 1
+                return false
+            }
+            writes += 1
+            bytesWritten += len
+            return true
+        }
+        // 删除旧槽并前移其后槽位（紧凑布局）
+        var adjusted = slots
+        if let ex = existing {
+            adjusted.removeValue(forKey: key)
+            let movers = adjusted.filter { $0.value.offset > ex.offset }
+                .sorted { $0.value.offset < $1.value.offset }
+            for (k, s) in movers {
+                let ns = Slot(offset: s.offset - ex.length, length: s.length, hash: s.hash)
+                memmove(buf.contents().advanced(by: ns.offset),
+                        buf.contents().advanced(by: s.offset), s.length)
+                adjusted[k] = ns
+            }
+        }
+        slots = adjusted
+        usedBytes = baseUsed
+        let dst = buf.contents().advanced(by: baseUsed)
+        (data as NSData).getBytes(dst, length: len)
+        if storageMode == .storageModeManaged {
+            buf.didModifyRange(0..<newUsed)
+        }
+        let hash = Self.fnv1a(data)
+        let back = Self.fnv1a(dst, len)
+        guard back == hash else {
+            verifyFailures += 1
+            return false
+        }
+        slots[key] = Slot(offset: baseUsed, length: len, hash: hash)
+        usedBytes = newUsed
+        writes += 1
+        bytesWritten += len
+        return true
+    }
+
+    func load(key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let s = slots[key], let buf = buffer, s.offset + s.length <= capacityBytes else {
+            return nil
+        }
+        let ptr = buf.contents().advanced(by: s.offset)
+        guard Self.fnv1a(ptr, s.length) == s.hash else {
+            verifyFailures += 1
+            return nil
+        }
+        reads += 1
+        bytesRead += s.length
+        return Data(bytes: ptr, count: s.length)
+    }
+
+    @discardableResult
+    func remove(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let s = slots.removeValue(forKey: key), let buf = buffer else { return false }
+        let movers = slots.filter { $0.value.offset > s.offset }
+            .sorted { $0.value.offset < $1.value.offset }
+        for (k, m) in movers {
+            let ns = Slot(offset: m.offset - s.length, length: m.length, hash: m.hash)
+            memmove(buf.contents().advanced(by: ns.offset),
+                    buf.contents().advanced(by: m.offset), m.length)
+            slots[k] = ns
+        }
+        usedBytes = max(0, usedBytes - s.length)
+        if storageMode == .storageModeManaged && usedBytes > 0 {
+            buf.didModifyRange(0..<usedBytes)
+        }
+        return true
+    }
+
+    func releaseAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer = nil
+        slots.removeAll()
+        capacityBytes = 0
+        usedBytes = 0
+        writes = 0
+        reads = 0
+        verifyFailures = 0
+        rejected = 0
+        bytesWritten = 0
+        bytesRead = 0
+    }
+
+    func snapshot() -> Stats {
+        lock.lock()
+        defer { lock.unlock() }
+        return Stats(capacityBytes: capacityBytes, usedBytes: usedBytes,
+                     entryCount: slots.count, writes: writes, reads: reads,
+                     verifyFailures: verifyFailures, rejected: rejected,
+                     bytesWritten: bytesWritten, bytesRead: bytesRead)
+    }
+}
+
+/// 显存加速总控：能力探测、两个独立持久化开关、缓存生命周期、GPU 往返自检。
+/// 说明：开关与统计发布在主线程调用（设置页/自检）；热数据写入可在主线程的 onMain 回调内调用。
+final class VramAccelerator: ObservableObject {
+    static let shared = VramAccelerator()
+
+    static let keyEnabled = "wb.ram.vram.enabled"
+    static let keyPrefer = "wb.ram.vram.prefer"
+    /// 按当天统计的跨重启累计仪表（单键字典，含日期，低频节流落盘，跨天自动归零）
+    static let keyTotals = "wb.ram.vram.totals"
+    /// 不初始化 Metal 设备即可判断持久化开关（默认开启；仅 Metal 可用时才真正分配显存）
+    static var enabledPreference: Bool {
+        (UserDefaults.standard.object(forKey: keyEnabled) as? Bool) ?? true
+    }
+    static let hardCapBytes = 512 * 1024 * 1024
+    static let baseCapBytes = 4 * 1024 * 1024
+    static let baseMaxEntryBytes = 512 * 1024
+    static let preferMaxEntryBytes = 4 * 1024 * 1024
+    static let selfTestBytes = 256 * 1024
+
+    private let store: AppAppearanceStore
+    private let deviceProvider: () -> MTLDevice?
+    private let allDevicesProvider: () -> [MTLDevice]
+    private let device: MTLDevice?
+    private let queue: MTLCommandQueue?
+    private let allDeviceNames: [String]
+    private var cache: VramHotCache?
+
+    @Published private(set) var available: Bool = false
+    @Published private(set) var deviceInfo: VramDeviceInfo?
+    @Published private(set) var deviceCount: Int = 0
+    @Published private(set) var enabled: Bool = false
+    @Published private(set) var prefer: Bool = false
+    @Published private(set) var capacityBytes: Int = 0
+    @Published private(set) var limitBytes: Int = 0
+    @Published private(set) var usedBytes: Int = 0
+    @Published private(set) var entryCount: Int = 0
+    @Published private(set) var writes: Int = 0
+    @Published private(set) var reads: Int = 0
+    @Published private(set) var verifyFailures: Int = 0
+    @Published private(set) var rejected: Int = 0
+    @Published private(set) var bytesWritten: Int = 0
+    @Published private(set) var bytesRead: Int = 0
+    @Published private(set) var mirrorWrites: Int = 0
+    @Published private(set) var mirrorBytes: Int = 0
+    @Published private(set) var lastMirrorKey: String = ""
+    @Published private(set) var lastMirrorBytes: Int = 0
+    // 当天累计（与本次会话统计分开；按日期落盘，同一天重启后仍保留，跨天自动归零）
+    @Published private(set) var totalWrites: Int = 0
+    @Published private(set) var totalReads: Int = 0
+    @Published private(set) var totalBytesWritten: Int = 0
+    @Published private(set) var totalBytesRead: Int = 0
+    @Published private(set) var totalVerifyFailures: Int = 0
+    @Published private(set) var totalRejected: Int = 0
+    @Published private(set) var totalMirrorWrites: Int = 0
+    @Published private(set) var totalMirrorBytes: Int = 0
+
+    private var prevWrites = 0
+    private var prevReads = 0
+    private var prevBytesWritten = 0
+    private var prevBytesRead = 0
+    private var prevVerifyFailures = 0
+    private var prevRejected = 0
+    private var totalsDay = ""
+    private var totalsDirty = false
+    private var totalsPersistWork: DispatchWorkItem?
+    static let totalsPersistDelay: TimeInterval = 15.0
+    @Published private(set) var statusReason: String = ""
+    @Published private(set) var lastMessage: String = ""
+    @Published private(set) var lastSelfTestOK: Bool?
+
+    init(store: AppAppearanceStore = UserDefaults.standard,
+         deviceProvider: @escaping () -> MTLDevice? = { MTLCreateSystemDefaultDevice() },
+         allDevicesProvider: @escaping () -> [MTLDevice] = { MTLCopyAllDevices() }) {
+        self.store = store
+        self.deviceProvider = deviceProvider
+        self.allDevicesProvider = allDevicesProvider
+        let all = allDevicesProvider()
+        // 双显卡 Mac 优先选择独立显存（非统一内存、非低功耗）承载热缓存，真正利用独显显存、节省系统内存
+        let dev = all.first { !$0.hasUnifiedMemory && !$0.isLowPower } ?? deviceProvider()
+        self.device = dev
+        self.queue = dev?.makeCommandQueue()
+        self.allDeviceNames = all.map { $0.name }
+        self.deviceCount = all.count
+        if let d = dev {
+            self.available = true
+            self.deviceInfo = VramDeviceInfo(
+                name: d.name,
+                recommendedWorkingSetBytes: UInt64(max(0, d.recommendedMaxWorkingSetSize)),
+                maxBufferLength: UInt64(max(0, d.maxBufferLength)),
+                hasUnifiedMemory: d.hasUnifiedMemory,
+                isLowPower: d.isLowPower)
+            self.statusReason = "已检测到 Metal 显卡：\(d.name)"
+        } else {
+            self.available = false
+            self.deviceInfo = nil
+            self.statusReason = "未检测到支持 Metal 的显卡，显存加速不可用"
+        }
+        self.totalsDay = Self.dayStamp()
+        if let d = store.object(forKey: Self.keyTotals) as? [String: Any],
+           (d["day"] as? String) == self.totalsDay {
+            func iv(_ k: String) -> Int { max(0, (d[k] as? NSNumber)?.intValue ?? 0) }
+            self.totalWrites = iv("writes")
+            self.totalReads = iv("reads")
+            self.totalBytesWritten = iv("bytes_written")
+            self.totalBytesRead = iv("bytes_read")
+            self.totalVerifyFailures = iv("verify_failures")
+            self.totalRejected = iv("rejected")
+            self.totalMirrorWrites = iv("mirror_writes")
+            self.totalMirrorBytes = iv("mirror_bytes")
+        }
+        // 默认开启显存加速与显存优先：尊重用户既有偏好，Metal 不可用时不清除偏好键，
+        // 仅保持 enabled=false，待可用设备出现后可自动生效
+        let wantEnabled = (store.object(forKey: Self.keyEnabled) as? Bool) ?? true
+        let wantPrefer = (store.object(forKey: Self.keyPrefer) as? Bool) ?? true
+        self.prefer = wantPrefer
+        if wantEnabled && available {
+            self.enabled = true
+            self.rebuildCache()
+        } else {
+            self.enabled = false
+            if wantEnabled && !available {
+                self.lastMessage = statusReason
+            }
+        }
+    }
+
+    /// 仅用于同模块自检直接构造验证用缓存（不对外暴露）
+    var rawDevice: MTLDevice? { device }
+
+    // MARK: 只读派生文本
+
+    static func mibText(_ bytes: Int) -> String {
+        let b = max(0, bytes)
+        if b >= 1024 * 1024 {
+            return String(format: "%.1f MiB", Double(b) / 1048576.0)
+        }
+        return String(format: "%.0f KiB", Double(b) / 1024.0)
+    }
+
+    /// 仪表用字节格式（B / KiB / MiB / GiB）
+    static func byteText(_ bytes: Int) -> String {
+        let b = max(0, bytes)
+        if b >= 1024 * 1024 * 1024 * 1024 { return String(format: "%.2f TiB", Double(b) / 1099511627776.0) }
+        if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GiB", Double(b) / 1073741824.0) }
+        if b >= 1024 * 1024 { return String(format: "%.2f MiB", Double(b) / 1048576.0) }
+        if b >= 1024 { return String(format: "%.1f KiB", Double(b) / 1024.0) }
+        return "\(b) B"
+    }
+
+    var ceilingBytes: Int {
+        guard let info = deviceInfo else { return 0 }
+        // 任意 Metal 显卡可移植：部分驱动/虚拟 GPU 上报工作集为 0，回退为 min(最大单缓冲, 1 GiB) 再取 25%
+        var ws = info.recommendedWorkingSetBytes
+        if ws == 0 {
+            ws = min(info.maxBufferLength, UInt64(1) << 30)
+        }
+        ws = min(ws, UInt64(Int.max))
+        return max(0, min(Self.hardCapBytes, Int(ws / 4)))
+    }
+
+    var activeLimitBytes: Int {
+        guard enabled else { return 0 }
+        let c = ceilingBytes
+        return prefer ? c : min(c, Self.baseCapBytes)
+    }
+
+    var activeMaxEntryBytes: Int {
+        let cap = activeLimitBytes
+        guard cap > 0 else { return 0 }
+        return min(prefer ? Self.preferMaxEntryBytes : Self.baseMaxEntryBytes, cap)
+    }
+
+    var deviceSummary: String {
+        guard let d = deviceInfo else { return "未检测到 Metal 显卡（无法使用显存加速）" }
+        let ws = Double(d.recommendedWorkingSetBytes) / 1048576.0
+        let kind = d.hasUnifiedMemory ? "统一内存" : "独立显存"
+        let wsText = d.recommendedWorkingSetBytes > 0 ? String(format: "工作集 %.0f MiB", ws) : "工作集未上报（已回退）"
+        let multi = allDeviceNames.count > 1
+            ? " · 共 \(allDeviceNames.count) 个 Metal 设备（\(allDeviceNames.prefix(4).joined(separator: "、"))）"
+            : ""
+        return String(format: "显卡：%@ · %@ · %@（显存缓存硬上限 %@）%@",
+                      d.name, kind, wsText, Self.mibText(ceilingBytes), multi)
+    }
+
+    var cacheSummary: String {
+        "显存缓存：已用 \(Self.mibText(usedBytes)) / 已分配 \(Self.mibText(capacityBytes)) / 上限 \(Self.mibText(limitBytes)) · \(entryCount) 项 · 写入 \(writes) 次 · 读取 \(reads) 次 · 校验失败 \(verifyFailures) 次 · 拒绝 \(rejected) 次"
+    }
+
+    var statusText: String {
+        if !available { return "不可用：\(statusReason)" }
+        if !enabled { return "已关闭（默认开启；当前手动关闭，不分配显存）" }
+        return "已开启 · \(prefer ? "显存优先" : "按需少量") · 上限 \(Self.mibText(limitBytes))"
+    }
+
+    /// 热缓存自身不读/写真实硬盘：仅内存镜像对象进出显存（开关偏好另由系统偏好写入）。
+    var realDiskReadBytes: Int { 0 }
+    var realDiskWriteBytes: Int { 0 }
+    var realDiskReadOps: Int { 0 }
+    var realDiskWriteOps: Int { 0 }
+
+    /// 显存读写仪表：读/写字节与操作次数（含镜像与自检）
+    var ioSummary: String {
+        "显存读写：读 \(Self.byteText(bytesRead))（\(reads) 次） · 写 \(Self.byteText(bytesWritten))（\(writes) 次）"
+    }
+
+    /// 真实硬盘读写仪表：恒为 0，明确不落盘
+    var diskSummary: String {
+        "真实硬盘读写：读 \(Self.byteText(realDiskReadBytes))（\(realDiskReadOps) 次） · 写 \(Self.byteText(realDiskWriteBytes))（\(realDiskWriteOps) 次） · 热数据不落盘、不回写 SSD"
+    }
+
+    /// 与内存盘关系：独立缓存，不承载内存盘文件、不参与回写
+    var ramDiskSummary: String {
+        "与内存盘交互：无（独立缓存；不占用内存盘容量，不承载内存盘文件，不作为内存盘回写/后端）"
+    }
+
+    var mirrorSummary: String {
+        if mirrorWrites == 0 {
+            return "热数据镜像：尚无（开启后缓存链接清单变化时镜像）"
+        }
+        return "热数据镜像：\(mirrorWrites) 次 · 累计 \(Self.byteText(mirrorBytes)) · 最近 \(lastMirrorKey) \(Self.byteText(lastMirrorBytes))"
+    }
+
+    /// 当天日期键（本地时区 yyyy-MM-dd）：所有读写统计按天计，跨天归零
+    static func dayStamp(_ date: Date = Date()) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    /// 周期检查跨天：日期变化则把当天累计归零并等待节流落盘
+    func rolloverDailyIfNeeded() {
+        let d = Self.dayStamp()
+        guard totalsDay != d else { return }
+        totalsDay = d
+        totalWrites = 0
+        totalReads = 0
+        totalBytesWritten = 0
+        totalBytesRead = 0
+        totalVerifyFailures = 0
+        totalRejected = 0
+        totalMirrorWrites = 0
+        totalMirrorBytes = 0
+        totalsDirty = true
+        scheduleTotalsPersist()
+    }
+
+    /// 当天累计仪表摘要（按日期持久，同一天重启后仍保留；跨天自动归零，可用「重置今日仪表」清零）
+    var totalsSummary: String {
+        "今日累计（跨重启保留）：显存读 \(Self.byteText(totalBytesRead))（\(totalReads) 次） · 写 \(Self.byteText(totalBytesWritten))（\(totalWrites) 次） · 镜像 \(totalMirrorWrites) 次 \(Self.byteText(totalMirrorBytes)) · 校验失败 \(totalVerifyFailures) 次 · 拒绝 \(totalRejected) 次"
+    }
+
+    // MARK: 生命周期
+
+    private func rebuildCache() {
+        guard let dev = device else {
+            cache = nil
+            resetStats()
+            return
+        }
+        let limit = activeLimitBytes
+        let maxEntry = activeMaxEntryBytes
+        guard limit > 0, maxEntry > 0 else {
+            cache = nil
+            resetStats()
+            limitBytes = 0
+            return
+        }
+        let c = VramHotCache(device: dev, limitBytes: limit, maxEntryBytes: maxEntry)
+        cache = c
+        capacityBytes = 0
+        usedBytes = 0
+        entryCount = 0
+        writes = 0
+        reads = 0
+        verifyFailures = 0
+        rejected = 0
+        bytesWritten = 0
+        bytesRead = 0
+        mirrorWrites = 0
+        mirrorBytes = 0
+        lastMirrorKey = ""
+        lastMirrorBytes = 0
+        limitBytes = limit
+        resetSessionTrackers()
+    }
+
+    private func resetStats() {
+        capacityBytes = 0
+        usedBytes = 0
+        entryCount = 0
+        writes = 0
+        reads = 0
+        verifyFailures = 0
+        rejected = 0
+        bytesWritten = 0
+        bytesRead = 0
+        mirrorWrites = 0
+        mirrorBytes = 0
+        lastMirrorKey = ""
+        lastMirrorBytes = 0
+        resetSessionTrackers()
+    }
+
+    /// 会话统计被清零/重建后，累计增量基线同步归零（累计值本身保留）
+    private func resetSessionTrackers() {
+        prevWrites = 0
+        prevReads = 0
+        prevBytesWritten = 0
+        prevBytesRead = 0
+        prevVerifyFailures = 0
+        prevRejected = 0
+    }
+
+    /// 把会话统计的新增差值累加到当天累计；跨天先归零，落盘由 scheduleTotalsPersist 节流
+    private func accumulateTotals(writes w: Int, reads r: Int, bw: Int, br: Int, vf: Int, rj: Int) {
+        rolloverDailyIfNeeded()
+        var changed = false
+        if w > prevWrites { totalWrites += w - prevWrites; changed = true }
+        if r > prevReads { totalReads += r - prevReads; changed = true }
+        if bw > prevBytesWritten { totalBytesWritten += bw - prevBytesWritten; changed = true }
+        if br > prevBytesRead { totalBytesRead += br - prevBytesRead; changed = true }
+        if vf > prevVerifyFailures { totalVerifyFailures += vf - prevVerifyFailures; changed = true }
+        if rj > prevRejected { totalRejected += rj - prevRejected; changed = true }
+        prevWrites = w; prevReads = r; prevBytesWritten = bw; prevBytesRead = br
+        prevVerifyFailures = vf; prevRejected = rj
+        if changed {
+            totalsDirty = true
+            scheduleTotalsPersist()
+        }
+    }
+
+    private func scheduleTotalsPersist() {
+        totalsPersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushStatsNow() }
+        totalsPersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.totalsPersistDelay, execute: work)
+    }
+
+    /// 立即把当天累计仪表写为一个偏好键（含日期，仅在有变化时写；退出/跨天/重建前调用）
+    func flushStatsNow() {
+        totalsPersistWork?.cancel()
+        totalsPersistWork = nil
+        rolloverDailyIfNeeded()
+        guard totalsDirty else { return }
+        let d: [String: Any] = ["day": totalsDay, "writes": totalWrites, "reads": totalReads,
+                                "bytes_written": totalBytesWritten, "bytes_read": totalBytesRead,
+                                "verify_failures": totalVerifyFailures, "rejected": totalRejected,
+                                "mirror_writes": totalMirrorWrites, "mirror_bytes": totalMirrorBytes]
+        store.set(d, forKey: Self.keyTotals)
+        totalsDirty = false
+    }
+
+    /// 重置当天累计仪表（显式用户操作）
+    func resetTotals() {
+        totalsDay = Self.dayStamp()
+        totalWrites = 0; totalReads = 0; totalBytesWritten = 0; totalBytesRead = 0
+        totalVerifyFailures = 0; totalRejected = 0; totalMirrorWrites = 0; totalMirrorBytes = 0
+        totalsDirty = true
+        flushStatsNow()
+        lastMessage = "已重置今日累计仪表"
+    }
+
+    private func refreshStats() {
+        guard let c = cache else {
+            resetStats()
+            limitBytes = 0
+            return
+        }
+        let s = c.snapshot()
+        capacityBytes = s.capacityBytes
+        usedBytes = s.usedBytes
+        entryCount = s.entryCount
+        writes = s.writes
+        reads = s.reads
+        verifyFailures = s.verifyFailures
+        rejected = s.rejected
+        bytesWritten = s.bytesWritten
+        bytesRead = s.bytesRead
+        limitBytes = c.limitBytes
+        accumulateTotals(writes: s.writes, reads: s.reads, bw: s.bytesWritten,
+                         br: s.bytesRead, vf: s.verifyFailures, rj: s.rejected)
+    }
+
+    @discardableResult
+    func setEnabled(_ on: Bool) -> Bool {
+        guard !on || available else {
+            lastMessage = statusReason
+            return false
+        }
+        guard enabled != on else { return true }
+        if on {
+            guard ceilingBytes > 0 else {
+                lastMessage = "显存容量不足，无法开启显存加速"
+                return false
+            }
+        }
+        enabled = on
+        store.set(on, forKey: Self.keyEnabled)
+        if on {
+            rebuildCache()
+            lastMessage = cache == nil
+                ? "显存缓存初始化失败"
+                : "已开启显存加速（\(prefer ? "显存优先" : "按需少量")，上限 \(Self.mibText(limitBytes))）"
+        } else {
+            cache?.releaseAll()
+            cache = nil
+            resetStats()
+            limitBytes = 0
+            lastSelfTestOK = nil
+            lastMessage = "已关闭显存加速并释放显存缓存"
+        }
+        return true
+    }
+
+    @discardableResult
+    func setPrefer(_ on: Bool) -> Bool {
+        guard available, enabled else {
+            lastMessage = "请先开启显存加速再切换「显存优先」"
+            return false
+        }
+        guard prefer != on else { return true }
+        prefer = on
+        store.set(on, forKey: Self.keyPrefer)
+        // 切换上限时重建缓存并清空旧显存数据，避免超限
+        rebuildCache()
+        lastMessage = on
+            ? "已启用显存优先：上限提升至 \(Self.mibText(limitBytes))，单条热数据上限 \(Self.mibText(activeMaxEntryBytes))（已清空旧显存缓存）"
+            : "已关闭显存优先：上限收回 \(Self.mibText(limitBytes))，单条热数据上限 \(Self.mibText(activeMaxEntryBytes))（已清空旧显存缓存）"
+        return true
+    }
+
+    func clearCache() {
+        guard let c = cache else { return }
+        c.releaseAll()
+        refreshStats()
+        mirrorWrites = 0
+        mirrorBytes = 0
+        lastMirrorKey = ""
+        lastMirrorBytes = 0
+        lastMessage = "已清空显存热缓存"
+    }
+
+    /// 将真实内部热数据（JSON 可序列化对象）镜像进显存热缓存。未开启时零开销直接返回。
+    @discardableResult
+    func mirrorJSON(key: String, object: Any) -> Bool {
+        guard enabled, let c = cache else { return false }
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []) else {
+            lastMessage = "显存镜像失败：无法序列化 \(key)"
+            return false
+        }
+        let ok = c.put(key: key, data: data)
+        refreshStats()
+        if ok {
+            mirrorWrites += 1
+            mirrorBytes += data.count
+            lastMirrorKey = key
+            lastMirrorBytes = data.count
+            totalMirrorWrites += 1
+            totalMirrorBytes += data.count
+            totalsDirty = true
+            scheduleTotalsPersist()
+        }
+        if !ok {
+            lastMessage = "显存镜像未写入：\(key)（\(data.count) 字节，超出单条上限 \(activeMaxEntryBytes) 或总上限 \(limitBytes)）"
+        }
+        return ok
+    }
+
+    /// 从显存热缓存读回 JSON 可序列化热数据；用于 helper 短暂不可用时的零磁盘读回兜底。
+    func readJSON(key: String) -> Any? {
+        guard enabled, let c = cache, let data = c.load(key: key) else { return nil }
+        refreshStats()
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    /// 原始字节写入显存热缓存（供显存冷日志分层使用，带 FNV-1a 校验与容量上限）。
+    @discardableResult
+    func putRaw(key: String, data: Data) -> Bool {
+        guard enabled, let c = cache else { return false }
+        let ok = c.put(key: key, data: data)
+        refreshStats()
+        return ok
+    }
+
+    /// 原始字节读回显存热缓存。
+    func readRaw(key: String) -> Data? {
+        guard enabled, let c = cache else { return nil }
+        let data = c.load(key: key)
+        refreshStats()
+        return data
+    }
+
+    /// 释放显存热缓存中的单条（冷日志恢复后回收显存）。
+    @discardableResult
+    func removeRaw(key: String) -> Bool {
+        guard enabled, let c = cache else { return false }
+        let ok = c.remove(key: key)
+        refreshStats()
+        return ok
+    }
+
+    // MARK: 自检
+
+    /// Metal 命令队列 blit 往返校验（256 KiB）+ 热缓存写入/读回校验。不触碰任何磁盘数据。
+    @discardableResult
+    func runSelfTest() -> Bool {
+        guard available, let dev = device, let q = queue else {
+            lastSelfTestOK = false
+            lastMessage = "显存自检不可用：\(statusReason)"
+            return false
+        }
+        let len = Self.selfTestBytes
+        guard let src = dev.makeBuffer(length: len, options: .storageModeShared),
+              let dst = dev.makeBuffer(length: len, options: .storageModeShared),
+              let cb = q.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else {
+            lastSelfTestOK = false
+            lastMessage = "显存自检失败：创建 Metal 缓冲或命令队列失败"
+            return false
+        }
+        let sp = src.contents().bindMemory(to: UInt8.self, capacity: len)
+        for i in 0..<len { sp[i] = UInt8((i &* 31 &+ 7) & 0xFF) }
+        memset(dst.contents(), 0, len)
+        blit.copy(from: src, sourceOffset: 0, to: dst, destinationOffset: 0, size: len)
+        blit.endEncoding()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        cb.commit()
+        cb.waitUntilCompleted()
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        guard cb.status == .completed else {
+            lastSelfTestOK = false
+            lastMessage = "显存自检失败：Metal 缓冲拷贝未完成（status=\(cb.status.rawValue)）"
+            return false
+        }
+        let dp = dst.contents().bindMemory(to: UInt8.self, capacity: len)
+        for i in 0..<len where dp[i] != UInt8((i &* 31 &+ 7) & 0xFF) {
+            lastSelfTestOK = false
+            lastMessage = "显存自检失败：Metal 缓冲读回不一致（偏移 \(i)）"
+            return false
+        }
+        var cacheText = "未开启热缓存"
+        if enabled, let c = cache {
+            let payload = Data((0..<4096).map { UInt8(($0 &* 17 &+ 3) & 0xFF) })
+            let putOK = c.put(key: "__selftest__", data: payload)
+            let got = c.load(key: "__selftest__")
+            refreshStats()
+            guard putOK, got == payload else {
+                lastSelfTestOK = false
+                lastMessage = "显存自检失败：热缓存写入/读回不一致"
+                return false
+            }
+            cacheText = "热缓存写读一致 4 KiB"
+        }
+        lastSelfTestOK = true
+        lastMessage = String(format: "显存自检通过：Metal 缓冲拷贝 %d KiB 往返一致 · %.2f ms · %@",
+                             len / 1024, ms, cacheText)
+        return true
+    }
+}

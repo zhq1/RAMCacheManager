@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.wb.ram-autoupdate</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__REPO__/Scripts/内存盘.command</string>
+        <string>ui</string>
+        <string>autoupdate</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>21600</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Application Support/RAMCacheManager/logs/autoupdate.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Application Support/RAMCacheManager/logs/autoupdate.log</string>
+</dict>
+</plist>

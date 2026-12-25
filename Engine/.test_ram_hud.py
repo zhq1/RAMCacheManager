@@ -92,7 +92,7 @@ class RamHudTest(unittest.TestCase):
     def test_ram_disk_port_subcommand(self):
         s = read("Scripts/chrome_ram_disk.sh")
         self.assertIn("port) debug_port ;;", s)
-        self.assertIn("[ensure|status|plan|port|clear]", s)
+        self.assertIn("[ensure|trim|status|plan|port|clear]", s)
         self.assertIn("--remote-debugging-port=", s)
 
     def test_installer_enables_debug_port_and_hud(self):

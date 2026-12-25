@@ -236,5 +236,28 @@ class RamWritebackTest(unittest.TestCase):
             self.assertIn(token, s)
 
 
+
+
+class TestRunDecodeRobustness(unittest.TestCase):
+    """回归：子进程输出含非法 UTF-8 字节（中文文件名被 rsync 截断等）不得导致 _run 抛异常/吞失败。"""
+
+    def test_decode_replace_all_engines(self):
+        import importlib.util
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = ("import subprocess,sys;"
+                "sys.stderr.buffer.write(b'bad \\xe5 byte\\n');"
+                "sys.stdout.buffer.write(b'ok \\xff out\\n');"
+                "sys.exit(3)")
+        for fname in (".ram_writeback.py", ".ram_apps.py", ".ram_social.py"):
+            spec = importlib.util.spec_from_file_location("m_" + fname, os.path.join(here, fname))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            rc, out, err = m._run(["/usr/bin/python3", "-c", code], timeout=10)
+            self.assertEqual(rc, 3, (fname, rc, out, err))
+            self.assertIn("bad", err, (fname, err))
+            self.assertIn("ok", out, (fname, out))
+            self.assertIn("\ufffd", err, (fname, err))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

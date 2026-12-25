@@ -142,8 +142,8 @@ class RamSmartTest(unittest.TestCase):
 
     def test_s09_chrome_running_blocks_resize(self):
         s = read("Scripts/chrome_ram_disk.sh")
-        self.assertIn("if default_chrome_running || { [ \"$want\" -lt \"$mounted\" ]", s)
-        self.assertIn("暂不重建（pending_resize=1）", s)
+        self.assertIn("if default_chrome_running || { [ \"$want\" -lt \"$mounted\" ] && [ \"$allow_shrink\" -ne 1 ]; }; then", s)
+        self.assertIn("可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行", s)
 
     def test_s10_existing_capacity_matrix_unchanged(self):
         cases = [

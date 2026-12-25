@@ -27,7 +27,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = "/Volumes/ChromeRAMCache"
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
 DEFAULT_USER_DATA = os.path.join(HOME, "Library/Application Support/Google/Chrome")
 DEFAULT_PROFILE = os.path.join(DEFAULT_USER_DATA, "Default")
 PROFILE_CACHE_SUBS = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache")
@@ -147,7 +147,13 @@ def available_mem_mib():
 
 
 def fmt_size(mib):
-    return "%.1f GiB" % (mib / 1024.0) if mib >= 1024 else "%d MiB" % mib
+    """统一容量显示：达到 1024 自动升级 GiB / TiB。"""
+    mib = max(0.0, float(mib or 0))
+    if mib >= 1024 * 1024:
+        return "%.2f TiB" % (mib / 1048576.0)
+    if mib >= 1024:
+        return "%.1f GiB" % (mib / 1024.0)
+    return "%.0f MiB" % mib
 
 
 def _profile_ram_cache_dir():

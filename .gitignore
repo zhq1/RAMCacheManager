@@ -48,3 +48,6 @@ Carthage/Build/
 *.swo
 *~
 .memsearch/
+
+# WorkBuddy 本地会话与记忆数据（非项目源码）
+.workbuddy/

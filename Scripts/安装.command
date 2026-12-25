@@ -14,18 +14,25 @@ export WB_REPO="$REPO"
 echo "== 1/3 构建 SwiftUI 主 App =="
 bash "$REPO/Scripts/内存盘.command" ui build
 
-echo "== 2/3 安装 LaunchAgents =="
-for tpl in "$REPO"/LaunchAgents/*.plist; do
-  name="$(basename "$tpl")"
-  dst="$HOME/Library/LaunchAgents/$name"
-  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__APP__|$APP|g" "$tpl" > "$dst"
-  launchctl bootout "gui/$U/$name" 2>/dev/null || true
-  if ! launchctl bootstrap "gui/$U" "$dst" 2>/dev/null; then
-    launchctl unload "$dst" 2>/dev/null || true
-    launchctl load "$dst" 2>/dev/null || true
-  fi
-  echo "  $name"
+echo "== 2/3 仅安装主 App LaunchAgent（全部守护由主程序统一托管） =="
+# 停用旧的独立守护条目（备份改名，不删除），避免与主程序托管重复操作同一内存盘
+for old in "$HOME"/Library/LaunchAgents/local.wb.*.plist; do
+  [ -f "$old" ] || continue
+  name="$(basename "$old")"
+  [ "$name" = "local.wb.ram-monitor.plist" ] && continue
+  launchctl bootout "gui/$U/${name%.plist}" 2>/dev/null || true
+  [ -e "$old.wb-superseded" ] || mv "$old" "$old.wb-superseded"
+  echo "  已停用旧守护 $name"
 done
+tpl="$REPO/LaunchAgents/local.wb.ram-monitor.plist"
+dst="$HOME/Library/LaunchAgents/local.wb.ram-monitor.plist"
+sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__APP__|$APP|g" "$tpl" > "$dst"
+launchctl bootout "gui/$U/local.wb.ram-monitor" 2>/dev/null || true
+if ! launchctl bootstrap "gui/$U" "$dst" 2>/dev/null; then
+  launchctl unload "$dst" 2>/dev/null || true
+  launchctl load "$dst" 2>/dev/null || true
+fi
+echo "  local.wb.ram-monitor.plist（主程序崩溃自动拉起，手动正常退出不重启）"
 
 echo "== 3/3 启动主 App =="
 bash "$REPO/Scripts/内存盘.command" ui start

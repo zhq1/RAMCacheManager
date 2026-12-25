@@ -17,9 +17,12 @@
      重要登录/配置状态：永驻真实磁盘（SENSITIVE_LOCAL），已迁移的由 restore_sensitive_local 还原。
 """
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -27,13 +30,17 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.abspath(__file__))
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-RAM_ROOT = os.environ.get("WB_RAM_APPS_ROOT", "/Volumes/ChromeRAMCache/Apps")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+VOLATILE_MNT = os.environ.get("WB_RAM_VOLATILE_MNT", os.path.join(RAM_HOME, "WBVolatileLogs"))
+RAM_ROOT = os.environ.get("WB_RAM_APPS_ROOT", os.path.join(MNT, "Apps"))
 BACK_ROOT = os.environ.get("WB_RAM_APPS_BACKING", os.path.join(RAM_HOME, "内存盘应用数据"))
 ARCHIVE_PARENT = os.environ.get("WB_RAM_APPS_ARCHIVE", os.path.join(RAM_HOME, "归档"))
 STATE = os.environ.get("WB_RAM_APPS_STATE", os.path.join(RAM_HOME, "日志", "ram_apps.state"))
 LOG = os.environ.get("WB_RAM_APPS_LOG", os.path.join(RAM_HOME, "日志", "ram_apps.log"))
-GO_CACHE_RAM = os.environ.get("WB_RAM_GOCACHE", "/Volumes/ChromeRAMCache/Dev/go-build")
+PROJECTS_SETTINGS = os.environ.get("WB_RAM_PROJECTS_SETTINGS", os.path.join(RAM_HOME, "projects.json"))
+GO_CACHE_RAM = os.environ.get("WB_RAM_GOCACHE", os.path.join(MNT, "Dev/go-build"))
 ZSHRC = os.path.join(HOME, ".zshrc")
 # Go 官方 env 文件（go env -w 写这里，对所有终端/IDE/后台进程生效，不依赖 shell rc）
 GO_ENV = os.environ.get("WB_GO_ENV_FILE",
@@ -42,14 +49,45 @@ ENV_BEGIN = "# >>> WB_RAM_APPS_ENV >>>"
 ENV_END = "# <<< WB_RAM_APPS_ENV <<<"
 
 MIN_BYTES = int(os.environ.get("WB_RAM_APPS_MIN_BYTES", str(256 * 1024)))
+ARCHIVE_KEEP = int(os.environ.get("WB_RAM_APPS_ARCHIVE_KEEP", "2"))
 MAX_INTERVAL = int(os.environ.get("WB_RAM_APPS_MAX_INTERVAL", "30"))
-TICK = int(os.environ.get("WB_RAM_APPS_TICK", "5"))
-CLEAN_INTERVAL = int(os.environ.get("WB_RAM_APPS_CLEAN_INTERVAL", "300"))
-LEARN_INTERVAL = int(os.environ.get("WB_RAM_LEARN_INTERVAL", "60"))
-# 项目级快照差分采样（明细归属）：20 秒一次，降低文件遍历 CPU；主指标走内核块设备计数
-IO_INTERVAL = int(os.environ.get("WB_RAM_IO_INTERVAL", "20"))
-# 内核级 ioreg 块设备计数采样（主读写口径）：2 秒一次，runtime 写内存盘不写 SSD
+TICK = int(os.environ.get("WB_RAM_APPS_TICK", "15"))
+CLEAN_INTERVAL = int(os.environ.get("WB_RAM_APPS_CLEAN_INTERVAL", "1800"))
+# 用户纳入目录（如 ~/.workbuddy/logs）独立有界日志轮转：128 MiB / 48h，仅 .log/.old.log
+VOLATILE_LOG_MAX_MIB = int(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_MIB", "128"))
+VOLATILE_LOG_MAX_AGE_HOURS = float(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS", "48"))
+VOLATILE_LOG_SUFFIXES = tuple(
+    s.strip().lower() for s in os.environ.get(
+        "WB_RAM_VOLATILE_LOG_SUFFIXES", ".log,.old.log").split(",") if s.strip())
+# 用户纳入的混合目录里可能存在 .log 后缀的会话/凭据/配置文件（如 sdk/conversations/*.log），
+# 轮转必须按路径保护，绝不能只凭后缀删除。
+CONVERSATION_PROTECT_PARTS = (
+    "conversations", "conversation", "sessions", "session", "projects", "workspace",
+    "file-history", "clipboard-images", "memory", "tasks", "todos", "skills",
+    "extensions", "auth", "security", "storage", "local_storage", "localstorage",
+    "config", "settings", "keys", "keychain", "credentials", "cookies",
+)
+LEARN_INTERVAL = int(os.environ.get("WB_RAM_LEARN_INTERVAL", "300"))
+# 项目级快照差分采样（明细归属）：60 秒一次，降低文件遍历 CPU；主指标走内核块设备计数
+IO_INTERVAL = int(os.environ.get("WB_RAM_IO_INTERVAL", "60"))
+# 内核级 ioreg 块设备计数采样（主读写口径）：5 秒一次，runtime 写内存盘不写 SSD
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
+# 回写快照最小间隔（错峰降 CPU）
+FLUSH_MIN_INTERVAL = float(os.environ.get("WB_RAM_APPS_FLUSH_MIN_INTERVAL", "30"))
+DAEMON_SLEEP = float(os.environ.get("WB_RAM_APPS_DAEMON_SLEEP", "2"))
+_FLUSH_TS = {}
+# 智能缓写调度：冷却 / 复查间隔 / 每轮最多检查与写入任务数 / 退出优先窗口 / 可选限速
+SMART_COOLDOWN = float(os.environ.get("WB_RAM_SMART_COOLDOWN", "120"))
+SMART_RECHECK = float(os.environ.get("WB_RAM_SMART_RECHECK", "60"))
+SMART_MAX_CHECK = int(os.environ.get("WB_RAM_SMART_MAX_CHECK", "4"))
+SMART_MAX_WRITE = int(os.environ.get("WB_RAM_SMART_MAX_WRITE", "1"))
+SMART_EXIT_PRI_WINDOW = float(os.environ.get("WB_RAM_SMART_EXIT_WINDOW", "300"))
+SMART_BWLIMIT_KBPS = int(os.environ.get("WB_RAM_SMART_BWLIMIT_KBPS", "0"))
+FLUSH_RSYNC_TIMEOUT = int(os.environ.get("WB_RAM_APPS_FLUSH_TIMEOUT", "120"))
+_SMART_MOD = None
+_SMART_APP_PREV = {}
+_SMART_EXIT_PRI = {}
+_SMART_TRY = {}
 
 
 def _app_dir(bundle):
@@ -136,6 +174,13 @@ def build_targets():
         ("homebrew", "Library/Caches/Homebrew", 128),
         ("dotcache", ".cache", 128),
         ("pnpm_cache", "Library/Caches/pnpm", 64),
+        # 上游预设补齐（2026-12-24）：CocoaPods / uv / Puppeteer / Dart Pub
+        # 注意：uv、puppeteer 位于 ~/.cache 下，若 dev/dotcache 已整体链接，
+        # --links 会标记 covered_by_parent，禁止重复建链；先断开父目录即可独立开关。
+        ("cocoapods", ".cocoapods/repos", 256),
+        ("uv", ".cache/uv", 256),
+        ("puppeteer", ".cache/puppeteer", 256),
+        ("dart_pub", ".pub-cache", 256),
     ):
         t.append(_target("dev/" + name, os.path.join(HOME, rel),
                          "开发缓存", "Dev", "cache", max_mib=limit, max_age_hours=168))
@@ -153,7 +198,139 @@ def build_targets():
     return t
 
 
-TARGETS = build_targets()
+def _discovered_targets(static):
+    """只读加载智能发现缓存，把已交叉验证存在的开发缓存目录接入迁移引擎。
+
+    不创建任何目录、不安装软件；发现项与静态预设/敏感目录严格去重。
+    """
+    cache = os.environ.get(
+        "WB_RAM_DEV_DISCOVER_CACHE",
+        os.path.join(RAM_HOME, "logs", "dev_discovered.json"))
+    try:
+        with open(cache, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(d, dict) or not isinstance(d.get("found"), list):
+        return []
+    try:
+        if time.time() - float(d.get("ts", 0)) > 3600:
+            return []
+    except (TypeError, ValueError):
+        return []
+    existing = {os.path.realpath(t["src"]) for t in static}
+    out = []
+    for item in d["found"]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name", "")
+        p = os.path.abspath(item.get("path", ""))
+        if not (isinstance(name, str) and name.startswith("dev/auto_")):
+            continue
+        rest = name[len("dev/"):]
+        if any(c in rest for c in ("/", "\\", "..", " ")) or not rest.strip("_"):
+            continue
+        if not p.startswith(HOME + os.sep) or p == HOME:
+            continue
+        low = p.lower()
+        if any(s in low for s in ("cookies", "preferences", "keychain", "login", "accounts", "signal", "message")):
+            continue
+        rp = os.path.realpath(p)
+        # 已链接到本方案内存盘的发现项须继续保留在 TARGETS，否则界面无法断开
+        if os.path.islink(p) and not rp.startswith(os.path.realpath(RAM_ROOT) + os.sep):
+            continue
+        if not os.path.isdir(rp):
+            continue
+        if rp in existing or any(rp.startswith(e + os.sep) for e in existing):
+            continue
+        out.append(_target(name, p, "开发缓存", "Dev", "cache",
+                           max_mib=256, max_age_hours=168))
+        existing.add(rp)
+    return out
+
+
+def _user_folder_targets(static):
+    """读取 settings.json.user_folders：用户勾选纳入内存盘的扫描文件夹 → 动态纳管目标。
+
+    只读配置、不创建目录；路径严格限定用户主目录内、非敏感目录；enabled=False 的项不生成目标。
+    """
+    settings = os.environ.get("WB_RAM_SETTINGS", os.path.join(RAM_HOME, "settings.json"))
+    try:
+        with open(settings, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    uf = cfg.get("user_folders") if isinstance(cfg, dict) else None
+    if not isinstance(uf, dict):
+        return []
+    existing = set()
+    for t in static:
+        try:
+            existing.add(os.path.realpath(t["src"]))
+        except OSError:
+            pass
+    out = []
+    for fid, meta in sorted(uf.items()):
+        if not isinstance(meta, dict) or not meta.get("enabled"):
+            continue
+        if not re.match(r"^[A-Za-z0-9_-]{4,40}$", str(fid)):
+            continue
+        p = os.path.abspath(os.path.expanduser(str(meta.get("path") or "")))
+        if not p.startswith(HOME + os.sep) or p == HOME:
+            continue
+        low = p.lower()
+        if any(tok in low for tok in ("/library/keychains", "/cookies", "keychain",
+                                      "/login data", "/local state")):
+            continue
+        rp = os.path.realpath(p)
+        if rp in existing or not os.path.isdir(p):
+            # 已纳入项即使当前目录是软链也需保留在 TARGETS 中以便断开/回滚
+            if not (os.path.isdir(p) or os.path.islink(p)):
+                continue
+        if rp in existing:
+            continue
+        name = "user/auto_" + fid
+        policy = str(meta.get("policy") or "writeback")
+        if policy not in ("cache", "writeback"):
+            policy = "writeback"
+        t = _target(name, p, "用户纳入", str(meta.get("app") or "User"),
+                    policy, max_mib=VOLATILE_LOG_MAX_MIB,
+                    max_age_hours=VOLATILE_LOG_MAX_AGE_HOURS)
+        t["title"] = str(meta.get("title") or meta.get("name") or os.path.basename(p))
+        t["category"] = str(meta.get("category") or "应用数据")
+        t["user_folder"] = True
+        # 用户纳入目录可能混有会话/数据库/凭据：有界轮转只碰 .log/.old.log，其余永不删
+        t["clean_suffixes"] = VOLATILE_LOG_SUFFIXES
+        t["volatile"] = True
+        # 若软链已切到独立可变卷，轮转与链接校验跟随新位置（与共享卷/Chrome 解耦）
+        if os.path.islink(p):
+            rp = os.path.realpath(p)
+            if VOLATILE_MNT and rp.startswith(os.path.realpath(VOLATILE_MNT) + os.sep):
+                t["ram"] = rp
+                t["volatile_volume"] = True
+        out.append(t)
+        existing.add(rp)
+    return out
+
+
+STATIC_TARGETS = build_targets()
+_DEV_DISCOVERED_TARGETS = _discovered_targets(STATIC_TARGETS)
+
+
+def _fresh_targets():
+    """按当前 settings.json 重建目标列表（用户自选文件夹可动态增删，不依赖 import 时快照）。"""
+    base = STATIC_TARGETS + _DEV_DISCOVERED_TARGETS
+    return base + _user_folder_targets(base)
+
+
+def _refresh_targets():
+    """守护进程内刷新全局 TARGETS（挽回写、清理、待生效消费对新建用户目录的可见性）。"""
+    global TARGETS
+    TARGETS = _fresh_targets()
+    return TARGETS
+
+
+TARGETS = _fresh_targets()
 
 # 重要状态目录：Cookie / 偏好设置 / 窗口状态 / HTTPStorages 属于登录与配置状态，
 # 异常断电丢失或损坏会导致登录态失效/配置回退，必须始终留在真实磁盘，禁止纳管迁移。
@@ -205,7 +382,7 @@ def ram_mounted():
 
 def _run(cmd, timeout=15):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
@@ -218,6 +395,13 @@ def linked(src, ram):
 def app_running(app):
     if app == "System":
         return False
+    if app == "WorkBuddy":
+        # WorkBuddy 桌面进程实际位于 WorkBuddy.app/Contents/Frameworks（Helper/Electron）
+        # 与 Contents/Resources；仅匹配 Contents/MacOS/ 检测不到，曾导致守护在 WorkBuddy
+        # 运行中迁移 ~/.workbuddy/logs（活目录）产生嵌套恢复目录。
+        rc, out, _ = _run(["pgrep", "-f", "WorkBuddy.app/Contents/"], timeout=3)
+        if rc == 0 and out:
+            return True
     for p in APP_PROCS.get(app, []):
         rc, out, _ = _run(["pgrep", "-x", p], timeout=3)
         if rc == 0 and out:
@@ -276,6 +460,27 @@ def changed_bytes(a, b):
     return total
 
 
+def prune_archives(keep=None):
+    """迁移归档只保留最新 keep 份，删除更早备份，避免每次迁移在真实磁盘累积垃圾。"""
+    try:
+        n_keep = max(0, int(ARCHIVE_KEEP if keep is None else keep))
+    except (TypeError, ValueError):
+        n_keep = 2
+    try:
+        names = sorted((n for n in os.listdir(ARCHIVE_PARENT)
+                        if os.path.isdir(os.path.join(ARCHIVE_PARENT, n))), reverse=True)
+    except OSError:
+        return []
+    removed = []
+    for name in names[n_keep:]:
+        try:
+            shutil.rmtree(os.path.join(ARCHIVE_PARENT, name))
+            removed.append(name)
+        except OSError:
+            pass
+    return removed
+
+
 def _record_backing(to_disk=0, from_disk=0):
     if to_disk <= 0 and from_disk <= 0:
         return
@@ -304,6 +509,9 @@ def ensure_target(t):
     b_has = bool(os.listdir(t["backing"]))
     r_has = bool(os.listdir(t["ram"]))
     if not b_has and r_has:
+        # cache 策略可再生：RAM 有数据而 backing 为空时不回写真实盘，避免白写 SSD 并重新长出 backing 垃圾
+        if t.get("policy") == "cache":
+            return True, "ok"
         moved = _snap_bytes(snapshot(t["ram"]))
         rc, _, err = _run(["/usr/bin/rsync", "-a", t["ram"] + "/", t["backing"] + "/"])
         if rc != 0:
@@ -330,18 +538,26 @@ def _count_files(path):
     return n
 
 
-def flush_target(t, force=False):
+def flush_target(t, force=False, bwlimit_kbps=0):
     if not ram_mounted() or not linked(t["src"], t["ram"]):
         return False
+    # 仅 writeback（需回写）目标写回真实磁盘；cache（可再生缓存）永不回写
     if t["policy"] != "writeback":
         return False
+    now = time.time()
+    # 错峰：同一目标 FLUSH_MIN_INTERVAL 内仅做一次全目录快照，避免 4 次遍历/5s 的高 CPU
+    if not force and now - _FLUSH_TS.get(t["key"], 0.0) < FLUSH_MIN_INTERVAL:
+        return False
+    _FLUSH_TS[t["key"]] = now
     ok, err = ensure_target(t)
     if not ok:
         log("FLUSH_ENSURE_ERR %s %s" % (t["name"], err))
         return False
+    snap_b = snapshot(t["backing"])
+    snap_r = snapshot(t["ram"])
     # 断电/重挂后 RAM 副本为空但 backing 非空：先回灌，禁止 --delete 清空磁盘备份
-    if _count_files(t["ram"]) == 0 and _count_files(t["backing"]) > 0:
-        moved = _snap_bytes(snapshot(t["backing"]))
+    if not snap_r and snap_b:
+        moved = _snap_bytes(snap_b)
         rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", t["ram"] + "/"])
         if rc != 0:
             log("RECOVER_ERR %s %s" % (t["name"], err))
@@ -349,16 +565,20 @@ def flush_target(t, force=False):
             _record_backing(from_disk=moved)
             log("RECOVER_EMPTY_RAM %s <- backing" % t["name"])
         return False
-    changed = changed_bytes(snapshot(t["backing"]), snapshot(t["ram"]))
+    changed = changed_bytes(snap_b, snap_r)
     if not force and changed == 0:
         return False
     state = read_state()
     prev = state.get(t["key"], {})
     last = float(prev.get("last_flush", 0) or 0)
-    elapsed = time.time() - last
+    elapsed = now - last
     if not force and changed < MIN_BYTES and elapsed < MAX_INTERVAL:
         return False
-    rc, _, err = _run(["/usr/bin/rsync", "-a", "--delete", t["ram"] + "/", t["backing"] + "/"])
+    cmd = ["/usr/bin/rsync", "-a", "--delete"]
+    if bwlimit_kbps and int(bwlimit_kbps) > 0:
+        cmd.append("--bwlimit=%d" % int(bwlimit_kbps))
+    cmd += [t["ram"] + "/", t["backing"] + "/"]
+    rc, _, err = _run(cmd, timeout=FLUSH_RSYNC_TIMEOUT)
     if rc != 0:
         log("FLUSH_RSYNC_ERR %s %s" % (t["name"], err))
         return False
@@ -368,20 +588,207 @@ def flush_target(t, force=False):
     return True
 
 
-def flush_all(force=True):
+def _smart_mod():
+    global _SMART_MOD
+    if _SMART_MOD is None:
+        path = os.path.join(HERE, ".ram_smartwb.py")
+        if not os.path.isfile(path):
+            _SMART_MOD = False
+        else:
+            try:
+                spec = importlib.util.spec_from_file_location("wb_smartwb_apps", path)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                _SMART_MOD = m
+            except Exception:
+                _SMART_MOD = False
+    return _SMART_MOD or None
+
+
+def _smart_projects():
+    m = _smart_mod()
+    if m:
+        try:
+            return m.read_projects()
+        except Exception:
+            pass
+    return _project_settings()
+
+
+def _smart_enabled(projects, t):
+    v = (projects or {}).get(t["key"])
+    if isinstance(v, dict) and "smart_writeback" in v:
+        return bool(v.get("smart_writeback"))
+    return True  # 默认每个项目都开
+
+
+def smart_writeback_tick(now=None, low_override=None):
+    """智能缓写：仅处理「已链接内存盘 + 开启 smart_writeback」的目标。
+
+    触发：真实磁盘低 IO；所属应用刚退出（优先窗口内）；（关机由 --flush-shutdown 强制）。
+    资源分配：串行写入、每轮最多写 SMART_MAX_WRITE 个、每轮最多检查 SMART_MAX_CHECK 个候选，
+    同目标 SMART_COOLDOWN 内不重复写，无变化/未到期的目标 SMART_RECHECK 内不再重查快照。
+    优先级：刚退出的应用 > 距上次写回最久 > 上次写回字节更多（增量规模更大）。
+    """
+    if not ram_mounted():
+        return []
+    now = time.time() if now is None else float(now)
+    m = _smart_mod()
+    learn = None
+    rate = 0.0
+    th = None
+    why = ""
+    urgent = False
+    fresh = False
+    if low_override is None:
+        low = False
+        if m:
+            try:
+                fresh, rate, why = m.io_sample(now)
+                prof = m.load_profile()
+                # 电池低电/异常掉电时 adaptive_low 直接返回 low=True（不依赖磁盘采样新鲜度）
+                low, rate, why, th = m.adaptive_low(now, prof, sample_rate=rate, fresh=fresh)
+                learn = (m, prof)
+                urgent = isinstance(why, str) and why.startswith("battery_")
+            except Exception:
+                low = False
+    else:
+        low = bool(low_override)
+    # 应用退出边沿检测（运行 True -> False），退出后其目录进入高优先级窗口
+    exited = set()
+    apps = set(t.get("app") for t in TARGETS if t.get("app") and t.get("app") != "System")
+    for app in apps:
+        running = bool(app_running(app))
+        prev = _SMART_APP_PREV.get(app)
+        _SMART_APP_PREV[app] = running
+        if prev is True and not running:
+            exited.add(app)
+    projects = _smart_projects()
+    try:
+        state = read_state()
+    except Exception:
+        state = {}
+    cands = []
+    for t in TARGETS:
+        if not linked(t["src"], t["ram"]):
+            continue  # 只有勾选了内存盘的项目才走缓写
+        if t["policy"] != "writeback":
+            continue  # 可再生缓存不写回真实磁盘（勾选状态保存，策略变化后生效）
+        if not _smart_enabled(projects, t):
+            continue
+        if not os.path.isdir(t["ram"]):
+            continue
+        if t["app"] in exited:
+            _SMART_EXIT_PRI[t["key"]] = now
+        pri = (t["app"] in exited
+               or now - _SMART_EXIT_PRI.get(t["key"], -1e12) <= SMART_EXIT_PRI_WINDOW)
+        if not (low or pri):
+            continue
+        _recheck = SMART_RECHECK
+        if urgent and m is not None:
+            try:
+                _recheck = min(_recheck, float(getattr(m, "URGENT_RECHECK", 30) or 30))
+            except Exception:
+                _recheck = min(_recheck, 30.0)
+        if now - _SMART_TRY.get(t["key"], -1e12) < _recheck:
+            continue
+        prev = state.get(t["key"]) if isinstance(state.get(t["key"]), dict) else {}
+        last = float(prev.get("last_flush", 0) or 0)
+        cd = SMART_COOLDOWN
+        if learn:
+            try:
+                cd = m.target_cooldown(t["key"], learn[1], SMART_COOLDOWN, now)
+            except Exception:
+                cd = SMART_COOLDOWN
+            if urgent:
+                try:
+                    cd = min(cd, float(getattr(m, "URGENT_COOLDOWN", 45) or 45))
+                except Exception:
+                    cd = min(cd, 45.0)
+        if now - last < cd:
+            continue
+        last_bytes = int(prev.get("last_bytes", 0) or 0)
+        prio = 0 if pri else 1
+        if learn:
+            try:
+                prio = m.priority_score(t["key"], learn[1], now, exited=(t["app"] in exited),
+                                        last_flush=last, last_bytes=last_bytes,
+                                        base_pri=(0 if pri else 1))
+            except Exception:
+                pass
+        cands.append((prio, last, -last_bytes, t["key"], t))
+    cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    written = []
+    checks = 0
+    checked = []
+    for _pri, _last, _lb, key, t in cands:
+        if checks >= SMART_MAX_CHECK or len(written) >= SMART_MAX_WRITE:
+            break
+        checks += 1
+        checked.append(key)
+        _SMART_TRY[key] = now
+        _bw = SMART_BWLIMIT_KBPS
+        if urgent and not _bw and m is not None:
+            try:
+                _bw = int(getattr(m, "URGENT_BWLIMIT_KBPS", 4096) or 4096)
+            except Exception:
+                _bw = 4096
+        if flush_target(t, force=False, bwlimit_kbps=_bw):
+            _SMART_EXIT_PRI.pop(key, None)
+            written.append(key)
+    if learn and fresh:
+        try:
+            # 电池紧急写回不代表该时段写 IO 低：不把强制写样本标成 low，避免污染安静时段学习
+            m.observe(learn[1], now, rate, low=(False if urgent else low))
+            for key in checked:
+                changed = 0
+                if key in written:
+                    prev = state.get(key) if isinstance(state.get(key), dict) else {}
+                    changed = int(prev.get("last_bytes", 0) or 0)
+                m.observe_target(learn[1], key, now, changed_bytes=changed, flushed=(key in written))
+            m.save_profile_throttled(learn[1], now)
+        except Exception:
+            pass
+    if written:
+        log("SMART_WB low=%d exited=%s written=%s thr=%s urgent=%d why=%s"
+            % (1 if low else 0, ",".join(sorted(exited)) or "-", ",".join(written),
+               ("%.1f" % th) if th is not None else "-", 1 if urgent else 0, why or "-"))
+    return written
+
+
+def flush_all(force=True, targets=None):
     if not ram_mounted():
         return 0
-    return sum(1 for t in TARGETS if flush_target(t, force=force))
+    n = 0
+    projects = None if force else _smart_projects()
+    for t in (targets if targets is not None else TARGETS):
+        if force:
+            ok = flush_target(t, force=True)
+        else:
+            # 开启智能缓写的目标由 smart_writeback_tick 按低 IO/退出/关机的时机写回
+            if _smart_enabled(projects, t):
+                continue
+            ok = flush_target(t, force=False)
+        if ok:
+            n += 1
+    return n
 
 
 def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
-    """仅清理可再生普通文件：按 mtime 从旧到新，保护隐藏/关键文件。"""
-    if not ram_mounted() or not os.path.isdir(t["ram"]):
+    """仅清理可再生普通文件：按 mtime 从旧到新，保护隐藏/关键文件。
+
+    若目标带 clean_suffixes（用户纳入的混合目录），只把匹配后缀的文件计入候选与容量上限，
+    其余数据库/会话/凭据/配置永不删除，也不占用日志轮转额度。
+    """
+    if not os.path.isdir(t["ram"]):
+        return 0, 0.0
+    if not (t.get("volatile_volume") or ram_mounted()):
         return 0, 0.0
     age_h = max_age_hours if max_age_hours is not None else t["max_age_hours"]
     limit_mib = max_mib if max_mib is not None else t["max_mib"]
     if not age_h and not limit_mib:
         return 0, 0.0
+    suffixes = tuple(s.lower() for s in (t.get("clean_suffixes") or ()))
     cutoff = time.time() - age_h * 3600 if age_h else 0
     files = []
     total_size = 0
@@ -394,6 +801,12 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
                 continue
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
+            if suffixes and not fn.lower().endswith(suffixes):
+                continue
+            if suffixes:
+                rel_parts = os.path.relpath(p, t["ram"]).lower().replace("\\", "/").split("/")
+                if any(seg in CONVERSATION_PROTECT_PARTS for seg in rel_parts[:-1]):
+                    continue
             total_size += st.st_size
             files.append((st.st_mtime, st.st_size, p))
     total_mib = total_size / 1048576.0
@@ -415,10 +828,84 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
     return deleted, round(freed / 1048576.0, 2)
 
 
+AUTO_CLEAN_CONFIG = os.environ.get("WB_RAM_AUTO_CLEAN",
+                                   os.path.join(RAM_HOME, "auto_clean.json"))
+
+
+def _read_auto_clean():
+    """逐项自动清理开关：默认全部开启，overrides 按 id 覆盖（含 34 项与身份空间）。"""
+    try:
+        with open(AUTO_CLEAN_CONFIG, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return {"default": bool(d.get("default", True)),
+                    "overrides": {str(k): bool(v) for k, v in (d.get("overrides") or {}).items()}}
+    except Exception:
+        pass
+    return {"default": True, "overrides": {}}
+
+
+def _clean_auto_clean_identities(acfg, dry_run=False):
+    """按自动清理开关逐身份空间/逐社交账户清理过期可再生普通文件。"""
+    res = {}
+    proj = _project_settings()
+    for ident, on in acfg["overrides"].items():
+        if not on or proj.get(ident, {}).get("deletable") is False:
+            continue
+        paths = []
+        age_h, limit_mib = 24.0, 256
+        mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+        if ident.startswith("chrome:"):
+            prof = ident[len("chrome:"):]
+            if prof == "Default":
+                paths = [os.path.join(mnt, "Default/Default")]
+            elif prof and "/" not in prof and ".." not in prof:
+                safe = prof.replace(" ", "_").replace("/", "_")
+                paths = [os.path.join(mnt, "ChromeProfiles", safe)]
+        elif ident.startswith("social:") and ident.count(":") == 2 and "/" not in ident and ".." not in ident:
+            try:
+                here = os.path.dirname(os.path.abspath(__file__))
+                spec = importlib.util.spec_from_file_location("wb_social_clean", os.path.join(here, ".ram_social.py"))
+                soc = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(soc)
+                _, rkey, acc = ident.split(":")
+                roots = {r["key"]: r for r in soc.roots()}
+                if rkey in roots and acc in soc.user_dirs(roots[rkey]):
+                    r = roots[rkey]
+                    paths = [soc.ram_of(r, rel) for rel, kind in soc.plan_targets(r)
+                             if kind in ("cache", "log")
+                             and (rel == acc or rel.startswith(acc + "/"))]
+                    limit_mib = 0
+            except Exception:
+                paths = []
+        for p in paths:
+            d, mb = clean_target({"ram": p, "max_age_hours": age_h, "max_mib": limit_mib},
+                                 dry_run=dry_run)
+            if d:
+                res[ident] = {"deleted_files": res.get(ident, {}).get("deleted_files", 0) + d,
+                              "freed_mib": round(res.get(ident, {}).get("freed_mib", 0) + mb, 2)}
+    return res
+
+
+def _project_settings():
+    p = PROJECTS_SETTINGS
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f).get("projects") or {}
+    except Exception:
+        return {}
+
+
 def clean_all(dry_run=False, only_names=None):
     res = {}
+    acfg = _read_auto_clean()
+    proj = _project_settings()
     for t in TARGETS:
         if only_names and t["name"] not in only_names:
+            continue
+        if acfg["overrides"].get(t["key"]) is False or acfg["overrides"].get(t["name"]) is False:
+            continue
+        if proj.get(t["key"], {}).get("deletable") is False:
             continue
         if not linked(t["src"], t["ram"]):
             continue
@@ -433,6 +920,88 @@ def clean_all(dry_run=False, only_names=None):
         d, mb = clean_target(tmp_t, dry_run=dry_run)
         if d:
             res["go-build"] = {"deleted_files": d, "freed_mib": mb}
+    if not only_names:
+        res.update(_clean_auto_clean_identities(acfg, dry_run=dry_run))
+    return res
+
+
+def smart_clean_all():
+    """守护期智能清理：按内存压力与目标上限/老化算法清理，不看「退出后自动清理」开关。"""
+    proj = _project_settings()
+    st = {}
+    try:
+        import importlib.util as _ilu
+        lp = os.path.join(HERE, ".ram_learn.py")
+        if os.path.isfile(lp):
+            sp = _ilu.spec_from_file_location("wb_apps_learn", lp)
+            lm = _ilu.module_from_spec(sp)
+            sp.loader.exec_module(lm)
+            st = lm.read_state()
+    except Exception:
+        pass
+    level = (st.get("level") or "NORMAL").upper()
+    age_h = {"CRITICAL": 6.0, "PRESSURE": 12.0, "CAUTION": 24.0}.get(level, 48.0)
+    cap_factor = {"CRITICAL": 0.25, "PRESSURE": 0.4, "CAUTION": 0.6}.get(level, 0.8)
+    # 与刷新按钮共用当日写入热点算法，热点命中的缓存目录优先清理
+    hot_rank = {}
+    try:
+        hp = os.path.join(HERE, ".ram_hotspot.py")
+        if os.path.isfile(hp):
+            spec = importlib.util.spec_from_file_location("wb_apps_hotspot", hp)
+            hm = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hm)
+            for idx, a in enumerate(hm.compute().get("apps") or []):
+                for k in a.get("target_keys") or []:
+                    hot_rank.setdefault(k, idx)
+    except Exception:
+        pass
+    res = {}
+    ordered = sorted(TARGETS, key=lambda t: (hot_rank.get(t["key"], 9999), t["key"]))
+    for t in ordered:
+        if t.get("volatile"):
+            continue  # 独立可变区由 rotate_volatile_logs 按固定上限/时长单独轮转
+        p = proj.get(t["key"], {})
+        if p.get("deletable") is False or p.get("smart_clean") is False:
+            continue
+        if not (t["max_age_hours"] or t["max_mib"]):
+            continue
+        cap = round(t["max_mib"] * cap_factor, 2) if t["max_mib"] else 0
+        d, mb = clean_target(t, max_age_hours=age_h, max_mib=cap)
+        if d:
+            res[t["name"]] = {"deleted_files": d, "freed_mib": mb,
+                              "hotspot": t["key"] in hot_rank}
+    if res:
+        log("SMART_CLEAN level=%s age=%.1fh factor=%.2f hotspot=%s %s"
+            % (level, age_h, cap_factor, sorted(hot_rank), json.dumps(res, ensure_ascii=False)))
+    return res
+
+
+def rotate_volatile_logs(dry_run=False):
+    """独立可变区有界轮转：仅用户纳入目录的 .log/.old.log，128 MiB / 48h。
+
+    与 Chrome 运行状态、共享卷重建/换链完全解耦；数据库、会话、凭据、配置永不触碰。
+    """
+    res = {}
+    proj = _project_settings()
+    acfg = _read_auto_clean()
+    for t in _refresh_targets():
+        if not t.get("volatile") or not t.get("clean_suffixes"):
+            continue
+        if acfg["overrides"].get(t["key"]) is False or acfg["overrides"].get(t["name"]) is False:
+            continue
+        if proj.get(t["key"], {}).get("deletable") is False:
+            continue
+        if not linked(t["src"], t["ram"]):
+            continue
+        d, mb = clean_target(t, dry_run=dry_run,
+                             max_age_hours=VOLATILE_LOG_MAX_AGE_HOURS,
+                             max_mib=VOLATILE_LOG_MAX_MIB)
+        if d:
+            res[t["name"]] = {"deleted_files": d, "freed_mib": mb}
+    if res:
+        log("VOLATILE_ROTATE max_mib=%s age_h=%s %s"
+            % (VOLATILE_LOG_MAX_MIB, VOLATILE_LOG_MAX_AGE_HOURS,
+               json.dumps(res, ensure_ascii=False)))
     return res
 
 
@@ -513,13 +1082,305 @@ def dir_size(path):
 
 
 def ram_avail_bytes():
+    # 测试隔离：可用容量可注入（触发容量不足/扩容申请矩阵），生产不设置
+    v = os.environ.get("WB_RAM_TEST_RAM_AVAIL_MIB")
+    if v:
+        try:
+            return max(0, int(float(v))) * 1048576
+        except ValueError:
+            pass
     try:
         return shutil.disk_usage(RAM_ROOT).free
     except OSError:
         return 0
 
 
-def migrate(only_names=None):
+# ---- 内存盘容量驱动（按需扩容，修复「内存盘只有 256MiB 导致勾选全部失败」）----
+CAP_TIER_STEP_MIB = 128
+CAP_HEADROOM_MIB = 128
+CAP_MAX_MIB = 16384
+CAP_RESERVE_MIN_MIB = 64
+CAP_RESERVE_MAX_MIB = 256
+
+
+def capacity_reserve_mib(need_mib):
+    """迁移后为内存盘保留的余量（节省内存：need 的 20%，夹在 64–256 MiB，替代固定 40% 门槛）。"""
+    try:
+        need = float(need_mib)
+    except (TypeError, ValueError):
+        need = 0.0
+    return max(CAP_RESERVE_MIN_MIB, min(CAP_RESERVE_MAX_MIB, need * 0.2))
+
+
+def capacity_reserve_bytes(need_bytes):
+    return int(capacity_reserve_mib(float(need_bytes) / 1048576.0) * 1048576)
+
+
+def capacity_fits_bytes(need_bytes, avail_bytes):
+    """need 能装入 avail 且迁移后仍保留 reserve（可用空间够就直接用，不轻易新增/扩容内存盘）。"""
+    if not avail_bytes:
+        return True
+    need = max(0.0, float(need_bytes))
+    return need <= float(avail_bytes) - capacity_reserve_bytes(need)
+FLOOR_FILE_DEFAULT = os.path.join(RAM_HOME, "capacity_floor_mib")
+
+
+def capacity_floor_path():
+    return os.environ.get("WB_RAM_CAPACITY_FLOOR", FLOOR_FILE_DEFAULT)
+
+
+def _physical_mib():
+    try:
+        return max(0, int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1048576))
+    except (ValueError, OSError, AttributeError):
+        return 0
+
+
+def memory_guard_budget():
+    """内存/swap 防线：返回当前允许新增的内存盘容量；模块不可用时保守返回 None。"""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "wb_ram_memguard_apps", os.path.join(HERE, ".ram_memguard.py"))
+        mg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mg)
+        return mg.growth_budget()
+    except Exception:
+        return None
+
+
+def capacity_cap_mib(phys_mib=None):
+    """用户显式纳入可申请的内存盘上限：物理内存 40%，封顶 16 GiB。"""
+    phys = int(phys_mib if phys_mib is not None else _physical_mib())
+    if phys <= 0:
+        return 2048
+    cap = int(phys * 40 / 100 / CAP_TIER_STEP_MIB) * CAP_TIER_STEP_MIB
+    return max(CAP_TIER_STEP_MIB * 4, min(CAP_MAX_MIB, cap))
+
+
+def tier_ceil_mib(mib):
+    v = int(mib)
+    if v <= 0:
+        return 0
+    return ((v + CAP_TIER_STEP_MIB - 1) // CAP_TIER_STEP_MIB) * CAP_TIER_STEP_MIB
+
+
+def read_capacity_floor():
+    try:
+        with open(capacity_floor_path(), encoding="utf-8") as f:
+            v = int((f.read() or "0").strip() or "0")
+        return v if 0 <= v <= CAP_MAX_MIB else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_capacity_floor(mib):
+    v = max(0, min(CAP_MAX_MIB, int(mib)))
+    if v == read_capacity_floor():
+        return v
+    p = capacity_floor_path()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("%d\n" % v)
+    except OSError:
+        pass
+    return v
+
+
+def ram_used_mib():
+    """当前内存盘已用容量（整卷口径，含 Chrome cache 与所有 Apps 目标）。"""
+    try:
+        u = shutil.disk_usage(RAM_ROOT)
+        return max(0.0, (u.total - u.free) / 1048576.0)
+    except OSError:
+        return 0.0
+
+
+def ram_total_mib():
+    try:
+        return shutil.disk_usage(RAM_ROOT).total / 1048576.0
+    except OSError:
+        return 0.0
+
+
+def _pending_targets(targets, extra_target=None):
+    """待生效(want=True)且尚未链接的目标 + 可选额外目标。"""
+    d = _settings_read()
+    pend = d.get("pending_links") if isinstance(d.get("pending_links"), dict) else {}
+    out = []
+    seen = set()
+    for t in (targets or TARGETS):
+        if pend.get(t["key"]) is True and not linked(t["src"], t["ram"]):
+            # 应用仍运行时不做扩容预留：退出前不会迁移，预留只会白占物理内存
+            try:
+                if app_running(t.get("app") or ""):
+                    continue
+            except Exception:
+                pass
+            out.append(t)
+            seen.add(t["key"])
+    if extra_target is not None and extra_target["key"] not in seen:
+        out.append(extra_target)
+    return out
+
+
+def request_capacity(extra_target=None, targets=None):
+    """按「已用 + 待纳入目录大小 + 余量」申请内存盘下限，返回 {floor_mib, cap_mib, ...}。"""
+    targets = targets if targets is not None else _fresh_targets()
+    need_pending = 0.0
+    for t in _pending_targets(targets, extra_target=extra_target):
+        try:
+            need_pending += dir_size(t["src"]) / 1048576.0
+        except OSError:
+            pass
+    # 只需「当前已用 + 待纳入目录 + 保留余量」：避免固定 40% 门槛造成过度申请内存盘
+    want = ram_used_mib() + need_pending + capacity_reserve_mib(need_pending)
+    cap = capacity_cap_mib()
+    # 内存/swap 防线：新增容量不得超过当前已挂载总量 + 当前安全可增额度，防止把系统压进 swap
+    guard = memory_guard_budget()
+    safe_cap = cap
+    if guard is not None:
+        mounted = ram_total_mib()
+        allowed = int(mounted + max(0, int(guard.get("allow_mib", 0))))
+        safe_cap = max(0, min(cap, allowed))
+    need_floor = tier_ceil_mib(want)
+    floor = min(need_floor, safe_cap)
+    cur = read_capacity_floor()
+    if floor > cur:
+        _write_capacity_floor(floor)
+    return {"floor_mib": max(floor, min(cur, safe_cap)),
+            "cap_mib": safe_cap, "hard_cap_mib": cap,
+            "mem_guard": guard,
+            "over_cap": bool(need_floor > safe_cap),
+            "used_mib": round(ram_used_mib(), 1), "pending_need_mib": round(need_pending, 1)}
+
+
+def release_capacity(targets=None):
+    """取消/完成后重算下限（只降不误伤：不低于当前已用 + 余量）。"""
+    targets = targets if targets is not None else _fresh_targets()
+    need = 0.0
+    for t in _pending_targets(targets):
+        try:
+            need += dir_size(t["src"]) / 1048576.0
+        except OSError:
+            pass
+    used = ram_used_mib()
+    if need <= 0 and used <= 0:
+        floor = 0
+    else:
+        want = used + need + capacity_reserve_mib(need)
+        floor = max(CAP_TIER_STEP_MIB, min(tier_ceil_mib(want), capacity_cap_mib()))
+    cur = read_capacity_floor()
+    if cur and floor < cur:
+        _write_capacity_floor(floor)
+    return {"floor_mib": min(cur, floor) if cur else 0, "cap_mib": capacity_cap_mib()}
+
+
+def capacity_short(t):
+    """当前可用内存盘是否装不下该目标（与 migrate 同一 capacity_fits 门槛）。"""
+    try:
+        need = dir_size(t["src"])
+    except OSError:
+        return False, 0.0, 0.0
+    avail = ram_avail_bytes()
+    need_mib = need / 1048576.0
+    avail_mib = avail / 1048576.0
+    return bool(avail and not capacity_fits_bytes(need, avail)), round(need_mib, 1), round(avail_mib, 1)
+
+
+def trigger_ram_ensure():
+    """申请扩容后触发 chrome_ram_disk.sh ensure（后台、去重；测试环境禁用）。"""
+    if os.environ.get("WB_RAM_TEST_NO_ENSURE") == "1" or not os.path.isfile(CHROME_ENGINE):
+        return False
+    try:
+        dup = subprocess.run(["pgrep", "-f", "chrome_ram_disk.sh ensure"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        if (dup.stdout or b"").strip():
+            return False
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(["/bin/bash", CHROME_ENGINE, "ensure"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except Exception:
+        return False
+
+
+def ram_disk_info():
+    """内存盘容量快照（供文件夹列表/设置页展示与容量提示）。"""
+    mounted = ram_mounted()
+    total = ram_total_mib()
+    used = ram_used_mib()
+    free = max(0.0, total - used)
+    inj = os.environ.get("WB_RAM_TEST_RAM_AVAIL_MIB")
+    if inj:
+        try:
+            free = float(int(float(inj)))
+            total = used + free
+        except ValueError:
+            pass
+    return {"mounted": bool(mounted), "total_mib": round(total, 1),
+            "used_mib": round(used, 1), "free_mib": round(free, 1),
+            "floor_mib": read_capacity_floor(), "cap_mib": capacity_cap_mib()}
+
+
+def _restore_backing_no_nest(backing, src):
+    """迁移失败回滚：把 backing 内容原地合并回 src，绝不把 backing 目录嵌套进已存在的 src。
+
+    历史缺陷：`shutil.move(backing, src)` 在 src 已被应用重建为目录时会把 backing 移到
+    src/<backing basename>，造成日志等数据嵌套且主目录为空壳。此函数只做同卷 rename 合并，
+    同名文件冲突时保留 backing 侧为 `原名.recovered-<时间>`，确保零数据丢失。
+    """
+    if not os.path.isdir(backing):
+        return True
+    if not os.path.exists(src):
+        try:
+            shutil.move(backing, src)
+            return True
+        except OSError:
+            pass
+    os.makedirs(src, exist_ok=True)
+    if os.path.islink(src) or not os.path.isdir(src):
+        return False
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+
+    def _merge(bdir, sdir):
+        ok_all = True
+        for name in os.listdir(bdir):
+            b = os.path.join(bdir, name)
+            d = os.path.join(sdir, name)
+            if not os.path.lexists(d):
+                try:
+                    shutil.move(b, d)
+                except OSError:
+                    ok_all = False
+                continue
+            if (os.path.isdir(b) and not os.path.islink(b)
+                    and os.path.isdir(d) and not os.path.islink(d)):
+                if not _merge(b, d):
+                    ok_all = False
+                try:
+                    os.rmdir(b)
+                except OSError:
+                    pass
+                continue
+            alt = d + ".recovered-" + stamp
+            n = 1
+            while os.path.lexists(alt):
+                alt = "%s.recovered-%s_%d" % (d, stamp, n)
+                n += 1
+            try:
+                shutil.move(b, alt)
+            except OSError:
+                ok_all = False
+        return ok_all
+
+    return _merge(backing, src)
+
+
+def migrate(only_names=None, targets=None):
     if not ram_mounted():
         print("错误：内存盘未挂载，先执行 Scripts/内存盘.command ensure", file=sys.stderr)
         return 1
@@ -527,7 +1388,7 @@ def migrate(only_names=None):
     archive = os.path.join(ARCHIVE_PARENT, "内存盘应用迁移_" + stamp)
     archived = False
     failures = 0
-    for t in TARGETS:
+    for t in (targets if targets is not None else TARGETS):
         if only_names and t["name"] not in only_names:
             continue
         src, ram, backing = t["src"], t["ram"], t["backing"]
@@ -546,7 +1407,7 @@ def migrate(only_names=None):
             continue
         need = dir_size(src)
         avail = ram_avail_bytes()
-        if avail and need > avail * 0.6:
+        if avail and not capacity_fits_bytes(need, avail):
             print("SKIP capacity %s（需 %.1f MiB，内存盘可用 %.1f MiB；先退出 Chrome 扩容后重试）"
                   % (t["name"], need / 1048576.0, avail / 1048576.0))
             failures += 1
@@ -555,18 +1416,22 @@ def migrate(only_names=None):
             print("错误：backing 已存在且非空，拒绝迁移 %s" % t["name"], file=sys.stderr)
             failures += 1
             continue
-        if not archived:
-            os.makedirs(archive, exist_ok=True)
-            archived = True
-        backup_copy = os.path.join(archive, t["key"])
-        shutil.copytree(src, backup_copy, symlinks=True)
+        backup_copy = ""
+        # cache 策略数据可再生：不复制全量归档到真实磁盘（1.4GiB 级缓存每次迁移复制会白写 SSD，
+        # 违背“最大化减少真实磁盘写入”目标）；writeback 策略仍保留完整归档。
+        if t["policy"] != "cache":
+            if not archived:
+                os.makedirs(archive, exist_ok=True)
+                archived = True
+            backup_copy = os.path.join(archive, t["key"])
+            shutil.copytree(src, backup_copy, symlinks=True)
         if os.path.exists(backing):
             os.rename(backing, backing + ".empty_" + stamp)
         try:
             shutil.move(src, backing)
         except OSError as e:
             # 系统进程可能在迁移窗口内清理/重建缓存目录（如 Safari 沙盒）
-            if not os.path.exists(src):
+            if backup_copy and not os.path.exists(src):
                 shutil.copytree(backup_copy, backing, symlinks=True, dirs_exist_ok=True)
                 print("WARN %s 迁移窗口内源被系统重建，已从备份恢复 backing" % t["name"])
             else:
@@ -586,7 +1451,7 @@ def migrate(only_names=None):
                 os.unlink(src)
             elif os.path.islink(src):
                 os.unlink(src)
-            shutil.move(backing, src)
+            _restore_backing_no_nest(backing, src)
             failures += 1
             continue
         print("MIGRATED %s [%s] -> %s" % (t["name"], t["policy"], ram))
@@ -598,13 +1463,14 @@ def migrate(only_names=None):
         print("GOCACHE -> %s（.zshrc + Go env 双写，历史缓存保留在磁盘，不迁移不删除）" % GO_CACHE_RAM)
     if archived:
         print("备份目录：%s" % archive)
+        prune_archives()
     return 1 if failures else 0
 
 
-def rollback(only_names=None):
-    flush_all(force=True)
+def rollback(only_names=None, targets=None):
+    flush_all(force=True, targets=targets)
     failures = 0
-    for t in TARGETS:
+    for t in (targets if targets is not None else TARGETS):
         if only_names and t["name"] not in only_names:
             continue
         src, ram, backing = t["src"], t["ram"], t["backing"]
@@ -953,11 +1819,191 @@ def chrome_exit_tick(prev_running):
     return running
 
 
+def _settings_file():
+    return os.environ.get("WB_RAM_SETTINGS", os.path.join(RAM_HOME, "settings.json"))
+
+
+def _settings_sig():
+    try:
+        st = os.stat(_settings_file())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _settings_read():
+    try:
+        with open(_settings_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _settings_edit(fn):
+    d = _settings_read()
+    if not d:
+        return
+    before = json.dumps(d, sort_keys=True, ensure_ascii=False)
+    fn(d)
+    if json.dumps(d, sort_keys=True, ensure_ascii=False) == before:
+        return
+    path = _settings_file()
+    tmp = path + ".pending.%d" % os.getpid()
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, sort_keys=True, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+_PENDING_LAST = {}
+_PENDING_FAIL = {}
+
+
+def boot_guard():
+    """开机/异常断电保护：RAM 盘未挂载且管理目标还是悬空软链时，立即回退到磁盘备份。
+
+    防止断电重启后内存盘未及时挂载（或挂载失败）导致应用/系统启动阶段读到悬空软链而异常。
+    不删除任何数据：有磁盘备份 → 软链临时指向备份；无备份 → 建空真实目录并记 pending。
+    """
+    if ram_mounted():
+        return {"ok": True, "mounted": True, "restored": []}
+    mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+    restored = []
+    for t in TARGETS:
+        src = t["src"]
+        if not os.path.islink(src):
+            continue
+        rp = os.path.realpath(src)
+        if not (rp == mnt or rp.startswith(mnt + os.sep) or "ChromeRAMCache" in rp):
+            continue
+        try:
+            back = t["backing"]
+            os.makedirs(back, exist_ok=True)
+            if os.listdir(back):
+                os.unlink(src)
+                os.symlink(back, src)
+            else:
+                os.unlink(src)
+                os.makedirs(src, exist_ok=True)
+            restored.append(t["key"])
+            try:
+                def _mark(dd, key=t["key"]):
+                    pl = dd.get("pending_links")
+                    if not isinstance(pl, dict):
+                        pl = dd["pending_links"] = {}
+                    pl[key] = True
+                _settings_edit(_mark)
+            except Exception:
+                pass
+        except OSError:
+            log("BOOT_GUARD_ERR %s" % t["key"])
+    if restored:
+        log("BOOT_GUARD_RESTORED %s" % ",".join(restored))
+    return {"ok": True, "mounted": False, "restored": restored}
+
+
+def pending_tick():
+    """消费运行中/未挂载时保存的待生效开关（settings.json.pending_links）。
+
+    修复：
+      1) 使用 _fresh_targets()（含用户自选文件夹），不再只认 import 时快照；
+      2) 容量不足时申请扩容（request_capacity + 后台 ensure），保留 pending 等扩容完成后自动纳入；
+      3) 守护内对同一 key 最多每 30s 尝试一次，避免每 5s 反复遍历大目录。
+    """
+    d = _settings_read()
+    pend = d.get("pending_links") if isinstance(d.get("pending_links"), dict) else {}
+    if not pend:
+        return []
+    if not ram_mounted():
+        trigger_ram_ensure()
+        return []
+    targets = _fresh_targets()
+    done = []
+    now = time.time()
+    for key, want in list(pend.items()):
+        want = bool(want)
+        t = next((x for x in targets if x["key"] == key or x["name"] == key), None)
+        if t is None:
+            continue
+        if app_running(t["app"]):
+            continue
+        if now - _PENDING_LAST.get(key, 0) < 30:
+            continue
+        _PENDING_LAST[key] = now
+        if want and not linked(t["src"], t["ram"]):
+            short, need, avail = capacity_short(t)
+            if short:
+                request_capacity(extra_target=t, targets=targets)
+                trigger_ram_ensure()
+                continue
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = migrate(only_names=[t["name"]], targets=targets)
+        elif (not want) and linked(t["src"], t["ram"]):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = rollback(only_names=[t["name"]], targets=targets)
+        else:
+            rc = 0
+        if rc != 0:
+            # 失败退避：60s → 300s → 1800s → 3600s，避免活目录/权限问题每 30s 重复扫描拷贝
+            fails = _PENDING_FAIL.get(key, 0) + 1
+            _PENDING_FAIL[key] = fails
+            cooldown = min(3600, 60 * (5 ** min(fails - 1, 2)))
+            _PENDING_LAST[key] = now + cooldown - 30
+            log("PENDING_FAIL %s n=%d cooldown=%ds" % (key, fails, cooldown))
+            continue
+        _PENDING_FAIL.pop(key, None)
+        done.append({"key": key, "want": want})
+        _PENDING_LAST.pop(key, None)
+
+        def _fix(dd, key=key, want=want):
+            pl = dd.get("pending_links")
+            if isinstance(pl, dict):
+                pl.pop(key, None)
+            if key.startswith("user_auto_") and not want:
+                uf = dd.get("user_folders")
+                if isinstance(uf, dict):
+                    uf.pop(key[len("user_auto_"):], None)
+
+        _settings_edit(_fix)
+        try:
+            release_capacity(targets=targets)
+        except Exception:
+            pass
+    if not done and pend:
+        # 待生效仅剩运行中应用时，不为其保留扩容下限（释放多余内存盘档位）
+        try:
+            release_capacity(targets=targets)
+        except Exception:
+            pass
+    return done
+
+
+def _self_clean_mod():
+    """惰性加载自产残留清理模块；不存在时静默跳过。"""
+    import importlib.util
+    p = os.path.join(HERE, ".ram_self_clean.py")
+    if not os.path.isfile(p):
+        return None
+    try:
+        sp = importlib.util.spec_from_file_location("wb_apps_self_clean", p)
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
 def daemon():
     # 守护与 CLI 迁移/回滚使用独立锁，避免常驻守护阻塞用户操作
     lock = acquire_lock(STATE + ".daemon.lock")
     if not lock:
-        log("DAEMON_SKIP another instance running")
+        # 已有守护实例：静默退出，不重复写日志（避免守护重启探测持续制造磁盘写入）
         return 0
     running = [True]
 
@@ -970,19 +2016,46 @@ def daemon():
     last_learn = 0.0
     last_io = 0.0
     last_kernel = 0.0
+    last_self_clean = 0.0
     try:
         for t in TARGETS:
             if linked(t["src"], t["ram"]):
                 ensure_target(t)
     except Exception as e:
         log("STARTUP_ENSURE_ERR %r" % e)
+    if not ram_mounted():
+        try:
+            boot_guard()
+        except Exception as e:
+            log("BOOT_GUARD_ERR %r" % e)
     last_major = 0.0
+    last_pending = 0.0
+    last_targets_sig = _settings_sig()
     chrome_prev = chrome_running()
     while running[0]:
         try:
             now = time.time()
+            # 配置变更（如用户新勾选文件夹）后刷新 TARGETS：保证回写/清理/待生效消费覆盖新目标
+            sig = _settings_sig()
+            if sig != last_targets_sig:
+                last_targets_sig = sig
+                try:
+                    fresh = _refresh_targets()
+                    for t in fresh:
+                        if linked(t["src"], t["ram"]):
+                            ensure_target(t)
+                    log("TARGETS_REFRESH n=%d" % len(fresh))
+                except Exception as e:
+                    log("TARGETS_REFRESH_ERR %r" % e)
             # Chrome 退出边沿检测（1s 粒度）：退出后立即换链，避免被重新打开的 Chrome 抢跑
             chrome_prev = chrome_exit_tick(chrome_prev)
+            # 待生效开关：应用退出/内存盘就绪后自动执行（仅 pending 非空时读配置）
+            if now - last_pending >= 5:
+                last_pending = now
+                try:
+                    pending_tick()
+                except Exception as e:
+                    log("PENDING_TICK_ERR %r" % e)
             # 内核级 I/O 每 2s 采样（1s 循环粒度，不受 TICK=5 的重任务节流影响）
             if now - last_kernel >= KERNEL_INTERVAL:
                 kernel_tick()
@@ -993,8 +2066,13 @@ def daemon():
                 if ram_mounted() and not health_check(mnt):
                     log("HEALTH_CHECK_FAIL %s" % mnt)
                 flush_all(force=False)
+                try:
+                    smart_writeback_tick()
+                except Exception as e:
+                    log("SMART_WB_ERR %r" % e)
                 if now - last_clean >= CLEAN_INTERVAL:
-                    clean_all()
+                    smart_clean_all()
+                    rotate_volatile_logs()
                     last_clean = now
                 if now - last_learn >= LEARN_INTERVAL:
                     learn_tick()
@@ -1002,9 +2080,20 @@ def daemon():
                 if now - last_io >= IO_INTERVAL:
                     io_tick()
                     last_io = now
+                if now - last_self_clean >= 3600:
+                    try:
+                        sc = _self_clean_mod()
+                        if sc:
+                            res = sc.run(now=now)
+                            if res.get("deleted", 0):
+                                log("SELF_CLEAN deleted=%d freed=%.2fMiB" % (
+                                    res["deleted"], res["freed_mib"]))
+                    except Exception as e:
+                        log("SELF_CLEAN_ERR %r" % e)
+                    last_self_clean = now
         except Exception as e:
             log("DAEMON_ERR %r" % e)
-        time.sleep(1)
+        time.sleep(DAEMON_SLEEP)
     flush_all(force=True)
     release_lock(lock)
     return 0
@@ -1016,8 +2105,14 @@ def main():
     p.add_argument("--migrate", action="store_true")
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--flush", action="store_true")
+    p.add_argument("--flush-shutdown", action="store_true")
     p.add_argument("--clean", action="store_true")
+    p.add_argument("--smart-clean", action="store_true")
+    p.add_argument("--rotate-logs", action="store_true")
+    p.add_argument("--self-clean", action="store_true")
     p.add_argument("--daemon", action="store_true")
+    p.add_argument("--pending-tick", action="store_true")
+    p.add_argument("--boot-guard", action="store_true")
     p.add_argument("--env", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -1025,6 +2120,13 @@ def main():
     p.add_argument("--only", default="")
     a = p.parse_args()
     only = set(x.strip() for x in a.only.split(",") if x.strip()) or None
+    if a.boot_guard:
+        print(json.dumps(boot_guard(), ensure_ascii=False))
+        return 0
+    if a.pending_tick:
+        done = pending_tick()
+        print(json.dumps({"ok": True, "done": done, "count": len(done)}, ensure_ascii=False))
+        return 0
     if a.plan:
         return plan()
     if a.restore_sensitive:
@@ -1041,8 +2143,31 @@ def main():
     if a.flush:
         print("FLUSHED", flush_all(force=a.force))
         return 0
+    if a.flush_shutdown:
+        projects = _smart_projects()
+        n = 0
+        for t in TARGETS:
+            if not linked(t["src"], t["ram"]):
+                continue
+            pv = projects.get(t["key"]) if isinstance(projects.get(t["key"]), dict) else {}
+            # 关机写盘开关（默认 writeback=True）；仅 writeback 目标可写回真实磁盘
+            if pv.get("shutdown_writeback", t["policy"] == "writeback"):
+                if flush_target(t, force=True):
+                    n += 1
+        print("FLUSHED_SHUTDOWN", n)
+        return 0
     if a.clean:
         print(json.dumps(clean_all(dry_run=a.dry_run, only_names=only), ensure_ascii=False))
+        return 0
+    if a.smart_clean:
+        print(json.dumps(smart_clean_all(), ensure_ascii=False))
+        return 0
+    if a.rotate_logs:
+        print(json.dumps(rotate_volatile_logs(dry_run=a.dry_run), ensure_ascii=False))
+        return 0
+    if a.self_clean:
+        sc = _self_clean_mod()
+        print(json.dumps(sc.run(dry_run=a.dry_run) if sc else {"ok": False}, ensure_ascii=False))
         return 0
     if a.env:
         print(env_block().strip())

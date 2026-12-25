@@ -45,8 +45,9 @@ BACKING_RATE_WINDOW = 15.0
 BACKING_EVENT_KEEP = 120.0
 # 内核级块设备统计（ram:// 内存盘 ioreg Statistics）高频刷新：
 # 采样在内存盘 runtime 文件（不写 SSD），当日聚合节流落盘到 STATE。
-KERNEL_RUNTIME = os.environ.get("WB_RAM_IO_KERNEL_RUNTIME",
-                               "/Volumes/ChromeRAMCache/.wb_runtime/ram_io_kernel.json")
+KERNEL_RUNTIME = os.environ.get(
+    "WB_RAM_IO_KERNEL_RUNTIME",
+    os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"), ".wb_runtime", "ram_io_kernel.json"))
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
 KERNEL_RUNTIME_MAX_AGE = float(os.environ.get("WB_RAM_IO_KERNEL_MAX_AGE", "8"))
 KERNEL_PERSIST_INTERVAL = 60.0
@@ -62,13 +63,21 @@ PHYS_RATE_WINDOW = 12.0
 PHYS_RUNTIME_MAX_AGE = 20.0
 
 IOREG = "/usr/sbin/ioreg"
+# ram:// 虚拟盘 IOMedia 名称随系统语言本地化：中文「Apple 读/写 Media」/ 英文「Apple Read/Write Media」
+RAM_MEDIA_RE = re.compile(r"^Apple\s+(?:读/写|Read/Write)\s+Media$", re.IGNORECASE)
+
+
+def is_ram_media(name):
+    """按语言无关名称判定 ram:// 内存盘，避免中英文系统把内存盘误计入物理盘。"""
+    return bool(RAM_MEDIA_RE.match((name or "").strip()))
 
 
 def parse_physical_disk_stats(text):
     """解析 ioreg IOBlockStorageDriver 输出，汇总真实物理盘累计读/写字节。
 
     每个 +=-o IOBlockStorageDriver 顶层块对应一个块设备；`Apple 读/写 Media`
-    为 ram:// 虚拟盘，必须排除，避免把内存盘写入误报成物理盘写入。
+    （英文系统 `Apple Read/Write Media`）为 ram:// 虚拟盘，必须排除，避免把内存盘
+    写入误报成物理盘写入。
     """
     read_bytes = 0
     write_bytes = 0
@@ -87,7 +96,7 @@ def parse_physical_disk_stats(text):
     for b in blocks:
         body = "\n".join(b)
         m = re.search(r"\+-o\s+(.+?)\s+<class IOMedia", body)
-        if not m or "Apple 读/写" in m.group(1):
+        if not m or is_ram_media(m.group(1)):
             continue
         w = re.search(r'"Bytes \(Write\)"=(\d+)', body)
         r = re.search(r'"Bytes \(Read\)"=(\d+)', body)
@@ -102,10 +111,10 @@ def parse_physical_disk_stats(text):
 
 
 def parse_ram_disk_stats(text):
-    """解析 ioreg IOBlockStorageDriver，仅汇总内存盘（Apple 读/写 Media）块设备统计。
+    """解析 ioreg IOBlockStorageDriver，仅汇总内存盘（Apple 读/写 / Read/Write Media）统计。
 
     返回 {ok, disks, devices:{id:[read_bytes, write_bytes]}, read_bytes, write_bytes}。
-    物理 SSD 盘（媒体名不是 Apple 读/写 Media）不计入。
+    物理 SSD 盘（媒体名不匹配 ram:// 名称）不计入。
     """
     blocks = []
     cur = None
@@ -123,14 +132,15 @@ def parse_ram_disk_stats(text):
     total_w = 0
     for b in blocks:
         body = "\n".join(b)
-        m = re.search(r"\+-o\s+Apple 读/写 Media\s+<class IOMedia, id (0x[0-9a-fA-F]+)", body)
-        if not m:
+        m = re.search(r"\+-o\s+(Apple\s+(?:读/写|Read/Write)\s+Media)\s+<class IOMedia, id (0x[0-9a-fA-F]+)",
+                      body, re.IGNORECASE)
+        if not m or not is_ram_media(m.group(1)):
             continue
         wr = re.search(r'"Bytes \(Write\)"=(\d+)', body)
         rd = re.search(r'"Bytes \(Read\)"=(\d+)', body)
         if not wr:
             continue
-        dev = m.group(1)
+        dev = m.group(2)
         w = int(wr.group(1))
         r = int(rd.group(1)) if rd else 0
         devices[dev] = [r, w]

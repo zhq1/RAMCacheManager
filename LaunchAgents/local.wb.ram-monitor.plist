@@ -10,8 +10,12 @@
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <!-- 崩溃自动拉起；用户手动正常退出（exit 0）不重启 -->
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>__HOME__/Library/Application Support/RAMCacheManager/logs/ram_monitor.err</string>
     <key>StandardErrorPath</key>

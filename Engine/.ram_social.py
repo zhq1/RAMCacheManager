@@ -35,6 +35,7 @@
 用法：.ram_social.py [--plan|--migrate|--rollback|--flush|--clean|--clean-media|--daily-clean|--daemon|--status]
 """
 import argparse
+import fnmatch
 import importlib.util
 import json
 import os
@@ -117,6 +118,15 @@ MEDIA_LOW_WATER = 0.65
 MEDIA_CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_MEDIA_CLEAN_INTERVAL", "1800"))
 # 回写策略：manual=仅关机/手动 force 回写（默认）；writeback=旧行为（≥256KiB 或 30s 周期回写）
 FLUSH_MODE = os.environ.get("WB_SOCIAL_FLUSH_MODE", "manual")
+# 智能缓写（social:<rkey>:<acc>.smart_writeback，默认开）：仅已挂内存盘的账号媒体，
+# 在物理盘低 IO / 应用退出 / 关机时按优先级串行写回；取消勾选回退 manual（仅关机/手动写）。
+SMART_COOLDOWN = float(os.environ.get("WB_RAM_SMART_COOLDOWN", "120"))
+SMART_EXIT_PRI_WINDOW = float(os.environ.get("WB_RAM_SMART_EXIT_WINDOW", "300"))
+SMART_TICK_INTERVAL = float(os.environ.get("WB_RAM_SMART_SOCIAL_INTERVAL", "15"))
+_SMART_MOD = None
+_SMART_APP_PREV = {}
+_SMART_EXIT_TS = {}
+_SMART_TRY = {}
 # 每日自动清理：真实磁盘残留的兜底TTL（正常都已迁入内存盘；未迁移的残留每天清理）
 DISK_CACHE_TTL_DAYS = int(os.environ.get("WB_SOCIAL_DISK_CACHE_TTL_DAYS", "1"))
 # media（聊天图片/视频）迁移前若真实磁盘总量超容量上限，按最旧删掉超出的部分（近期 1h 保留）
@@ -127,7 +137,8 @@ DAILY_MARK_NAME = "social_daily_day"
 
 def _daily_mark_path():
     """每日清理标记放内存盘 runtime（不写 SSD）；可用 WB_RAM_RUNTIME_DIR 覆盖。"""
-    rt = os.environ.get("WB_RAM_RUNTIME_DIR", "/Volumes/ChromeRAMCache/.wb_runtime")
+    rt = os.environ.get("WB_RAM_RUNTIME_DIR",
+                        os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"), ".wb_runtime"))
     return os.path.join(rt, DAILY_MARK_NAME)
 
 
@@ -199,7 +210,7 @@ def log(msg):
 
 def _run(cmd, timeout=20):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
@@ -377,7 +388,69 @@ def _present(p):
     return os.path.isdir(p) or os.path.islink(p)
 
 
-def plan_targets(r, level=1):
+# 逐账户独立开关：disabled 文件每行 "<root_key>:<account>"，缺省全部启用（向后兼容）
+ACCOUNT_STATE = os.environ.get("WB_RAM_SOCIAL_ACCOUNTS",
+                               os.path.join(RAM_HOME, "social_accounts.disabled"))
+# 逐子目录开关：<root_key>:<rel>（rel 已含账户目录），由 settings.json 权威源同步
+SUB_STATE = os.environ.get("WB_RAM_SOCIAL_SUBFOLDERS",
+                           os.path.join(RAM_HOME, "logs", "social_subfolders.disabled"))
+
+
+def sub_disabled_set():
+    try:
+        with open(SUB_STATE, encoding="utf-8") as f:
+            return {ln.strip() for ln in f if ln.strip()}
+    except OSError:
+        return set()
+
+
+def _rel_disabled(rkey, rel):
+    """支持规范通配键（如 wxid/cache/*/Sns）匹配任意月份实际目录。"""
+    pre = rkey + ":"
+    for line in sub_disabled_set():
+        if not line.startswith(pre):
+            continue
+        pat = line[len(pre):]
+        if pat == rel:
+            return True
+        if "*" in pat and fnmatch.fnmatchcase(rel, pat):
+            return True
+    return False
+
+
+def set_sub_enabled(rkey, acc, rel, enabled):
+    """持久化单个社交子目录是否走内存盘；返回是否禁用。"""
+    if not rkey or not acc or not rel or "/" in acc or ".." in rel or ".." in acc:
+        return False
+    line = "%s:%s" % (rkey, rel)
+    cur = sub_disabled_set()
+    if enabled:
+        cur.discard(line)
+    else:
+        cur.add(line)
+    os.makedirs(os.path.dirname(SUB_STATE), exist_ok=True)
+    tmp = SUB_STATE + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        for x in sorted(cur):
+            f.write(x + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, SUB_STATE)
+    return True
+
+
+def _account_enabled(rkey, acc):
+    if not os.path.isfile(ACCOUNT_STATE):
+        return True
+    key = "%s:%s" % (rkey, acc)
+    try:
+        with open(ACCOUNT_STATE, encoding="utf-8") as f:
+            return all(line.strip() != key for line in f)
+    except OSError:
+        return True
+
+
+def plan_targets(r, level=1, include_disabled=False):
     """枚举纳管目录：media（复制+backing+30 天 TTL）与 cache/log（空盘起步+用完即删）。
 
     微信：
@@ -398,6 +471,8 @@ def plan_targets(r, level=1):
         return out
     if r["kind"] == "wechat":
         for u in user_dirs(r):
+            if not _account_enabled(r["key"], u):
+                continue
             udir = os.path.join(base, u)
             paths = []
             for dp, dn, fn in os.walk(udir, followlinks=False):
@@ -465,6 +540,8 @@ def plan_targets(r, level=1):
                             out.append((APP_PREFIX + "radium/web/profiles/%s/%s" % (prof, sub), "cache"))
     else:
         for u in user_dirs(r):
+            if not _account_enabled(r["key"], u):
+                continue
             nd = os.path.join(base, u, "nt_data")
             if not os.path.isdir(nd):
                 continue
@@ -498,7 +575,9 @@ def plan_targets(r, level=1):
                 sp = os.path.join(gnd, sub)
                 if _present(sp):
                     out.append(("global/nt_data/" + sub, "log" if sub == "Log" else "cache"))
-    return out
+    if include_disabled:
+        return out
+    return [(rel, kind) for rel, kind in out if not _rel_disabled(r["key"], rel)]
 
 
 def rel_symlink(rel):
@@ -555,6 +634,19 @@ def volume_used_bytes(r):
     except OSError:
         pass
     return dir_size(mp)
+
+
+def volume_capacity_bytes(r):
+    """卷实际容量字节：仅独立挂载点采信 statvfs，否则回退配置上限（避免动态右调后高水位失真）。"""
+    mp = r["mount"].rstrip("/")
+    try:
+        total_m, _ = mounted_stats(mp)
+        parent = os.path.dirname(mp) or "/"
+        if total_m > 0 and os.stat(mp).st_dev != os.stat(parent).st_dev:
+            return total_m * 1048576
+    except OSError:
+        pass
+    return max(0, int(r["mib"])) * 1048576
 
 
 def dir_size(path):
@@ -709,9 +801,141 @@ def recover_empty_targets(r):
     return restored
 
 
-def flush_root(r, force=False):
+def _smart_mod():
+    global _SMART_MOD
+    if _SMART_MOD is None:
+        path = os.path.join(HERE, ".ram_smartwb.py")
+        if not os.path.isfile(path):
+            _SMART_MOD = False
+        else:
+            try:
+                spec = importlib.util.spec_from_file_location("wb_smartwb_social", path)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                _SMART_MOD = m
+            except Exception:
+                _SMART_MOD = False
+    return _SMART_MOD or None
+
+
+def _smart_projects():
+    m = _smart_mod()
+    if m:
+        try:
+            return m.read_projects()
+        except Exception:
+            pass
+    return {}
+
+
+def _smart_account_on(projects, rkey, rel):
+    acc = rel.split("/", 1)[0]
+    v = (projects or {}).get("social:%s:%s" % (rkey, acc))
+    if isinstance(v, dict) and "smart_writeback" in v:
+        return bool(v.get("smart_writeback"))
+    return True  # 默认每个项目都开
+
+
+def smart_flush_tick(now=None, low_override=None):
+    """智能缓写：仅已挂内存盘且开启 smart_writeback 的社交账号媒体。
+
+    物理盘低 IO 或所属应用退出后的优先窗口内，按距上次写回最久优先，串行写回 1 个 root。
+    """
+    if FLUSH_MODE == "writeback":
+        return []  # 旧 writeback 模式已由 flush_root 周期写回
+    now = time.time() if now is None else float(now)
+    m = _smart_mod()
+    learn = None
+    rate = 0.0
+    why = ""
+    urgent = False
+    fresh = False
+    if low_override is None:
+        low = False
+        if m:
+            try:
+                fresh, rate, why = m.io_sample(now)
+                prof = m.load_profile()
+                low, rate, why, _th = m.adaptive_low(now, prof, sample_rate=rate, fresh=fresh)
+                learn = (m, prof)
+                urgent = isinstance(why, str) and why.startswith("battery_")
+            except Exception:
+                low = False
+    else:
+        low = bool(low_override)
+    roots_list = [r for r in roots() if mounted(r["mount"])]
+    if not roots_list:
+        return []
+    exited_apps = set()
+    for app in set(r["app"] for r in roots_list):
+        running = bool(_apps.app_running(app))
+        prev = _SMART_APP_PREV.get(app)
+        _SMART_APP_PREV[app] = running
+        if prev is True and not running:
+            exited_apps.add(app)
+            _SMART_EXIT_TS[app] = now
+    pri = any((r["app"] in exited_apps
+               or now - _SMART_EXIT_TS.get(r["app"], -1e12) <= SMART_EXIT_PRI_WINDOW)
+              for r in roots_list)
+    if not (low or pri):
+        return []
+    projects = _smart_projects()
+    try:
+        state = read_state()
+    except Exception:
+        state = {}
+    cands = []
+    _ucd = 45.0
+    _try_gap = SMART_COOLDOWN
+    if urgent and m is not None:
+        try:
+            _ucd = float(getattr(m, "URGENT_COOLDOWN", 45) or 45)
+            _try_gap = min(SMART_COOLDOWN, _ucd)
+        except Exception:
+            _ucd = 45.0
+            _try_gap = min(SMART_COOLDOWN, 45.0)
+    for r in roots_list:
+        cd = SMART_COOLDOWN
+        if learn:
+            try:
+                cd = m.target_cooldown("social:" + r["key"], learn[1], SMART_COOLDOWN, now)
+            except Exception:
+                cd = SMART_COOLDOWN
+        if urgent:
+            cd = min(cd, _ucd)
+        if now - _SMART_TRY.get(r["key"], -1e12) < _try_gap:
+            continue
+        last = float((state.get(r["key"]) or {}).get("last_flush", 0) or 0)
+        if now - last < cd:
+            continue
+        p = 0 if (r["app"] in exited_apps
+                  or now - _SMART_EXIT_TS.get(r["app"], -1e12) <= SMART_EXIT_PRI_WINDOW) else 1
+        cands.append((p, last, r["key"], r))
+    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    written = []
+    for _p, _last, key, r in cands[:1]:  # 单轮串行最多 1 个任务，避免抢占真实磁盘
+        _SMART_TRY[key] = now
+        if flush_root(r, force=False, smart=True, projects=projects):
+            written.append(r["key"])
+    if learn and fresh:
+        try:
+            # 电池紧急写回不代表该时段写 IO 低：不把强制写样本标成 low
+            m.observe(learn[1], now, rate, low=(False if urgent else low))
+            for key in written:
+                m.observe_target(learn[1], "social:" + key, now, 0, flushed=True)
+            m.save_profile_throttled(learn[1], now)
+        except Exception:
+            pass
+    if written:
+        log("SMART_WB low=%d pri=%d urgent=%d written=%s"
+            % (1 if low else 0, 1 if pri else 0, 1 if urgent else 0, ",".join(written)))
+    return written
+
+
+def flush_root(r, force=False, smart=False, projects=None):
     # manual 模式：缓存只写内存盘，日常不回写；仅 force（关机守护/手动 flush/rollback/退避）落盘
-    if not force and FLUSH_MODE != "writeback":
+    # smart 模式：智能缓写按账号开关在低 IO/退出/关机时写回 media
+    if not force and FLUSH_MODE != "writeback" and not smart:
         return 0
     if not mounted(r["mount"]):
         return 0
@@ -726,6 +950,8 @@ def flush_root(r, force=False):
     for rel, kind in plan_targets(r):
         if kind != "media":
             continue  # cache/log 永不回写 SSD（空盘起步 + 用完即删）
+        if smart and not force and not _smart_account_on(projects, r["key"], rel):
+            continue  # 该账号未勾选智能缓写：保持 manual，仅关机/手动强制写回
         src = resolve_target(r, rel)
         ram, back = ram_of(r, rel), backing_of(r, rel)
         if not is_linked(src, rel) or not os.path.isdir(ram):
@@ -772,7 +998,7 @@ def clean_root(r, dry_run=False, now=None):
     if not mounted(r["mount"]):
         return 0, 0.0
     now = now if now is not None else time.time()
-    limit = r["mib"] * 1048576
+    limit = volume_capacity_bytes(r)
     used = volume_used_bytes(r)
     high_water = used > limit * CACHE_HIGH_WATER
     target_bytes = int(limit * CACHE_LOW_WATER)
@@ -834,7 +1060,7 @@ def clean_all_high_water():
     for r in roots():
         if not mounted(r["mount"]):
             continue
-        limit = r["mib"] * 1048576
+        limit = volume_capacity_bytes(r)
         if volume_used_bytes(r) <= limit * CACHE_HIGH_WATER:
             continue
         d, mb = clean_root(r)
@@ -872,7 +1098,7 @@ def auto_clean_media(r, dry_run=False, now=None):
     now = now if now is not None else time.time()
     protect_cut = now - MEDIA_PROTECT_HOURS * 3600
     age_cut = now - MEDIA_CLEAN_AGE_DAYS * 86400
-    limit = r["mib"] * 1048576
+    limit = volume_capacity_bytes(r)
     used = volume_used_bytes(r)
     high_water = used > limit * MEDIA_HIGH_WATER
     target = int(limit * MEDIA_LOW_WATER)
@@ -1472,6 +1698,7 @@ def daemon():
     last_backoff = 0.0
     last_quota = 0.0
     last_media = 0.0
+    last_smart = 0.0
     last_daily = ""
     while running[0]:
         try:
@@ -1512,6 +1739,12 @@ def daemon():
                 elif FLUSH_MODE == "writeback":
                     # manual（默认）不回写，仅写入内存盘；关机/手动 flush 强制回写
                     flush_root(r, force=False)
+            if time.time() - last_smart >= SMART_TICK_INTERVAL:
+                last_smart = time.time()
+                try:
+                    smart_flush_tick()
+                except Exception as e:
+                    log("SMART_WB_ERR %r" % e)
             if time.time() - last_clean >= CLEAN_INTERVAL:
                 clean_all()
                 last_clean = time.time()

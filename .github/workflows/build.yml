@@ -31,7 +31,9 @@ jobs:
           APP="build/Release/RAMCacheManager.app"
           mkdir -p "$APP/Contents/MacOS"
           cp Sources/App/Info.plist "$APP/Contents/Info.plist"
-          SRC=(Sources/App/main.swift Sources/App/AppDelegate.swift Sources/App/RamMonitorCore.swift Sources/Views/ContentView.swift)
+          mkdir -p "$APP/Contents/Resources"
+          cp Resources/daemon_manifest.json "$APP/Contents/Resources/daemon_manifest.json"
+          SRC=(Sources/App/*.swift Sources/Views/*.swift)
           swiftc -O -target x86_64-apple-macos12.0 -framework Cocoa -framework SwiftUI "${SRC[@]}" -o build/RAMCacheManager_x86_64
           swiftc -O -target arm64-apple-macos12.0 -framework Cocoa -framework SwiftUI "${SRC[@]}" -o build/RAMCacheManager_arm64
           lipo -create build/RAMCacheManager_x86_64 build/RAMCacheManager_arm64 -output "$APP/Contents/MacOS/RAMCacheManager"

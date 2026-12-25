@@ -42,6 +42,15 @@ ARCHIVE_PARENT = os.path.join(RAM_HOME, "归档")
 MIN_BYTES = int(os.environ.get("WB_RAM_WRITEBACK_MIN_BYTES", str(256 * 1024)))
 MAX_INTERVAL = int(os.environ.get("WB_RAM_WRITEBACK_MAX_INTERVAL", "30"))
 TICK = int(os.environ.get("WB_RAM_WRITEBACK_TICK", "5"))
+# 智能缓写（cleanup:<name>.smart_writeback，默认开）：低 IO / 应用退出 / 关机时才写回
+SMART_COOLDOWN = float(os.environ.get("WB_RAM_SMART_COOLDOWN", "120"))
+SMART_RECHECK = float(os.environ.get("WB_RAM_SMART_RECHECK", "60"))
+SMART_MAX_CHECK = int(os.environ.get("WB_RAM_SMART_MAX_CHECK", "2"))
+SMART_EXIT_PRI_WINDOW = float(os.environ.get("WB_RAM_SMART_EXIT_WINDOW", "300"))
+_SMART_MOD = None
+_SMART_PREV = None
+_SMART_EXIT_TS = 0.0
+_SMART_QUIET = {}
 MENU_APP = "/Applications/CleanUp.app/Contents/Library/LoginItems/CleanUp_Menu.app"
 MAIN_APP = "/Applications/CleanUp.app"
 
@@ -85,9 +94,44 @@ TARGETS = [
 ]
 
 
+def disabled_names():
+    """读取 settings.json 中被用户关闭的 CleanUp 子项；默认空集。"""
+    try:
+        with open(os.path.join(RAM_HOME, "settings.json"), encoding="utf-8") as f:
+            return set(json.load(f).get("cleanup_disabled") or [])
+    except Exception:
+        return set()
+
+
+def active_targets():
+    dis = disabled_names()
+    return [t for t in TARGETS if t["name"] not in dis]
+
+
+def _set_disabled(name, disabled):
+    path = os.path.join(RAM_HOME, "settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+    cur = set(cfg.get("cleanup_disabled") or [])
+    if disabled:
+        cur.add(name)
+    else:
+        cur.discard(name)
+    cfg["cleanup_disabled"] = sorted(cur)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def _run(cmd, timeout=10):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
@@ -259,13 +303,14 @@ def changed_bytes(t):
     return total
 
 
-def flush_target(t, force=False):
+def flush_target(t, force=False, changed=None):
     if not ram_mounted():
         return False
     ok, _ = ensure_target(t)
     if not ok:
         return False
-    changed = changed_bytes(t)
+    if changed is None:
+        changed = changed_bytes(t)
     if not force and changed == 0:
         return False
     state = read_state()
@@ -291,10 +336,174 @@ def flush_target(t, force=False):
     return True
 
 
+def _smart_mod():
+    global _SMART_MOD
+    if _SMART_MOD is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_smartwb.py")
+        if not os.path.isfile(path):
+            _SMART_MOD = False
+        else:
+            try:
+                spec = importlib.util.spec_from_file_location("wb_smartwb_cleanup", path)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                _SMART_MOD = m
+            except Exception:
+                _SMART_MOD = False
+    return _SMART_MOD or None
+
+
+def _smart_projects():
+    m = _smart_mod()
+    if m:
+        try:
+            return m.read_projects()
+        except Exception:
+            pass
+    try:
+        with open(os.path.join(RAM_HOME, "settings.json"), encoding="utf-8") as f:
+            return (json.load(f) or {}).get("projects") or {}
+    except Exception:
+        return {}
+
+
+def _smart_on(projects, t):
+    v = (projects or {}).get("cleanup:" + t["name"])
+    if isinstance(v, dict) and "smart_writeback" in v:
+        return bool(v.get("smart_writeback"))
+    return True  # 默认每个项目都开
+
+
+def _cleanup_running():
+    try:
+        r = subprocess.run(["pgrep", "-f", "CleanUp.app/Contents/MacOS/"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def smart_flush_tick(now=None, low_override=None):
+    """智能缓写：仅已链接内存盘且开启 smart_writeback 的 CleanUp 目标；
+    物理盘低 IO 或 CleanUp 退出后的优先窗口内，按距上次写回最久优先串行写回 1 个。"""
+    global _SMART_PREV, _SMART_EXIT_TS
+    if not ram_mounted():
+        return []
+    now = time.time() if now is None else float(now)
+    m = _smart_mod()
+    learn = None
+    rate = 0.0
+    why = ""
+    urgent = False
+    fresh = False
+    if low_override is None:
+        low = False
+        if m:
+            try:
+                fresh, rate, why = m.io_sample(now)
+                prof = m.load_profile()
+                low, rate, why, _th = m.adaptive_low(now, prof, sample_rate=rate, fresh=fresh)
+                learn = (m, prof)
+                urgent = isinstance(why, str) and why.startswith("battery_")
+            except Exception:
+                low = False
+    else:
+        low = bool(low_override)
+    running = _cleanup_running()
+    exited_now = (_SMART_PREV is True and not running)
+    if _SMART_PREV is None:
+        _SMART_PREV = running
+    else:
+        _SMART_PREV = running
+    if exited_now:
+        _SMART_EXIT_TS = now
+    pri_window = exited_now or (now - _SMART_EXIT_TS) <= SMART_EXIT_PRI_WINDOW
+    if not (low or pri_window):
+        return []
+    projects = _smart_projects()
+    try:
+        state = read_state()
+    except Exception:
+        state = {}
+    cands = []
+    for t in active_targets():
+        if not linked(t["src"], t["ram"]):
+            continue  # 只有勾选了内存盘的项目才走缓写
+        if not _smart_on(projects, t):
+            continue
+        prev = state.get(t["name"]) if isinstance(state.get(t["name"]), dict) else {}
+        last = float(prev.get("last_flush", 0) or 0)
+        cd = SMART_COOLDOWN
+        if learn:
+            try:
+                cd = m.target_cooldown("cleanup:" + t["name"], learn[1], SMART_COOLDOWN, now)
+            except Exception:
+                cd = SMART_COOLDOWN
+            if urgent:
+                try:
+                    cd = min(cd, float(getattr(m, "URGENT_COOLDOWN", 45) or 45))
+                except Exception:
+                    cd = min(cd, 45.0)
+        if now - last < cd:
+            continue
+        cands.append((last, t["name"], t))
+    cands.sort(key=lambda x: (x[0], x[1]))
+    _quiet_ttl = SMART_RECHECK
+    if urgent and m is not None:
+        try:
+            _quiet_ttl = min(_quiet_ttl, float(getattr(m, "URGENT_RECHECK", 30) or 30))
+        except Exception:
+            _quiet_ttl = min(_quiet_ttl, 30.0)
+    for name in list(_SMART_QUIET):
+        if now - _SMART_QUIET[name] >= _quiet_ttl:
+            _SMART_QUIET.pop(name, None)
+    written = []
+    checks = 0
+    for _last, _name, t in cands:
+        if checks >= SMART_MAX_CHECK or written:
+            break  # 单轮串行最多写 1 个任务，避免抢占真实磁盘
+        if t["name"] in _SMART_QUIET:
+            continue
+        checks += 1
+        try:
+            ch = changed_bytes(t)
+        except Exception:
+            continue
+        if ch == 0:
+            _SMART_QUIET[t["name"]] = now
+            continue
+        if flush_target(t, force=False, changed=ch):
+            written.append(t["name"])
+            _SMART_QUIET.pop(t["name"], None)
+    if learn and fresh:
+        try:
+            # 电池紧急写回不代表该时段写 IO 低：不把强制写样本标成 low
+            m.observe(learn[1], now, rate, low=(False if urgent else low))
+            for name in written:
+                m.observe_target(learn[1], "cleanup:" + name, now, 0, flushed=True)
+            m.save_profile_throttled(learn[1], now)
+        except Exception:
+            pass
+    if written:
+        print("SMART_WB low=%d pri=%d urgent=%d written=%s"
+              % (1 if low else 0, 1 if pri_window else 0, 1 if urgent else 0,
+                 ",".join(written)), flush=True)
+    return written
+
+
 def flush_all(force=True):
     if not ram_mounted():
         return 0
-    return sum(1 for t in TARGETS if flush_target(t, force=force))
+    if force:
+        return sum(1 for t in active_targets() if flush_target(t, force=True))
+    projects = _smart_projects()
+    n = 0
+    for t in active_targets():
+        if _smart_on(projects, t):
+            continue  # 智能缓写接管：低 IO / 退出 / 关机时由 smart_flush_tick 写回
+        if flush_target(t, force=False):
+            n += 1
+    return n
 
 
 def stop_cleanup():
@@ -319,7 +528,7 @@ def start_cleanup_menu():
         print("RELAUNCH_WARN %s" % err, flush=True)
 
 
-def migrate():
+def migrate(only=None):
     if not ram_mounted():
         print("错误：内存盘未挂载，先执行 chrome_ram_disk.sh ensure", file=sys.stderr)
         return 1
@@ -329,6 +538,8 @@ def migrate():
     archive = os.path.join(ARCHIVE_PARENT, "CleanUp内存盘回写_" + stamp)
     os.makedirs(archive, exist_ok=True)
     for t in TARGETS:
+        if only and t["name"] != only:
+            continue
         src, backing = t["src"], t["backing"]
         if linked(src, t["ram"]):
             print("SKIP linked %s" % t["name"])
@@ -351,15 +562,19 @@ def migrate():
         print("%s %s -> %s" % (t["name"], why, t["ram"]))
         if not ok:
             return 1
+    if only:
+        _set_disabled(only, False)
     start_cleanup_menu()
     print("备份目录：%s" % archive)
     return 0
 
 
-def rollback():
+def rollback(only=None):
     flush_all(force=True)
     stop_cleanup()
     for t in TARGETS:
+        if only and t["name"] != only:
+            continue
         src, backing = t["src"], t["backing"]
         if linked(src, t["ram"]):
             os.unlink(src)
@@ -370,6 +585,8 @@ def rollback():
             _parent(src)
             shutil.move(backing, src)
             print("RESTORED %s" % t["name"])
+    if only:
+        _set_disabled(only, True)
     start_cleanup_menu()
     return 0
 
@@ -445,7 +662,7 @@ def ensure_all():
     if not ram_mounted():
         return 1
     ok = True
-    for t in TARGETS:
+    for t in active_targets():
         good, why = ensure_target(t)
         if not good:
             print("ENSURE_WARN %s %s" % (t["name"], why), flush=True)
@@ -478,6 +695,7 @@ def daemon():
             try:
                 ensure_all()
                 flush_all(force=False)
+                smart_flush_tick()
             except Exception as e:
                 print("WRITEBACK_LOOP_ERR %r" % (e,), flush=True)
             # 分段等待，保证关机信号 0.25s 内响应并进入最终强制回写
@@ -500,6 +718,7 @@ def main():
     g.add_argument("--migrate", action="store_true")
     g.add_argument("--rollback", action="store_true")
     g.add_argument("--nettop-check", action="store_true")
+    p.add_argument("--only", default=None)
     args = p.parse_args()
     if args.daemon:
         return daemon()
@@ -514,8 +733,8 @@ def main():
         status()
         return 0
     if args.migrate:
-        return migrate()
-    return rollback()
+        return migrate(only=args.only)
+    return rollback(only=args.only)
 
 
 if __name__ == "__main__":

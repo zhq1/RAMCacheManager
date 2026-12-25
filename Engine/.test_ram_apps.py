@@ -30,7 +30,19 @@ def read(rel):
 class TestRamAppsContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # 隔离真实机器 settings.json（否则动态“用户纳入”目录会使固定目标清单计数漂移）
+        cls._env_backup = os.environ.get("WB_RAM_SETTINGS")
+        cls._empty_settings = os.path.join(
+            tempfile.gettempdir(), "ramcm-test-empty-settings-%d.json" % os.getpid())
+        os.environ["WB_RAM_SETTINGS"] = cls._empty_settings
         cls.mod = load_apps()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._env_backup is None:
+            os.environ.pop("WB_RAM_SETTINGS", None)
+        else:
+            os.environ["WB_RAM_SETTINGS"] = cls._env_backup
 
     def test_c01_target_inventory_complete(self):
         t = self.mod.TARGETS
@@ -38,8 +50,18 @@ class TestRamAppsContracts(unittest.TestCase):
         for x in t:
             groups[x["group"]] = groups.get(x["group"], 0) + 1
         self.assertEqual(groups, {"QQ": 4, "WorkBuddy": 5, "系统缓存": 7,
-                                  "开发缓存": 12, "Safari": 2}, groups)
-        self.assertEqual(len(t), 30)
+                                  "开发缓存": 16, "Safari": 2}, groups)
+        self.assertEqual(len(t), 34)
+        # 上游补齐的 4 个开发者预设逐项在列且限额一致
+        by_name = {x["name"]: x for x in t}
+        for name, rel in (("dev/cocoapods", ".cocoapods/repos"),
+                          ("dev/uv", ".cache/uv"),
+                          ("dev/puppeteer", ".cache/puppeteer"),
+                          ("dev/dart_pub", ".pub-cache")):
+            self.assertIn(name, by_name, name)
+            self.assertTrue(by_name[name]["src"].endswith(rel), name)
+            self.assertEqual(by_name[name]["max_mib"], 256, name)
+            self.assertEqual(by_name[name]["policy"], "cache", name)
         # Chrome 缓存统一由 chrome_ram_disk.sh 管理，禁止 apps 再纳管 ~/Library/Caches/Google/Chrome
         self.assertNotIn("system/chrome_caches", {x["name"] for x in t})
         self.assertFalse(any(x["src"].rstrip("/").endswith("Library/Caches/Google/Chrome")
@@ -197,6 +219,8 @@ class TestRamAppsBehavior(unittest.TestCase):
         self.m.BACK_ROOT = os.path.join(base, "backing")
         self.m.ARCHIVE_PARENT = os.path.join(base, "archive")
         self.m.STATE = os.path.join(base, "state.json")
+        self.m.PROJECTS_SETTINGS = os.path.join(base, "projects.json")
+        self.m.AUTO_CLEAN_CONFIG = os.path.join(base, "auto_clean.json")
         self.m.LOG = os.path.join(base, "apps.log")
         self.m.GO_CACHE_RAM = os.path.join(base, "ram_go")
         self.m.ZSHRC = os.path.join(base, ".zshrc")
@@ -332,12 +356,15 @@ class TestRamAppsBehavior(unittest.TestCase):
     def test_b06_plan_reports_linked_and_running(self):
         m, t = self.m, self.t
         m.TARGETS = [t]
+        env = dict(os.environ)
+        env["WB_RAM_SETTINGS"] = os.path.join(
+            tempfile.gettempdir(), "ramcm-test-empty-settings-%d.json" % os.getpid())
         r = subprocess.run([sys.executable, "-B", APPS_PY, "--plan"],
-                           capture_output=True, text=True, timeout=10)
-        # 子进程使用真实 HOME，只校验 JSON 结构与目标总数，不触碰真实目录
+                           capture_output=True, text=True, timeout=10, env=env)
+        # 子进程使用隔离的临时 settings，不把真实机器动态用户目录计入固定清单
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
-        self.assertEqual(d["targets"], 30)
+        self.assertEqual(d["targets"], 34)
         self.assertIn("items", d)
         self.assertEqual(len(d.get("sensitive_local", [])), 4)
         self.assertTrue(all(not x["linked"] for x in d["sensitive_local"]),
@@ -511,6 +538,137 @@ class TestChromeExitSwitch(unittest.TestCase):
             m.subprocess, m.chrome_running = old_sub, old_running
         src = read("Engine/.ram_apps.py")
         self.assertIn("chrome_prev = chrome_exit_tick(chrome_prev)", src)
+
+
+class TestVolatileLogRotation(unittest.TestCase):
+    """用户纳入混合目录的有界日志轮转 + 与 Chrome 解耦的独立清理通道。"""
+
+    def test_v01_contracts(self):
+        apps = read("Engine/.ram_apps.py")
+        sh = read("Scripts/chrome_ram_disk.sh")
+        for tok in ('VOLATILE_LOG_MAX_MIB = int(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_MIB", "128"))',
+                    'VOLATILE_LOG_MAX_AGE_HOURS = float(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS", "48"))',
+                    '".log,.old.log"', 't["clean_suffixes"] = VOLATILE_LOG_SUFFIXES',
+                    't["volatile"] = True', "if suffixes and not fn.lower().endswith(suffixes):",
+                    "def rotate_volatile_logs(", '"--rotate-logs"',
+                    "rotate_volatile_logs(dry_run=a.dry_run)",
+                    "                    rotate_volatile_logs()",
+                    'if t.get("volatile"):'):
+            self.assertIn(tok, apps, tok)
+        for tok in ("trim_volatile()", "  trim)", "VOLATILE_MAX_MIB=",
+                    "volatile_max_mib=%s", "volatile_trim_ready=1",
+                    "--rotate-logs", "独立可变区轮转"):
+            self.assertIn(tok, sh, tok)
+        self.assertGreaterEqual(sh.count("trim_volatile"), 4, "ensure 三处 + 定义 + trim")
+        self.assertIn("不检查 Chrome", sh)
+        rc = subprocess.run(["/bin/bash", "-n", os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")],
+                            capture_output=True)
+        self.assertEqual(rc.returncode, 0, rc.stderr.decode("utf-8", "ignore"))
+
+    def test_v02_clean_target_only_rotates_log_suffixes(self):
+        m = load_apps()
+        tmp = tempfile.mkdtemp(prefix="ramcm-vrot-")
+        try:
+            old_mounted = m.ram_mounted
+            m.ram_mounted = lambda: True
+            now = time.time()
+            for name, age_h, mib in (("a.old.log", 72, 1), ("b.log", 72, 0.8),
+                                     ("c.log", 1, 0.5), ("session.jsonl", 100, 2),
+                                     ("state.db", 100, 2), ("note.txt", 100, 1)):
+                p = os.path.join(tmp, name)
+                with open(p, "wb") as f:
+                    f.truncate(int(mib * 1048576))
+                ts = now - age_h * 3600
+                os.utime(p, (ts, ts))
+            t = {"ram": tmp, "max_age_hours": 48, "max_mib": 128,
+                 "clean_suffixes": (".log", ".old.log")}
+            d, mb = m.clean_target(t)
+            self.assertEqual(d, 2, "仅删除 2 个超龄日志")
+            self.assertGreater(mb, 1.7)
+            for keep in ("c.log", "session.jsonl", "state.db", "note.txt"):
+                self.assertTrue(os.path.isfile(os.path.join(tmp, keep)), keep)
+            # 超量（上限 0.4 MiB）：按 mtime 从旧到新删日志，非日志仍不动
+            d2, _ = m.clean_target(t, max_age_hours=0, max_mib=0.4)
+            self.assertEqual(d2, 1, "c.log 0.5MiB 超 0.4MiB 上限须被删")
+            for keep in ("session.jsonl", "state.db", "note.txt"):
+                self.assertTrue(os.path.isfile(os.path.join(tmp, keep)), keep)
+        finally:
+            m.ram_mounted = old_mounted
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_v03_rotate_cli_without_chrome(self):
+        tmp = tempfile.mkdtemp(prefix="ramcm-vcli-")
+        try:
+            home = os.path.join(tmp, "home")
+            mnt = os.path.join(tmp, "mnt")
+            src = os.path.join(home, ".workbuddy", "logs")
+            ram = os.path.join(mnt, "Apps", "user_auto_test01")
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            os.makedirs(ram, exist_ok=True)
+            os.symlink(ram, src)
+            now = time.time()
+            for name, age_h, mib in (("old.old.log", 72, 0.8), ("mid.log", 30, 0.8),
+                                     ("new.log", 1, 0.4), ("history.jsonl", 100, 2),
+                                     ("auth.db", 100, 2)):
+                p = os.path.join(ram, name)
+                with open(p, "wb") as f:
+                    f.truncate(int(mib * 1048576))
+                ts = now - age_h * 3600
+                os.utime(p, (ts, ts))
+            settings = os.path.join(tmp, "settings.json")
+            with open(settings, "w", encoding="utf-8") as f:
+                json.dump({"user_folders": {"test01": {
+                    "enabled": True, "path": src, "policy": "cache",
+                    "app": "WorkBuddy", "title": "Test Logs"}}}, f)
+            env = dict(os.environ)
+            env.update({"HOME": home, "WB_RAM_HOME": os.path.join(tmp, "state"),
+                        "WB_RAM_MNT": mnt, "WB_RAM_SETTINGS": settings,
+                        "WB_RAM_AUTO_CLEAN": os.path.join(tmp, "auto_clean.json"),
+                        "WB_RAM_VOLATILE_LOG_MAX_MIB": "1",
+                        "WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS": "48",
+                        "WB_RAM_TEST_NO_CHROME": "1"})
+            r = subprocess.run(["/usr/bin/python3", "-I", "-B", APPS_PY, "--rotate-logs"],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            res = json.loads(r.stdout)
+            self.assertIn("user/auto_test01", res)
+            self.assertGreaterEqual(res["user/auto_test01"]["deleted_files"], 2)
+            self.assertFalse(os.path.exists(os.path.join(ram, "old.old.log")))
+            self.assertTrue(os.path.isfile(os.path.join(ram, "new.log")))
+            self.assertTrue(os.path.isfile(os.path.join(ram, "history.jsonl")))
+            self.assertTrue(os.path.isfile(os.path.join(ram, "auth.db")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_v04_conversation_logs_never_rotated(self):
+        """会话/凭据等目录下的 .log 文件即使超龄/超量也绝不删除（v03 后缀白名单补齐路径保护）。"""
+        import importlib.util
+        tmp = tempfile.mkdtemp(prefix="ramcm-conv-")
+        try:
+            sp = importlib.util.spec_from_file_location("wb_apps_v04", APPS_PY)
+            m = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(m)
+            now = time.time()
+            keepers = ["sdk/conversations/chat.log", "sessions/s1.log",
+                       "projects/workspace/run.log", "auth/login.log"]
+            victims = ["2026-12-20/daemon.log", "startup/old.old.log"]
+            for rel in keepers + victims:
+                p = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.truncate(1024 * 512)
+                ts = now - 96 * 3600
+                os.utime(p, (ts, ts))
+            t = {"ram": tmp, "max_age_hours": 48, "max_mib": 0.1,
+                 "clean_suffixes": (".log", ".old.log")}
+            d, _ = m.clean_target(t)
+            self.assertEqual(d, len(victims), "仅轮转普通运行日志")
+            for rel in keepers:
+                self.assertTrue(os.path.isfile(os.path.join(tmp, rel)), "会话/凭据路径须保护：" + rel)
+            for rel in victims:
+                self.assertFalse(os.path.exists(os.path.join(tmp, rel)), rel)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -880,6 +880,54 @@ class TestSocialBehavior(unittest.TestCase):
                       "_ensure_cache_dirs(r)"):
             self.assertIn(token, src, token)
 
+    def test_cXX_high_water_uses_mounted_capacity_not_ceiling(self):
+        """动态右调后挂载容量小于配置上限时，cache/log 与 media 高水位必须按实际卷容量触发。"""
+        import unittest.mock as mock
+        m, r = self.m, self.root
+        self._make_wx_cache_fixture()
+        self.assertEqual(m.volume_capacity_bytes(r), 64 * 1048576)
+        r["mib"] = 192  # 配置上限 192，实际只挂载 64MiB
+        now = time.time()
+        mp = r["mount"].rstrip("/")
+        real_stat = os.stat
+
+        def fake_stat(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            if p == mp:
+                return os.stat_result((st.st_mode, st.st_ino, 999, st.st_nlink, st.st_uid,
+                                       st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        sns = m.ram_of(r, "%s/cache/2026-12/Sns" % self.user)
+        vram = m.ram_of(r, "%s/msg/video" % self.user)
+        os.makedirs(sns, exist_ok=True)
+        os.makedirs(vram, exist_ok=True)
+        for i in range(10):
+            p = os.path.join(sns, "f%02d.bin" % i)
+            with open(p, "wb") as f:
+                f.truncate(4 * 1048576)
+            os.utime(p, (now - 600, now - 600))
+        for i in range(6):
+            p = os.path.join(vram, "m%02d.mp4" % i)
+            with open(p, "wb") as f:
+                f.truncate(10 * 1048576)
+            os.utime(p, (now - 48 * 3600, now - 48 * 3600))
+        with mock.patch.object(m, "mounted_stats", lambda _mp: (64, 62)), \
+             mock.patch.object(m, "volume_used_bytes", lambda _r: 62 * 1048576), \
+             mock.patch.object(m.os, "stat", fake_stat):
+            self.assertEqual(m.volume_capacity_bytes(r), 64 * 1048576)
+            d, mb = m.clean_root(r, now=now)
+            self.assertGreaterEqual(d, 10)
+            self.assertGreaterEqual(mb, 36.0)
+            out = m.auto_clean_media(r, now=now)
+            self.assertGreater(out["deleted_files"], 0)
+            self.assertGreater(out["high_water"], 0)
+            self.assertLessEqual(62 * 1048576 - out["freed_mib"] * 1048576,
+                                 64 * 1048576 * m.MEDIA_LOW_WATER + 1048576)
+        src = read("Engine/.ram_social.py")
+        self.assertIn("def volume_capacity_bytes(r):", src)
+        self.assertGreaterEqual(src.count("limit = volume_capacity_bytes(r)"), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

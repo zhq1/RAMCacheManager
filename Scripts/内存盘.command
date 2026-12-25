@@ -6,6 +6,31 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
 export WB_RAM_HOME="$RAM_HOME"
 ENGINE="$REPO/Scripts/chrome_ram_disk.sh"
+# 任意电脑可移植：解析可用 Python 3（WB_RAM_PYTHON > Homebrew/框架/PATH > 系统 CLT）
+# 跳过无 Command Line Tools 时的 /usr/bin/python3 占位（会弹安装提示且无法运行）
+resolve_python() {
+  local _p
+  if [ -n "${WB_RAM_PYTHON:-}" ] && "${WB_RAM_PYTHON}" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo "${WB_RAM_PYTHON}"; return 0
+  fi
+  for _p in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+            /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+            "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] || continue
+    "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1 \
+      && { echo "$_p"; return 0; }
+  done
+  if [ -x /usr/bin/python3 ] && { [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] \
+       || /usr/bin/xcode-select -p >/dev/null 2>&1; } \
+     && /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo /usr/bin/python3; return 0
+  fi
+  command -v python3 2>/dev/null || echo /usr/bin/python3
+}
+PY="$(resolve_python)"
+export WB_RAM_MNT="${WB_RAM_MNT:-/Volumes/${WB_RAM_VOLUME_NAME:-ChromeRAMCache}}"
+export WB_RAM_VOLUME_NAME="${WB_RAM_VOLUME_NAME:-ChromeRAMCache}"
+
 WB="$REPO/Engine/.ram_writeback.py"
 APPS="$REPO/Engine/.ram_apps.py"
 SOCIAL="$REPO/Engine/.ram_social.py"
@@ -97,7 +122,7 @@ cmd_ext() {
   # 确保本机指标服务在运行（HTTP 127.0.0.1:18923）
   local hud="$REPO/Engine/.ram_hud.py"
   if ! curl -s --max-time 2 http://127.0.0.1:18923/metrics >/dev/null 2>&1; then
-    /usr/bin/python3 -B "$hud" --daemon >/dev/null 2>&1 &
+    "$PY" -B "$hud" --daemon >/dev/null 2>&1 &
     disown 2>/dev/null || true
     sleep 1
   fi
@@ -105,7 +130,7 @@ cmd_ext() {
   # Chrome 未运行时直接写入 pinned_extensions，确保加载后固定到工具栏
   local pin_msg=""
   if ! pgrep -x "Google Chrome" >/dev/null 2>&1; then
-    pin_msg="$(/usr/bin/python3 -B - "$ext_id" <<'PY'
+    pin_msg="$("$PY" -B - "$ext_id" <<'PY'
 import json, os, sys
 p = os.path.expanduser("~/Library/Application Support/Google/Chrome/Default/Preferences")
 ext_id = sys.argv[1]
@@ -158,8 +183,8 @@ EOF
 cmd_agent_hud() {
   local agent="$HOME/Library/LaunchAgents/local.wb.ram-hud.plist"
   mkdir -p "$HOME/Library/LaunchAgents" "$RAM_HOME/logs"
-  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" \
-    "$REPO/Scripts/local.wb.ram-hud.plist" > "$agent"
+  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__PY__|$PY|g" \
+    "$REPO/LaunchAgents/local.wb.ram-hud.plist" > "$agent"
   launchctl unload "$agent" 2>/dev/null || true
   launchctl load "$agent" 2>/dev/null || true
   if launchctl print "gui/$(id -u)/local.wb.ram-hud" >/dev/null 2>&1; then
@@ -203,9 +228,9 @@ cmd_agent_writeback() {
   local expect=4 loaded=0 name u
   u="$(id -u)"
   for name in local.wb.ram-writeback local.wb.ram-shutdown-guard local.wb.ram-apps local.wb.social-ram; do
-    [ -f "$REPO/Scripts/$name.plist" ] || continue
-    sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" \
-      "$REPO/Scripts/$name.plist" > "$agent_dir/$name.plist"
+    [ -f "$REPO/LaunchAgents/$name.plist" ] || continue
+    sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__PY__|$PY|g" \
+      "$REPO/LaunchAgents/$name.plist" > "$agent_dir/$name.plist"
     launchctl bootout "gui/$u/$name" 2>/dev/null || true
     if launchctl bootstrap "gui/$u" "$agent_dir/$name.plist" 2>/dev/null; then
       loaded=$((loaded + 1))
@@ -224,7 +249,7 @@ cmd_agent_writeback() {
     echo "当前环境无法完整加载 LaunchAgent（${loaded}/${expect}，沙箱限制），已保留配置；请从 Finder 双击本文件。"
   fi
   "$ENGINE" ensure >/dev/null 2>&1 || true
-  /usr/bin/python3 -B "$WB" --status
+  "$PY" -B "$WB" --status
 }
 
 # 开机自动挂载内存盘 + 多应用回写守护保活
@@ -234,9 +259,9 @@ cmd_agent_apps() {
   local expect=2 loaded=0 name u
   u="$(id -u)"
   for name in local.wb.chrome-ram-disk local.wb.ram-apps; do
-    [ -f "$REPO/Scripts/$name.plist" ] || continue
-    sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" \
-      "$REPO/Scripts/$name.plist" > "$agent_dir/$name.plist"
+    [ -f "$REPO/LaunchAgents/$name.plist" ] || continue
+    sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__PY__|$PY|g" \
+      "$REPO/LaunchAgents/$name.plist" > "$agent_dir/$name.plist"
     launchctl bootout "gui/$u/$name" 2>/dev/null || true
     if launchctl bootstrap "gui/$u" "$agent_dir/$name.plist" 2>/dev/null; then
       loaded=$((loaded + 1))
@@ -254,9 +279,9 @@ cmd_agent_apps() {
 cmd_agent_social() {
   local agent_dir="$HOME/Library/LaunchAgents" name="local.wb.social-ram"
   mkdir -p "$agent_dir" "$RAM_HOME/logs"
-  [ -f "$REPO/Scripts/$name.plist" ] || return 0
-  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" \
-    "$REPO/Scripts/$name.plist" > "$agent_dir/$name.plist"
+  [ -f "$REPO/LaunchAgents/$name.plist" ] || return 0
+  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__PY__|$PY|g" \
+    "$REPO/LaunchAgents/$name.plist" > "$agent_dir/$name.plist"
   local u; u="$(id -u)"
   launchctl bootout "gui/$u/$name" 2>/dev/null || true
   if launchctl bootstrap "gui/$u" "$agent_dir/$name.plist" 2>/dev/null; then
@@ -271,8 +296,8 @@ cmd_agent_social() {
 cmd_agent_trace() {
   local agent="$HOME/Library/LaunchAgents/local.wb.ram-write-trace.plist" u
   mkdir -p "$HOME/Library/LaunchAgents"
-  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" \
-    "$REPO/Scripts/local.wb.ram-write-trace.plist" > "$agent"
+  sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__PY__|$PY|g" \
+    "$REPO/LaunchAgents/local.wb.ram-write-trace.plist" > "$agent"
   u="$(id -u)"
   launchctl bootout "gui/$u/local.wb.ram-write-trace" 2>/dev/null || true
   launchctl bootstrap "gui/$u" "$agent" 2>/dev/null || launchctl load "$agent" 2>/dev/null || true
@@ -300,14 +325,14 @@ cmd_social() {
   local op="${1:-plan}"; shift || true
   [ -x "$SOCIAL" ] || { echo "缺少社交缓存引擎: $SOCIAL" >&2; exit 1; }
   case "$op" in
-    plan|status) exec /usr/bin/python3 -B "$SOCIAL" --plan ;;
-    migrate)     exec /usr/bin/python3 -B "$SOCIAL" --migrate "$@" ;;
-    rollback)    exec /usr/bin/python3 -B "$SOCIAL" --rollback "$@" ;;
-    flush)       exec /usr/bin/python3 -B "$SOCIAL" --flush "$@" ;;
-    clean)       exec /usr/bin/python3 -B "$SOCIAL" --clean "$@" ;;
-    clean-media) exec /usr/bin/python3 -B "$SOCIAL" --clean-media "$@" ;;
-    daily-clean) exec /usr/bin/python3 -B "$SOCIAL" --daily-clean "$@" ;;
-    rebalance)   exec /usr/bin/python3 -B "$SOCIAL" --rebalance "$@" ;;
+    plan|status) exec "$PY" -B "$SOCIAL" --plan ;;
+    migrate)     exec "$PY" -B "$SOCIAL" --migrate "$@" ;;
+    rollback)    exec "$PY" -B "$SOCIAL" --rollback "$@" ;;
+    flush)       exec "$PY" -B "$SOCIAL" --flush "$@" ;;
+    clean)       exec "$PY" -B "$SOCIAL" --clean "$@" ;;
+    clean-media) exec "$PY" -B "$SOCIAL" --clean-media "$@" ;;
+    daily-clean) exec "$PY" -B "$SOCIAL" --daily-clean "$@" ;;
+    rebalance)   exec "$PY" -B "$SOCIAL" --rebalance "$@" ;;
     *) echo "未知 social 子命令: ${op}（可选 plan|migrate|rollback|flush|clean|clean-media|daily-clean|rebalance）" >&2; usage; exit 2 ;;
   esac
 }
@@ -316,9 +341,9 @@ cmd_projects() {
   local op="${1:-list}"; shift || true
   [ -x "$PROJECTS" ] || { echo "缺少项目分区模块: $PROJECTS" >&2; exit 1; }
   case "$op" in
-    list|status) exec /usr/bin/python3 -B "$PROJECTS" --list ;;
-    json)        exec /usr/bin/python3 -B "$PROJECTS" --projects ;;
-    open)        exec /usr/bin/python3 -B "$PROJECTS" --open "${1:-}" ;;
+    list|status) exec "$PY" -B "$PROJECTS" --list ;;
+    json)        exec "$PY" -B "$PROJECTS" --projects ;;
+    open)        exec "$PY" -B "$PROJECTS" --open "${1:-}" ;;
     *) echo "未知 projects 子命令: ${op}（可选 list|json|open <id>）" >&2; exit 2 ;;
   esac
 }
@@ -327,9 +352,9 @@ cmd_io() {
   local op="${1:-show}"; shift || true
   [ -x "$IO" ] || { echo "缺少读写统计模块: $IO" >&2; exit 1; }
   case "$op" in
-    show|status) exec /usr/bin/python3 -B "$IO" --show "$@" ;;
-    tick)        exec /usr/bin/python3 -B "$IO" --tick ;;
-    reset)       exec /usr/bin/python3 -B "$IO" --reset ;;
+    show|status) exec "$PY" -B "$IO" --show "$@" ;;
+    tick)        exec "$PY" -B "$IO" --tick ;;
+    reset)       exec "$PY" -B "$IO" --reset ;;
     *) echo "未知 io 子命令: ${op}（可选 show [--days N]|tick|reset）" >&2; exit 2 ;;
   esac
 }
@@ -338,13 +363,13 @@ cmd_apps() {
   local op="${1:-plan}"; shift || true
   [ -x "$APPS" ] || { echo "缺少多应用纳管引擎: $APPS" >&2; exit 1; }
   case "$op" in
-    plan)    exec /usr/bin/python3 -B "$APPS" --plan ;;
-    migrate) "$ENGINE" ensure >/dev/null 2>&1 || true; exec /usr/bin/python3 -B "$APPS" --migrate "$@" ;;
-    rollback) exec /usr/bin/python3 -B "$APPS" --rollback "$@" ;;
-    restore-sensitive) exec /usr/bin/python3 -B "$APPS" --restore-sensitive "$@" ;;
-    flush)   exec /usr/bin/python3 -B "$APPS" --flush "$@" ;;
-    clean)   exec /usr/bin/python3 -B "$APPS" --clean "$@" ;;
-    env)     exec /usr/bin/python3 -B "$APPS" --env ;;
+    plan)    exec "$PY" -B "$APPS" --plan ;;
+    migrate) "$ENGINE" ensure >/dev/null 2>&1 || true; exec "$PY" -B "$APPS" --migrate "$@" ;;
+    rollback) exec "$PY" -B "$APPS" --rollback "$@" ;;
+    restore-sensitive) exec "$PY" -B "$APPS" --restore-sensitive "$@" ;;
+    flush)   exec "$PY" -B "$APPS" --flush "$@" ;;
+    clean)   exec "$PY" -B "$APPS" --clean "$@" ;;
+    env)     exec "$PY" -B "$APPS" --env ;;
     *) echo "未知 apps 子命令: ${op}（可选 plan|migrate|rollback|restore-sensitive|flush|clean|env）" >&2; usage; exit 2 ;;
   esac
 }
@@ -354,11 +379,11 @@ cmd_cleanup() {
   case "$op" in
     migrate)
       "$ENGINE" ensure >/dev/null 2>&1 || true
-      exec /usr/bin/python3 -B "$WB" --migrate ;;
+      exec "$PY" -B "$WB" --migrate ;;
     rollback)
-      exec /usr/bin/python3 -B "$WB" --rollback ;;
+      exec "$PY" -B "$WB" --rollback ;;
     status)
-      exec /usr/bin/python3 -B "$WB" --status ;;
+      exec "$PY" -B "$WB" --status ;;
     *) echo "未知 cleanup 子命令: ${op}（可选 migrate|rollback|status）" >&2; usage; exit 2 ;;
   esac
 }
@@ -367,10 +392,10 @@ cmd_learn() {
   local op="${1:-status}"; shift || true
   [ -x "$LEARN" ] || { echo "缺少自学习引擎: $LEARN" >&2; exit 1; }
   case "$op" in
-    status|backoff|rebalance|quota) exec /usr/bin/python3 -B "$LEARN" "--$op" ;;
-    run)            exec /usr/bin/python3 -B "$LEARN" --run ;;
-    plan)           exec /usr/bin/python3 -B "$LEARN" --plan ;;
-    reset)          exec /usr/bin/python3 -B "$LEARN" --reset ;;
+    status|backoff|rebalance|quota) exec "$PY" -B "$LEARN" "--$op" ;;
+    run)            exec "$PY" -B "$LEARN" --run ;;
+    plan)           exec "$PY" -B "$LEARN" --plan ;;
+    reset)          exec "$PY" -B "$LEARN" --reset ;;
     *) echo "未知 learn 子命令: ${op}（可选 status|plan|run|backoff|rebalance|quota|reset）" >&2; usage; exit 2 ;;
   esac
 }
@@ -384,14 +409,14 @@ cmd_ui() {
   local u; u="$(id -u)"
   case "$op" in
     build)
-      if [ -x "$bin" ]; then echo "已存在主 App: $bin"; return 0; fi
       mkdir -p "$app/Contents/MacOS"
       cp "$REPO/Sources/App/Info.plist" "$app/Contents/Info.plist"
+      mkdir -p "$app/Contents/Resources"
+      cp "$REPO/Resources/daemon_manifest.json" "$app/Contents/Resources/daemon_manifest.json"
       if command -v swiftc >/dev/null 2>&1; then
         local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/wb-ram-ui.XXXXXX")"
         if swiftc -O -framework Cocoa -framework SwiftUI \
-          "$REPO/Sources/App/main.swift" "$REPO/Sources/App/AppDelegate.swift" \
-          "$REPO/Sources/App/RamMonitorCore.swift" "$REPO/Sources/Views/ContentView.swift" \
+          "$REPO"/Sources/App/*.swift "$REPO"/Sources/Views/*.swift \
           -o "$tmp/RAMCacheManager" >/dev/null 2>&1; then
           cp "$tmp/RAMCacheManager" "$bin"
           chmod +x "$bin"
@@ -410,17 +435,70 @@ cmd_ui() {
     install)
       [ -x "$bin" ] || cmd_ui build
       mkdir -p "$HOME/Library/LaunchAgents" "$RAM_HOME/logs"
-      sed -e "s|__APP__|$app|g" -e "s|__HOME__|$HOME|g" "$tpl" > "$agent"
+      # 安装到 /Applications（无权限则 ~/Applications），并把守护/自启都指向已安装副本
+      local inst
+      if [ -w /Applications ]; then inst="/Applications/RAMCacheManager.app"; else inst="$HOME/Applications/RAMCacheManager.app"; fi
+      mkdir -p "$(dirname "$inst")"
+      rm -rf "$inst"
+      cp -R "$app" "$inst" || { echo "错误：复制 App 到 $inst 失败" >&2; return 1; }
+      xattr -dr com.apple.quarantine "$inst" 2>/dev/null || true
+      codesign --force --deep --sign - "$inst" >/dev/null 2>&1 || true
+      sed -e "s|__APP__|$inst|g" -e "s|__HOME__|$HOME|g" "$tpl" > "$agent"
       launchctl bootout "gui/$u/local.wb.ram-monitor" 2>/dev/null || true
       pkill -x RAMCacheManager 2>/dev/null || true
       if launchctl bootstrap "gui/$u" "$agent" 2>/dev/null; then
-        echo "已安装并启动主 App：$agent"
+        echo "已安装并启动主 App：${inst}（自启：${agent}）"
       else
         launchctl unload "$agent" 2>/dev/null || true
         launchctl load "$agent" 2>/dev/null || true
         sleep 1
-        pgrep -x RAMCacheManager >/dev/null 2>&1 || open -g "$app" 2>/dev/null || true
-        echo "已保留监控配置（沙箱限制时请从 Finder 双击 RAMCacheManager.app）"
+        pgrep -x RAMCacheManager >/dev/null 2>&1 || open -g "$inst" 2>/dev/null || true
+        echo "已安装到 ${inst}（LaunchAgent 受沙箱限制时请从 Finder/启动台双击 RAMCacheManager）"
+      fi
+      # 注册自动更新 LaunchAgent：每 6 小时检查远端，有新提交则拉取、重建并替换已安装 App
+      local utpl="$REPO/LaunchAgents/local.wb.ram-autoupdate.plist"
+      local uagent="$HOME/Library/LaunchAgents/local.wb.ram-autoupdate.plist"
+      if [ -f "$utpl" ]; then
+        sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" "$utpl" > "$uagent"
+        launchctl bootout "gui/$u/local.wb.ram-autoupdate" 2>/dev/null || true
+        launchctl bootstrap "gui/$u" "$uagent" 2>/dev/null || launchctl load "$uagent" 2>/dev/null || true
+        echo "已启用自动更新：每 6 小时检查远端更新（日志：$RAM_HOME/logs/autoupdate.log）"
+      fi
+      ;;
+    autoupdate)
+      # 自动更新：仅当远端有新提交时拉取、重建并替换已安装 App，失败保留现有版本
+      local inst log rc
+      log="$RAM_HOME/logs/autoupdate.log"
+      if [ -w /Applications ]; then inst="/Applications/RAMCacheManager.app"; else inst="$HOME/Applications/RAMCacheManager.app"; fi
+      mkdir -p "$RAM_HOME/logs"
+      cd "$REPO" || return 1
+      git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "$(date '+%F %T') 非 git 仓库，跳过自动更新"; return 0; }
+      local old new
+      old="$(git rev-parse HEAD 2>/dev/null || true)"
+      # 支持通过 WB_RAM_GIT_PROXY 指定 GitHub 代理（例如 socks5h://127.0.0.1:12348）
+      rc=0
+      git fetch --quiet origin 2>/dev/null || {
+        if [ -n "${WB_RAM_GIT_PROXY:-}" ]; then
+          git -c http.proxy="$WB_RAM_GIT_PROXY" fetch --quiet origin 2>/dev/null || rc=1
+        else
+          rc=1
+        fi
+      }
+      if [ "$rc" -ne 0 ]; then echo "$(date '+%F %T') 检查更新失败（网络不可用或代理未配置），保留当前版本"; return 0; fi
+      new="$(git rev-parse origin/HEAD 2>/dev/null || git rev-parse origin/main 2>/dev/null || git rev-parse origin/master 2>/dev/null || true)"
+      if [ -z "$new" ] || [ "$new" = "$old" ]; then echo "$(date '+%F %T') 已是最新版本（${old:0:8}）"; return 0; fi
+      if ! git merge --ff-only "$new" >/dev/null 2>&1; then echo "$(date '+%F %T') 本地有未提交改动或分叉，跳过自动更新"; return 0; fi
+      if cmd_ui build >/dev/null 2>&1 && [ -x "$bin" ]; then
+        mkdir -p "$(dirname "$inst")"
+        rm -rf "$inst.new" && cp -R "$app" "$inst.new" && rm -rf "$inst" && mv "$inst.new" "$inst"
+        xattr -dr com.apple.quarantine "$inst" 2>/dev/null || true
+        codesign --force --deep --sign - "$inst" >/dev/null 2>&1 || true
+        launchctl kickstart -k "gui/$u/local.wb.ram-monitor" 2>/dev/null || { pkill -x RAMCacheManager 2>/dev/null || true; open -g "$inst" 2>/dev/null || true; }
+        echo "$(date '+%F %T') 已自动更新 ${old:0:8} -> ${new:0:8} 并重启 $inst"
+      else
+        echo "$(date '+%F %T') 新版本构建失败，保留旧版本（${old:0:8}）"
+        git reset --hard "$old" >/dev/null 2>&1 || true
+        return 1
       fi
       ;;
     start)
@@ -439,7 +517,7 @@ cmd_ui() {
       pgrep -fl RAMCacheManager || echo "RAMCacheManager 主 App 未运行"
       ;;
     *)
-      echo "未知 ui 子命令: ${op}（可选 build|install|start|stop|status）" >&2
+      echo "未知 ui 子命令: ${op}（可选 build|install|autoupdate|start|stop|status）" >&2
       usage; exit 2
       ;;
   esac
@@ -458,7 +536,7 @@ cmd_nettop() {
   fi
 
   for pid in $pids; do
-    cmd="$(/usr/bin/python3 -B - "$pid" <<'PY' 2>/dev/null || true
+    cmd="$("$PY" -B - "$pid" <<'PY' 2>/dev/null || true
 import ctypes, ctypes.util, sys
 pid = int(sys.argv[1])
 libc = ctypes.CDLL(ctypes.util.find_library('c'))
@@ -507,7 +585,7 @@ case "${1:-help}" in
   learn)                shift; cmd_learn "$@" ;;
   projects)             shift; cmd_projects "$@" ;;
   io)                   shift; cmd_io "$@" ;;
-  blocks)               shift; exec /usr/bin/python3 -B "$BLOCKS" "$@" ;;
+  blocks)               shift; exec "$PY" -B "$BLOCKS" "$@" ;;
   ui)                   shift; cmd_ui "$@" ;;
   nettop)               shift; cmd_nettop "$@" ;;
   help|-h|--help)       usage ;;

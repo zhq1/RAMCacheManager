@@ -164,6 +164,8 @@ def _project_sort_key(p):
         return (2, _app_family(pid, title), title)
     if group == "编译缓存":
         return (3, 0, title)
+    if group == "CleanUp 软件":
+        return (5, 0, title)
     return (4, 0, title)
 
 
@@ -280,7 +282,7 @@ def projects(include_io=True):
     if os.path.isdir(cup) and not os.path.islink(cup):
         files, size = _walk(cup)
         if files > 0:
-            out.append(_project("cleanup", "CleanUp 缓存", "系统缓存", "cache",
+            out.append(_project("cleanup", "CleanUp 缓存", "CleanUp 软件", "cache",
                                 cup, _mib(size), 0, files))
 
     # 排序：同类型相邻（QQ 挨着 QQ、微信挨着微信、Chrome 各分身相邻、

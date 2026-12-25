@@ -1,6 +1,6 @@
-# RAMCacheManager · 个人二改独立版
+# RAMCacheManager · 个人二改独立版（2.2.0）
 
-将内存盘能力从「WorkBuddy 多账户自动登录 / 浏览器链接拦截」中完全剥离，形成独立运行的 macOS 菜单栏软件。
+面向 macOS 的**低真实磁盘写入 + 系统内存动态化 + 独显显存协同**管理软件：把可再生的应用缓存、社交缓存与低重要性日志迁入内存盘与独显显存，最大化减少物理 SSD 写入，同时保护会话、凭据、数据库与聊天记录等用户关键数据。
 
 ## 上游署名与许可
 
@@ -10,52 +10,77 @@
 - 上游原始文档：`UPSTREAM_README.md`、`UPSTREAM_README_CN.md`
 - 个人二改：**zhq1**，Copyright (c) 2026 zhq1
 
-## 二改定位
+## 核心设计原则
 
-| 维度 | 上游基座 | 本独立版 |
-|---|---|---|
-| 定位 | 开发者构建缓存（npm/Cargo/Go） | 全应用写入降 SSD + 社交缓存/日志生命周期管理 |
-| 卷 | 单卷 `/Volumes/RAMCache`，HFS+ 桌面可见 | 共享卷 + 5 个社交独立卷，按设备号 nobrowse/detach，无桌面孤儿图标 |
-| 缓存 | 9 个预设，`.backup` 备份 | 微信/QQ 图片、视频、朋友圈、公众号、QQ 空间、Chrome 双树软链、编译/系统缓存；超限直删原缓存 |
-| 生命周期 | 重启清空 | 日志 1h / 缓存 24h / 磁盘兜底 1 天 TTL；仅关机或手动回写 media |
-| 指标 | 容量 + 已链数 | 物理盘 `ioreg` 内核累计读写、自适应速率、跨同日重启续接、EMA 平滑不闪 0 |
-| 界面 | 独立 SwiftUI 窗口 | 桌面可拖动可缩放空间控件 + 设置页开关「显示桌面空间」+「重启面板」；合并进 SwiftUI 主 App |
-| 解耦 | 不涉及账户 | 无账户登录、无默认浏览器拦截、无 Chrome 启动器；状态根目录独立 |
+1. **真实口径优先**：UI 主数字来自内核 `ioreg IOBlockStorageDriver` 的真实物理盘/内存盘块设备字节差分（排除 ram:// 虚拟盘，兼容中英文系统）；进程 `rusage` 逻辑写只作为「分软件活跃度/排名」参考，明确标注不冒充真实磁盘写。
+2. **按当天统计**：显存仪表、内核读写累计、分软件归属、每日自动分析、调试日志都以本地日期为界；同一天重启保留、跨天自动归零。
+3. **数据安全红线**：会话主体（如 `~/.workbuddy/projects`）、登录态/密钥/凭据/数据库、聊天记录、Cookie、头像与用户文档永不迁移、永不自动清理；日志轮转排除 `conversations/sessions/projects/workspace/auth/storage/...` 等保护段。
+4. **低资源占用**：指标按 `MetricsState` / `SettingsState` / `CacheState` 三个独立发布源拆分；2s 内核刷新带死区发布；后台 helper 单次 `--ui-snapshot` 聚合；自产日志 3 天/16 MiB 上限与临时文件每小时自动清理。
+5. **任意电脑可移植**：Python 解释器动态解析（`WB_RAM_PYTHON` > Homebrew/`/usr/local`/framework > 存在 CommandLineTools 时才用 `/usr/bin/python3`）；挂载点/状态目录均可通过 `WB_RAM_MNT`、`WB_RAM_VOLUME_NAME`、`WB_RAM_HOME` 覆盖；关机守卫为 x86_64+arm64 通用二进制。
 
-## 功能清单
+## 功能总览
 
-1. 共享内存盘动态右调：`Scripts/chrome_ram_disk.sh` 按实时占用/峰值/可用内存与余量目标调档，扩容立即执行、收缩迟滞防抖，运行中跳过切盘并记录 `pending_resize`，退出边沿换链。
-2. 社交卷与自愈：`Engine/.ram_social.py` 管理 5 个社交卷（`plan_targets` / `@appdata/` 映射 / `_ensure_cache_dirs` 断链自愈 / `rebalance` 只比 media 字节），空盘起步、直删原目录、不写 backing。
-3. 多应用纳管与学习：`Engine/.ram_apps.py`、`Engine/.ram_learn.py`、`Engine/.ram_projects.py`、`Engine/.ram_blocks.py` 逐目标纳管可再生物理写入，Cookie/登录态/数据库/头像/聊天记录永不迁移。
-4. Chrome 缓存：Application Support 侧与 `~/Library/Caches/Google/Chrome/Default` 双树软链；HUD/apps 退出边沿兜底 `ensure`；Chrome 扩展 1.3.1 读取 `127.0.0.1:18923/metrics`。
-5. 指标与清理：`Engine/.ram_io.py` 物理盘内核口径与跨重启续接；`Engine/.ram_ui_data.py` 分组输出 26 项 / 约 186 MiB 可清理项，逐项点击直删并同步清理 backing。
-6. 桌面空间控件合并进 SwiftUI 主 App：`Sources/App/RamMonitorCore.swift`（桌面面板、可拖动可缩放、同一指标源）+ `Sources/App/AppDelegate.swift`（菜单栏 + 主窗口 + 面板开关）+ `Sources/Views/ContentView.swift`（「状态」/「设置」页，设置页可开关「显示桌面空间」）。面板提供「清理全部缓存」按钮（带确认）与逐项点击直接删除，Cookie/登录态/数据库/头像与聊天记录永不列出。
-7. 对照同类方案：`mount_tmpfs`（Linux tmpfs）、`SoftPerfect RAM Disk`、`TmpDisk`；本项目的动态右调与 `rebalance` 面向 macOS 应用缓存写入特征，保留磁盘兜底与关机回写。
+### 1. 内存盘与动态容量
+- 共享卷（`/Volumes/ChromeRAMCache`，默认 1280 MiB，可 1–16 GiB 手动档位）动态右调：按占用、峰值、可用内存和退避预算调档；扩容即时执行，缩容迟滞防抖。
+- 高频可变日志**独立卷** `WBVolatileLogs`（默认 192 MiB，挂载到 `$RAM_HOME/WBVolatileLogs`，无需 `/Volumes` 写权限或 sudo）：`user_auto_*` 日志从共享卷迁出并原子切换软链，使日志轮转与共享卷缩容**完全不依赖 Chrome 退出**。
+- 社交独立卷（微信多账户 / QQ）按设备号 `nobrowse`，按实际挂载容量计算高水位（修复了配置上限与真实卷容量不一致导致清理永不触发的缺陷）。
+- 块分区智能调度（`Engine/.ram_blocks.py`）：`hdiutil` 设备号动态解析，不硬编码 `disk1`。
+
+### 2. 显存加速与独显冷日志分层（默认开启）
+- **默认开启**「启用显存加速」与「显存优先」；双显卡 Mac 优先选择独立 GPU（非统一内存、非低功耗）缓冲；Metal 不可用时跳过分配且**不清空用户偏好**。
+- 有界 Metal 热缓存（`VramAccelerator.swift`）：上限 `min(显存工作集 25%, 512 MiB)`，单条默认 4 MiB，FNV-1a 校验，按需扩容、关闭即释放；零真实硬盘读写。
+- 缓存本程序可再生热索引（链接清单、项目分区、读写仪表、智能目录），并在 helper 短暂失效时从显存读回；每日累计读写按当天统计，跨重启保留、跨天归零，可「重置今日仪表」。
+- **显存冷日志分层（`VramLogTier.swift`）**：把本程序管理的、30 分钟以上未改动的低重要性 `.log/.old.log` 用 LZFSE 压缩迁入独显显存，从内存盘删除原文件以释放系统内存；上限 32 MiB，本次开机内可一键回读，重启随显存缓存自动丢弃；会话/凭据/数据库/活跃日志永不归档。
+- 技术边界：macOS 无用户态显存文件系统，系统统一日志（`logd`）和其它应用自行写入的日志无法由第三方进程安全重定向；Apple Silicon 统一内存迁往显存也不省内存。CPU 读写显存经总线，实测小文件 Metal 往返 0.5–1 ms，故不把浏览器缓存或活跃日志塞进显存。
+
+### 3. GPU 图像加速（默认开启）
+- 「GPU 图像加速」开关启用 CoreAnimation/Metal 层异步合成（`drawsAsynchronously`）、高 DPI `contentsScale` 与桌面卡片阴影；关闭后改用轻量合成并移除阴影，适合 GPU 紧张场景，立即生效。
+- 2s 内核刷新仅当累计变化 ≥0.05 MiB 或速率变化 ≥0.02 MiB/s 才发布，避免浮点抖动触发整棵 SwiftUI 树重绘。
+
+### 4. 全系统单位自动升级
+- 所有容量、读写量、速率统一 1024 进制自动升级：`B / KiB / MiB / GiB / TiB` 与 `B/s / KB/s / MB/s / GB/s / TB/s`；桌面卡片紧凑格式 `M / G / T`（如 `10237.5M → 10.0G`、`135/128M`）。Swift 与 Python 规则一致。
+
+### 5. 读写计量、在线速率与兜底
+- 状态页「读写」区分三类**真实块设备口径**：全机真实物理盘、全部内存卷、本系统内存盘⇄真实盘搬运，均显示今日累计 + 实时速率。
+- 「分软件实时」行显示在线进程逻辑读写速率（10s 轮询，零额外写盘）；`.ram_proc_io.py --live` 在无内存基线时继承当日持久快照，程序重启后立刻给出真实窗口平均速率。
+- 程序关闭期间已退出进程无法由 `rusage` 归属：采样间隔 ≥600s 时以内核 `ioreg` 物理盘差分写入 `offline_unattributed` 作为**物理写兜底参考**，并输出 `gap_sec`/`coverage`，绝不伪造分软件归属。
+
+### 6. 智能分析、目录细分与隐私搜索
+- 每日自动统计：**00:00–01:00** 固定窗口优先；夜间关机/错过时改为全天「HID 空闲 ≥600s + load1 ≤max(0.6, 0.3×核数)」补执行；`smart_auto_state.json` 限制**每天最多自动 1 次**，手动「立即分析」不占配额且全程显示进度。
+- WorkBuddy / Claude / Cursor / Codex / Trae / Gemini 等 AI 目录按 protect / session / log / cache / runtime / media / db 细分；凭据与数据库拒绝，会话只写回不自动清理不推荐，日志与缓存可轮转，运行时读多写少；非 AI 混合目录自动生成「子目录细分建议」。
+- 「用途智能解析」（`Engine/.ram_purpose_intel.py`）：本地知识库与分类启发式优先（置信度 ≥0.85 不联网）；不确定时构造**匿名查询词**（仅应用名 + 中性目录语义 + 「是存放什么文件的？可以删除吗？会影响用户重要数据吗？」），断言禁止 HOME/用户名/绝对路径/UUID/hash；百度 / Bing / DuckDuckGo 三引擎降级、3s 超时、匿名查询词缓存 7 天，输出用途、可删性、风险与置信度。
+
+### 7. 调试采集与残留清理
+- 设置页「调试」卡片：`调试-系统重启`、`调试-关闭内存盘`，**默认关闭**，**不会自动重启系统**。打开后只留一个轻量采集进程（10s/次、1h 硬超时自动释放）；「关闭内存盘」模式先回写并卸载共享卷、停止其余守护只留采集；用户自行重启电脑或重启/关闭程序后停止采集并分析，生成当天追加报告，调试日志仅保留当天。
+- 自产残留兜底（`Engine/.ram_self_clean.py`）：每小时检查，仅清理 `$RAM_HOME/logs`、`日志`、`调试日志` 中超过 3 天的普通日志、超过 1 天的 `.lock`、临时文件与 `Engine/__pycache__/*.pyc`，单目录上限 16 MiB；保护今日统计与交割状态文件；**绝不触碰用户数据**。
 
 ## 目录结构
 
 ```
 RAMCacheManager/
-├─ Sources/                  # SwiftUI 主 App（桌面控件已合并）
-│  ├─ App/{main,AppDelegate,RamMonitorCore}.swift
+├─ Sources/
+│  ├─ App/{main,AppDelegate,RamMonitorCore,DaemonSupervisor,AppAppearance,VramAccelerator,VramLogTier}.swift
 │  └─ Views/ContentView.swift
-├─ Engine/                   # Python 引擎与 .test_*.py 回归套件
-├─ Scripts/                  # 内存盘.command / chrome_ram_disk.sh / 安装.command / 桌面控件源码 / Chrome 扩展
-├─ LaunchAgents/             # 8 个 launchd 模板（安装时替换 __REPO__/__HOME__/__APP__）
-├─ Resources/                # 上游 AppIcon 资源
+├─ Engine/                   # Python 引擎与 .test_*.py 回归套件（含 .ram_settings.py 配置中心）
+├─ Scripts/                  # 内存盘.command / chrome_ram_disk.sh / 安装.command / 关机守卫 / Chrome 扩展
+├─ LaunchAgents/             # 主程序保活与守护模板（__PY__ 解释器占位）
+├─ Resources/                # AppIcon 资源 + daemon_manifest.json 守护清单
 ├─ LICENSE / UPSTREAM_*.md   # 上游许可与原始文档
 └─ .github/workflows/        # CI 构建与 DMG 发布
 ```
 
 ## 安装与使用
 
-1. `bash Scripts/安装.command`：构建 `RAMCacheManager.app`、写入 `~/Library/Application Support/RAMCacheManager/install_root`、安装 8 个 LaunchAgent、启动主 App。
-2. 主 App 设置页开关「显示桌面空间」控制桌面控件显示/隐藏；菜单栏 `D` 快捷键同样可切换；「重启面板」一键恢复。
-3. 命令行入口：`Scripts/内存盘.command`（`status|plan|ensure|clear|port|agent|ext|cleanup|apps|social|learn|ui|nettop`）。
-4. 环境变量：`WB_RAM_HOME`（默认 `~/Library/Application Support/RAMCacheManager`）覆盖全部状态/日志/归档路径；`WB_RAM_REPO` 覆盖引擎定位。
-5. 同机若仍运行旧账户登录项目的 `local.wb.*` 守护，须先停用，避免两套守护同时操作同一内存盘。
+1. `bash Scripts/安装.command`：通用二进制构建 `RAMCacheManager.app`、写入 `install_root`、停用旧独立守护（改名备份不删除）、仅安装主程序 LaunchAgent、启动主 App；7 个子守护由主程序统一托管。
+2. 主 App 设置页开关「显示桌面空间」控制桌面控件显示/隐藏；菜单栏 `D` 快捷键同样可切换；「重启面板」一键恢复。桌面空间面板**可拖动、可缩放**，点击临时置顶、空闲约 8 秒回落；状态页提供「清理全部缓存」按钮。
+3. 命令行入口：`Scripts/内存盘.command`（`status|plan|ensure|trim|volatile-switch|clear|port|agent|ext|cleanup|apps|social|learn|ui|nettop`）；`social rebalance` / `learn rebalance` 只读评估各卷目标容量与可回收物理内存。
+4. 技术选型说明：macOS 无原生 `mount_tmpfs` 等价于 Linux tmpfs 的用户态命令；本程序用 `hdiutil` + `diskutil` 挂载 `ram://` 卷，不依赖 `SoftPerfect TmpDisk` 等第三方驱动。
+5. 主要环境变量：`WB_RAM_HOME`（状态/日志/归档根）、`WB_RAM_MNT`、`WB_RAM_VOLUME_NAME`、`WB_RAM_PYTHON`、`WB_RAM_VOLATILE_MNT`、`WB_RAM_VOLATILE_LOG_MAX_MIB`、`WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS`。
+6. 同机若仍运行旧账户登录项目的 `local.wb.*` 守护，须先停用，避免两套守护操作同一内存盘。
 
-## 回归与未覆盖
+## 回归验证
 
-- `Engine/.test_*.py` 共 10 套，覆盖引擎契约、编辑器/守护接线、容量决策、社交卷、UI 清理与 SwiftUI 编译自测。
-- 未覆盖：真实重启后跨日续接、launchd 沙箱 bootstrap rc=5 环境下的登录自启、Chrome 重开后 `lsof` 复验、DMG 公证签名。
+- `Engine/.test_ram_ui.py`：169 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、单位升级、GPU 开关、分软件实时、调试采集、隐私搜索、可移植性契约）。
+- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)。
+- `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
+- 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "note": "全部常驻守护统一由主 App 的 DaemonSupervisor 托管；仅用户手动退出才级联停止。",
+  "startup": [
+    {"id": "ensure", "args": ["ensure"]},
+    {"id": "hide-desktop", "args": ["--hide-desktop-volumes"]}
+  ],
+  "daemons": [
+    {"id": "chrome-watch", "label": "Chrome 退出边沿与容量调档", "program": "/bin/bash",
+     "args": ["__REPO__/Scripts/chrome_ram_disk.sh", "watch-loop"], "restart_delay": 2},
+    {"id": "apps", "label": "应用缓存迁移/回写/清理", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_apps.py", "--daemon"], "restart_delay": 2},
+    {"id": "social", "label": "社交内存盘逐账户守护", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_social.py", "--daemon"], "restart_delay": 2},
+    {"id": "writeback", "label": "磁盘延迟回写", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_writeback.py", "--daemon"], "restart_delay": 2},
+    {"id": "shutdown-guard", "label": "关机/睡眠写盘守卫", "program": "__REPO__/Scripts/ram_shutdown_guard",
+     "args": ["__REPO__"], "restart_delay": 2},
+    {"id": "hud", "label": "Chrome 状态 HUD", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_hud.py", "--daemon"], "restart_delay": 3},
+    {"id": "write-trace", "label": "写入追踪", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_write_trace.py", "--interval", "15"], "restart_delay": 3}
+  ],
+  "periodic": [
+    {"id": "ensure-tick", "interval": 300, "args": ["ensure"]},
+    {"id": "boot-restore-tick", "interval": 300, "args": ["--boot-restore"]}
+  ],
+  "shutdown": [
+    {"id": "flush-shutdown", "args": ["--flush-shutdown"]},
+    {"id": "writeback-flush", "args": ["--flush"]}
+  ]
+}

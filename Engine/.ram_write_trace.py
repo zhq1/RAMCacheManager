@@ -64,6 +64,25 @@ def ram_avail_mib():
         return 0
 
 
+def _phys_busy(now=None):
+    """物理盘正在被其它程序大规模读写时，跳过本轮 Chrome profile 目录遍历（自身读取节流）。"""
+    if os.environ.get("WB_RAM_TEST_NO_READ_BUSY") == "1":
+        return False
+    now = time.time() if now is None else float(now)
+    try:
+        with open(os.path.join(RUNTIME, "ram_io_phys_kernel.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        if not d.get("ok"):
+            return False
+        ts = float(d.get("ts", 0) or 0)
+        if ts <= 0 or abs(now - ts) > 30.0:
+            return False
+        return (float(d.get("read_rate_mibps", 0) or 0) >= 16.0
+                or float(d.get("write_rate_mibps", 0) or 0) >= 8.0)
+    except Exception:
+        return False
+
+
 def sources(window, now=None):
     """最近 window 秒 backing 搬运按 source 聚合（MiB）。"""
     now = now if now is not None else time.time()
@@ -148,17 +167,16 @@ def snap(io):
 
 
 def _append_log(line):
+    """追加写而非每 15s 全量重写（减少内存盘/逻辑写入写放大）；仅文件超 320 KiB 时裁剪一次。"""
     try:
         os.makedirs(RUNTIME, exist_ok=True)
-        lines = []
-        if os.path.isfile(LOG):
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        if os.path.getsize(LOG) > 320 * 1024:
             with open(LOG, encoding="utf-8", errors="ignore") as f:
                 lines = f.read().splitlines()
-        lines.append(line)
-        if len(lines) > 400:
-            lines = lines[-250:]
-        with open(LOG, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+            with open(LOG, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines[-250:]) + "\n")
     except OSError:
         pass
 
@@ -187,12 +205,37 @@ def main():
     prev = snap(io)
     prev_dirs = profile_dir_sizes()
     last_ssd = prev["t"]
+    last_smart_day = ""
+    last_smart_try = 0.0
     t_end = prev["t"] + a.seconds if a.seconds > 0 else 0
     print("[%s] trace start: 物理盘/内存盘 15s 采样，Chrome profile 目录 60s 差分；log=%s"
           % (iso, LOG), flush=True)
     try:
         while True:
             time.sleep(max(1.0, a.interval))
+            try:
+                P = importlib.util.spec_from_file_location("wb_proc_io", os.path.join(HERE, ".ram_proc_io.py"))
+                if P:
+                    pm = importlib.util.module_from_spec(P)
+                    P.loader.exec_module(pm)
+                    pm.tick()
+            except Exception:
+                pass
+            try:
+                day = time.strftime("%F", time.localtime())
+                if day != last_smart_day and time.time() - last_smart_try >= 120:
+                    last_smart_try = time.time()
+                    SM = importlib.util.spec_from_file_location(
+                        "wb_smart_update", os.path.join(HERE, ".ram_smart_update.py"))
+                    if SM:
+                        sm = importlib.util.module_from_spec(SM)
+                        SM.loader.exec_module(sm)
+                        res = sm.daily_tick()
+                        # 推迟（非夜间/用户操作中/负载高）不计入当日完成，120s 后重试；仅完成/关闭才标记
+                        if res.get("ok") and not res.get("deferred"):
+                            last_smart_day = day
+            except Exception:
+                pass
             cur = snap(io)
             dt = max(0.5, cur["t"] - prev["t"])
             now = cur["t"]
@@ -230,7 +273,7 @@ def main():
                 "ram_avail_mib": ram_avail_mib(),
                 "mem_avail_mib": mem_avail_mib(),
             }
-            if now - last_ssd >= a.ssd_interval:
+            if now - last_ssd >= a.ssd_interval and not _phys_busy(now):
                 dcur = profile_dir_sizes()
                 rec["ssd_profile_delta_mib"] = dir_delta_mib(prev_dirs, dcur)
                 prev_dirs = dcur

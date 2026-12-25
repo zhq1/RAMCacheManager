@@ -140,9 +140,10 @@ class TestProjects(unittest.TestCase):
             if p["id"] != "social:qq:_other":
                 self.assertTrue(p["openable"], p["id"])
                 self.assertTrue(os.path.isdir(p["path"]), p["id"])
-        # 分组顺序：Chrome -> QQ/微信 -> 应用 -> 编译 -> 系统
+        # 分组顺序：Chrome -> QQ/微信 -> 应用 -> 编译 -> 系统 -> CleanUp 软件（独立）
         groups = [p["group"] for p in ps]
-        order = {"Chrome 身份": 0, "QQ/微信": 1, "应用": 2, "编译缓存": 3, "系统缓存": 4}
+        order = {"Chrome 身份": 0, "QQ/微信": 1, "应用": 2, "编译缓存": 3,
+                 "系统缓存": 4, "CleanUp 软件": 5}
         self.assertEqual(groups, sorted(groups, key=lambda g: order[g]))
 
     def test_p02_open_and_cli(self):
@@ -537,7 +538,8 @@ class TestUiAndWiringContracts(unittest.TestCase):
         for token in ("struct ProjectItem", "struct ProjectRow", "loadProjects()",
                       '"--projects"', "NSWorkspace.shared.open",
                       "func openProject", "项目分区（点击打开）",
-                      "读 %.1fM · 写 %.1fM", "今日读 %.1fM · 写 %.1fM",
+                      'Text("读 \\(fmtCompact(item.readMiB)) · 写 \\(fmtCompact(item.writeMiB))")',
+                      '"今日读 \\(fmtCompact(m.todayReadMiB)) · 写 \\(fmtCompact(m.todayWriteMiB))"',
                       "ResizeGrip", "computeResizedFrame", "SectionCard",
                       "总真实磁盘读写", "此内存盘读写", "此内存盘 ⇄ 真实磁盘读写",
                       "此内存盘往真实磁盘写入", "此内存盘从真实磁盘读回",
@@ -1078,8 +1080,8 @@ class TestBackingIo(unittest.TestCase):
             self.assertGreaterEqual(dd["backing_from_disk_mib"], 1.0)
         finally:
             os.environ.pop("WB_RAM_BACKING_IO_STATE", None)
-        # 15 天后旧日期清理
-        far = nxt + 15 * 86400
+        # 20 天后旧日期清理（相对真实当前日，避免测试绑定运行日期）
+        far = max(nxt, time.time()) + 20 * 86400
         m.record_backing(ram_to_disk=1, now=far)
         hist2 = m.backing_history(days=30, now=far)
         self.assertEqual(len(hist2), 1)
@@ -1399,6 +1401,29 @@ class TestDiskIoParse(unittest.TestCase):
         c = m.physical_kernel_sample(now=tomorrow, raw=raw(15 * 1048576, 7 * 1048576))
         self.assertEqual((c["carry_r"], c["carry_w"]), (0, 0))
         self.assertEqual((c["today_read_mib"], c["today_write_mib"]), (3.0, 2.0))
+
+
+    def test_p16_ram_media_locale_independent(self):
+        """中英文 macOS 的 ram:// 介质名均须从物理盘排除、计入内存盘。"""
+        m = load("wb_test_io_locale", ".ram_io.py")
+        self.assertTrue(m.is_ram_media("Apple 读/写 Media"))
+        self.assertTrue(m.is_ram_media("Apple Read/Write Media"))
+        self.assertFalse(m.is_ram_media("KBG40ZNS128G BG4A KIOXIA Media"))
+        def drv(dev, media, r, w):
+            return ("+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1>\n"
+                    "  |   \"Statistics\" = {\"Bytes (Read)\"=%d,\"Bytes (Write)\"=%d}\n"
+                    "  +-o %s  <class IOMedia, id %s>\n") % (r, w, media, dev)
+
+        zh = drv("0x11", "Apple 读/写 Media", 100, 200)
+        en = drv("0x22", "Apple Read/Write Media", 300, 400)
+        phys = drv("0x33", "APPLE SSD AP0512Z", 9000, 8000)
+        ram = m.parse_ram_disk_stats(zh + en + phys)
+        self.assertEqual(ram["disks"], 2)
+        self.assertEqual((ram["read_bytes"], ram["write_bytes"]), (400, 600))
+        self.assertEqual(set(ram["devices"]), {"0x11", "0x22"})
+        real = m.parse_physical_disk_stats(zh + en + phys)
+        self.assertEqual(real["disks"], 1)
+        self.assertEqual((real["read_bytes"], real["write_bytes"]), (9000, 8000))
 
 
 if __name__ == "__main__":

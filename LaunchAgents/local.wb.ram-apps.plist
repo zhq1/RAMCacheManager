@@ -6,7 +6,7 @@
   <string>local.wb.ram-apps</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
+    <string>__PY__</string>
     <string>-B</string>
     <string>__REPO__/Engine/.ram_apps.py</string>
     <string>--daemon</string>

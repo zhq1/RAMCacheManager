@@ -50,10 +50,25 @@ func log(_ msg: String) {
     }
 }
 
+func resolvePython() -> String {
+    let fm = FileManager.default
+    let env = ProcessInfo.processInfo.environment
+    if let p = env["WB_RAM_PYTHON"], !p.isEmpty, fm.isExecutableFile(atPath: p) { return p }
+    for p in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+              "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"]
+    where fm.isExecutableFile(atPath: p) {
+        return p
+    }
+    let hasCLT = fm.isExecutableFile(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+    if hasCLT, fm.isExecutableFile(atPath: "/usr/bin/python3") { return "/usr/bin/python3" }
+    return "/usr/bin/python3"
+}
+let pyExec = resolvePython()
+
 func flushOne(_ reason: String, _ path: String, _ tag: String) {
     guard FileManager.default.fileExists(atPath: path) else { return }
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    p.executableURL = URL(fileURLWithPath: pyExec)
     p.arguments = ["-B", path, "--flush"]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice

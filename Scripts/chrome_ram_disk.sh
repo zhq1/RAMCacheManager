@@ -7,14 +7,44 @@
 #   4) 扩容立即触发；收缩需连续 3 次低占用且不低于当前占用+余量目标（迟滞防抖）
 #   5) 无法扩容且余量不足时，仅按 mtime 清理过期可再生缓存，不碰项目数据
 #   6) 可用内存 < 2 GiB 时卸载回退；< 5 GiB 时只允许满足当前占用所需的最小档位
-#   7) 默认 Chrome 运行时不切盘，记录 pending_resize，退出后执行
-#   8) 任何失败都保留旧盘并输出空值/旧值 → 调用方安全回退
-# 用法：chrome_ram_disk.sh [ensure|status|plan|port|clear]
+#   7) 高频可删数据（用户纳入日志 .log/.old.log，128MiB/48h）独立轮转，随时可执行、不绑 Chrome
+#   8) 默认 Chrome 运行时不重建整卷（RAM 盘不能原地 resize），记录 pending_resize，退出边沿自动执行
+#   9) 任何失败都保留旧盘并输出空值/旧值 → 调用方安全回退
+# 用法：chrome_ram_disk.sh [ensure|trim|status|plan|port|clear]
 set -u
 
+# 任意电脑可移植：解析可用 Python 3（WB_RAM_PYTHON > Homebrew/框架/PATH > 系统 CLT）
+# 跳过无 Command Line Tools 时的 /usr/bin/python3 占位（会弹安装提示且无法运行）
+resolve_python() {
+  local _p
+  if [ -n "${WB_RAM_PYTHON:-}" ] && "${WB_RAM_PYTHON}" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo "${WB_RAM_PYTHON}"; return 0
+  fi
+  for _p in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+            /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+            "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] || continue
+    "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1 \
+      && { echo "$_p"; return 0; }
+  done
+  if [ -x /usr/bin/python3 ] && { [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] \
+       || /usr/bin/xcode-select -p >/dev/null 2>&1; } \
+     && /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo /usr/bin/python3; return 0
+  fi
+  command -v python3 2>/dev/null || echo /usr/bin/python3
+}
+PY="$(resolve_python)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
-VOL="ChromeRAMCache"
+VOL="${WB_RAM_VOLUME_NAME:-ChromeRAMCache}"
 MNT="${WB_RAM_MNT:-/Volumes/$VOL}"
+export WB_RAM_MNT="$MNT"
+# 高频可变日志独立卷：与默认 Chrome、共享卷重建/换链完全解耦
+VOLATILE_VOL="${WB_RAM_VOLATILE_VOLUME:-WBVolatileLogs}"
+# 挂载点放用户目录：/Volumes 为 root:wheel，普通权限无法创建挂载点（任意电脑无 sudo 可用）
+VOLATILE_MNT="${WB_RAM_VOLATILE_MNT:-$RAM_HOME/WBVolatileLogs}"
+VOLATILE_TIER_MIB="${WB_RAM_VOLATILE_TIER_MIB:-192}"
+export WB_RAM_VOLATILE_MNT="$VOLATILE_MNT"
 STATE="${WB_RAM_STATE_FILE:-$RAM_HOME/logs/chrome_ram_disk.state}"
 # 学习状态与容量状态同目录，测试隔离 WB_RAM_STATE_FILE 时自动隔离学习输入
 LEARN_STATE="${WB_RAM_LEARN_STATE:-$(dirname "$STATE")/ram_learn.state}"
@@ -47,7 +77,7 @@ read_learn() {
   [ "${WB_RAM_LEARN:-1}" = "1" ] || return 0
   [ -r "$LEARN_STATE" ] || return 0
   local out
-  out="$(/usr/bin/python3 -B - "$LEARN_STATE" <<'PY' 2>/dev/null
+  out="$("$PY" -B - "$LEARN_STATE" <<'PY' 2>/dev/null
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -189,11 +219,145 @@ smart_clean() {
   target="$(free_target_mib)"
   [ "$free_now" -ge "$target" ] && return 0
   case "$BACKOFF_LEVEL" in PRESSURE|CRITICAL) CLEAN_MAX_AGE_HOURS=1 ;; esac
-  out="$(/usr/bin/python3 -B "$cleaner" --mnt "$MNT" --reserve-mib "$target" \
+  out="$("$PY" -B "$cleaner" --mnt "$MNT" --reserve-mib "$target" \
           --max-age-hours "$CLEAN_MAX_AGE_HOURS" 2>/dev/null)" || return 0
-  deleted="$(printf '%s' "$out" | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("deleted_files",0))' 2>/dev/null || echo 0)"
-  freed="$(printf '%s' "$out" | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("freed_mib",0))' 2>/dev/null || echo 0)"
+  deleted="$(printf '%s' "$out" | "$PY" -c 'import sys,json;print(json.load(sys.stdin).get("deleted_files",0))' 2>/dev/null || echo 0)"
+  freed="$(printf '%s' "$out" | "$PY" -c 'import sys,json;print(json.load(sys.stdin).get("freed_mib",0))' 2>/dev/null || echo 0)"
   [ "$deleted" -gt 0 ] && log "智能清理过期缓存：删除 ${deleted} 个文件，释放 ${freed} MiB（余量目标 ${target} MiB）"
+  return 0
+}
+
+# 独立可变区轮转：用户纳入的混合目录只轮转 .log/.old.log（128 MiB / 48h）。
+# 与 Chrome 进程、共享卷重建/换链完全解耦：任意时刻可执行，不关闭任何程序。
+VOLATILE_MAX_MIB="${WB_RAM_VOLATILE_LOG_MAX_MIB:-128}"
+VOLATILE_MAX_AGE_HOURS="${WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS:-48}"
+
+mounted_volume_dev() {
+  local m="$1" line
+  while read -r line; do
+    case "$line" in
+      *" on ${m} ("*) echo "${line%% on *}"; return 0 ;;
+    esac
+  done < <(/sbin/mount)
+  echo ""
+}
+
+ensure_volatile_volume() {
+  local dev sectors
+  [ -n "$(mounted_volume_dev "$VOLATILE_MNT")" ] && return 0
+  sectors=$((VOLATILE_TIER_MIB * 2048))
+  dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
+  [ -n "$dev" ] || { log "独立可变卷挂载失败：hdiutil 未返回设备"; return 1; }
+  if ! /sbin/newfs_hfs -v "$VOLATILE_VOL" "$dev" >/dev/null 2>&1; then
+    hdiutil detach "$dev" >/dev/null 2>&1 || true
+    return 1
+  fi
+  mkdir -p "$VOLATILE_MNT" 2>/dev/null || true
+  if /sbin/mount -t hfs -o nobrowse,noowners "$dev" "$VOLATILE_MNT" 2>/dev/null; then
+    log "独立可变卷已挂载：${VOLATILE_MNT}（${VOLATILE_TIER_MIB}MiB，与 Chrome 解耦）"
+    return 0
+  fi
+  hdiutil detach "$dev" >/dev/null 2>&1 || true
+  return 1
+}
+
+# 把仍在共享卷上的 user_auto_* 高频日志迁至独立卷并原子替换软链；不触碰其他链接/目录。
+switch_volatile_logs() {
+  local rows fid src old dst tmp
+  ensure_volatile_volume || return 1
+  rows="$("$PY" -B -c '
+import json, os, sys
+home = os.path.expanduser("~")
+mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+v = os.path.realpath(os.environ.get("WB_RAM_VOLATILE_MNT", ""))
+ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
+try:
+    d = json.load(open(os.path.join(ram_home, "settings.json"), encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for fid, meta in sorted((d.get("user_folders") or {}).items()):
+    if not isinstance(meta, dict) or not meta.get("enabled"):
+        continue
+    s = os.path.abspath(os.path.expanduser(str(meta.get("path") or "")))
+    if not os.path.islink(s):
+        continue
+    rp = os.path.realpath(s)
+    if v and rp.startswith(v + os.sep):
+        continue
+    if not rp.startswith(mnt + os.sep + "Apps/user_auto_"):
+        continue
+    print("%s|%s" % (fid, s))
+' 2>/dev/null)" || return 0
+  [ -z "$rows" ] && return 0
+  while IFS='|' read -r fid src; do
+    [ -n "$src" ] || continue
+    old="$(readlink "$src" 2>/dev/null)" || continue
+    [ -n "$old" ] || continue
+    dst="$VOLATILE_MNT/Apps/user_auto_$fid"
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || continue
+    if [ ! -e "$dst" ]; then
+      if ! mv "$old" "$dst" 2>/dev/null; then
+        mkdir -p "$dst" 2>/dev/null || continue
+        cp -Rp "$old/." "$dst/" 2>/dev/null || { rmdir "$dst" 2>/dev/null; continue; }
+      fi
+    fi
+    # BSD ln -h：替换目录符号链接本身，不跟随目标目录
+    if ln -sfh "$dst" "$src" 2>/dev/null; then
+      log "高频日志已迁至独立可变卷：${src} -> ${dst}（不依赖 Chrome/共享卷）"
+      # 旧目录可能仍被活跃进程持有 fd：按同一 48h/128MiB 口径清理旧日志，不删非日志
+      "$PY" -B -c '
+import os, sys, time
+old, mib, hours = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+if not os.path.isdir(old):
+    raise SystemExit(0)
+suf = (".log", ".old.log")
+protect = ("conversations", "conversation", "sessions", "session", "projects", "workspace",
+           "file-history", "clipboard-images", "memory", "tasks", "todos", "skills",
+           "extensions", "auth", "security", "storage", "local_storage", "config",
+           "settings", "keys", "keychain", "credentials", "cookies")
+cut = time.time() - hours * 3600
+files = []
+for dp, _, fns in os.walk(old, followlinks=False):
+    for fn in fns:
+        if not fn.lower().endswith(suf):
+            continue
+        if any(seg in protect for seg in os.path.relpath(dp, old).lower().replace("\\", "/").split("/")):
+            continue
+        p = os.path.join(dp, fn)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        files.append((st.st_mtime, st.st_size, p))
+files.sort()
+total = sum(x[1] for x in files)
+limit = mib * 1048576
+for mt, sz, p in files:
+    if total <= limit and mt > cut:
+        break
+    try:
+        os.unlink(p)
+        total -= sz
+    except OSError:
+        pass
+' "$old" "$VOLATILE_MAX_MIB" "$VOLATILE_MAX_AGE_HOURS" 2>/dev/null || true
+    fi
+  done <<< "$rows"
+  return 0
+}
+
+trim_volatile() {
+  local apps out deleted freed
+  apps="$ROOT/Engine/.ram_apps.py"
+  [ -x "$apps" ] || return 0
+  ensure_volatile_volume || return 0
+  switch_volatile_logs || true
+  out="$("$PY" -B "$apps" --rotate-logs 2>/dev/null)" || return 0
+  deleted="$(printf '%s' "$out" | "$PY" -c 'import sys,json;d=json.load(sys.stdin);print(sum(int(v.get("deleted_files",0)) for v in d.values()))' 2>/dev/null || echo 0)"
+  freed="$(printf '%s' "$out" | "$PY" -c 'import sys,json;d=json.load(sys.stdin);print(round(sum(float(v.get("freed_mib",0)) for v in d.values()),2))' 2>/dev/null || echo 0)"
+  [ "${deleted:-0}" -gt 0 ] && log "独立可变区轮转（${VOLATILE_MAX_MIB}MiB/${VOLATILE_MAX_AGE_HOURS}h，仅 .log/.old.log）：删除 ${deleted} 个文件，释放 ${freed} MiB"
   return 0
 }
 
@@ -231,13 +395,120 @@ max_tier_mib() {
   echo "$cap"
 }
 
-# 期望档位 MiB：按整卷峰值/实时占用 + 外部程序可用余量目标向上取整
+# 手动档位 MiB：0=自动；来源 WB_RAM_MANUAL_TIER_MIB 或 $RAM_HOME/manual_tier_mib
+# 允许 1024..16384（1-16 GB）；非法/缺失一律 0，保证未配置时行为不变
+manual_tier_mib() {
+  local v="${WB_RAM_MANUAL_TIER_MIB:-}" f="$RAM_HOME/manual_tier_mib"
+  if [ -z "$v" ] && [ -r "$f" ]; then
+    v="$(tr -d ' \t\r\n' < "$f" 2>/dev/null || true)"
+  fi
+  case "$v" in
+    ''|*[!0-9]*) echo 0; return ;;
+  esac
+  if [ "$v" -lt 1024 ] || [ "$v" -gt 16384 ]; then
+    echo 0; return
+  fi
+  echo "$v"
+}
+
+# 用户显式纳入（勾选文件夹/缓存项目）申请的容量下限 MiB：0=无；来源 WB_RAM_CAPACITY_FLOOR_MIB 或 $RAM_HOME/capacity_floor_mib
+capacity_floor_mib() {
+  local v="${WB_RAM_CAPACITY_FLOOR_MIB:-}" f="$RAM_HOME/capacity_floor_mib"
+  if [ -z "$v" ] && [ -r "$f" ]; then
+    v="$(tr -d ' \t\r\n' < "$f" 2>/dev/null || true)"
+  fi
+  case "$v" in
+    ''|*[!0-9]*) echo 0 ;;
+    *) if [ "$v" -gt 16384 ]; then echo 0; else echo "$v"; fi ;;
+  esac
+}
+
+# 应用用户显式容量下限：仅 NORMAL 退避、且可用内存留有 1024MiB 余量时生效；上限 = max(自动上限, 物理 40%)
+
+# 内存/活跃 swap 防线：返回当前允许挂载的最大总容量 MiB（不新增时返回当前 mounted）
+# 只把“正在持续换出到 swap（写磁盘）”视为危险；swap 已用量(used)只表示历史换出页占用，不代表活跃
+swap_out_pps() {
+  local v="${WB_RAM_SWAP_OUT_PPS:-}" st="$MNT/.wb_runtime/swap_rate.state" now out prev_ts prev_n dt dn pps
+  if [ -n "$v" ]; then mib_or_zero "$v"; return; fi
+  out="$(vm_stat 2>/dev/null | awk '/^Swapouts:/ {gsub(/\./,"",$2); print $2; exit}')"
+  out="$(mib_or_zero "${out:-0}")"
+  now="$(date +%s)"
+  pps=0
+  if [ -r "$st" ]; then
+    read -r prev_ts prev_n < "$st" 2>/dev/null || true
+    prev_ts="${prev_ts:-0}"; prev_n="${prev_n:-0}"
+    dt=$((now - prev_ts))
+    if [ "$dt" -ge 2 ] && [ "$out" -ge "$prev_n" ]; then
+      dn=$((out - prev_n))
+      pps=$((dn / dt))
+    fi
+  fi
+  if [ -d "$MNT/.wb_runtime" ]; then
+    printf '%s %s\n' "$now" "$out" > "$st" 2>/dev/null || true
+  fi
+  echo "$pps"
+}
+
+mem_safe_limit_mib() {
+  local avail="$1" phys="$2" mounted room reserve low pps
+  mounted="$(mounted_tier_mib)"
+  reserve=1024
+  low=$((phys * 8 / 100)); [ "$low" -lt 1024 ] && low=1024
+  pps="$(swap_out_pps)"
+  if [ "$avail" -lt "$low" ]; then echo "$mounted"; return 0; fi
+  # 正在持续向 swap 换出（>=128 页/秒 ≈0.5MiB/s）时禁止扩档
+  if [ "$pps" -ge 128 ]; then echo "$mounted"; return 0; fi
+  room=$((avail - reserve))
+  [ "$room" -lt 0 ] && room=0
+  room=$((room / TIER_STEP_MIB * TIER_STEP_MIB))
+  if [ "$pps" -ge 32 ]; then room=$((room / 2)); room=$((room / TIER_STEP_MIB * TIER_STEP_MIB)); fi
+  echo $((mounted + room))
+}
+
+apply_capacity_floor() {
+  local tier="$1" avail="$2" phys="$3" floor cap room mt
+  floor="$(capacity_floor_mib)"
+  [ "$floor" -le 0 ] && { echo "$tier"; return 0; }
+  [ "$floor" -le "$tier" ] && { echo "$tier"; return 0; }
+  [ "$BACKOFF_LEVEL" = "NORMAL" ] || { echo "$tier"; return 0; }
+  cap=$((phys * 40 / 100))
+  cap=$((cap / TIER_STEP_MIB * TIER_STEP_MIB))
+  [ "$cap" -gt 16384 ] && cap=16384
+  mt="$(max_tier_mib "$phys")"
+  [ "$cap" -lt "$mt" ] && cap="$mt"
+  [ "$floor" -gt "$cap" ] && floor="$cap"
+  if [ "$avail" -le 2048 ]; then echo "$tier"; return 0; fi
+  room=$(((avail - 1024) / TIER_STEP_MIB * TIER_STEP_MIB))
+  [ "$room" -lt "$TIER_MIN_MIB" ] && room="$TIER_MIN_MIB"
+  [ "$floor" -gt "$room" ] && floor="$room"
+  [ "$floor" -gt "$tier" ] && tier="$floor"
+  echo "$tier"
+}
+
+# 期望档位 MiB：手动优先（受退避保护），否则按整卷峰值/实时占用 + 余量目标向上取整；再叠加用户显式下限
 desired_tier_mib() {
-  local avail="$1" phys="$2" max need need_now tier low_floor low_cap
+  local raw
+  raw="$(_desired_tier_raw "$1" "$2")"
+  if [ "$raw" -le 0 ]; then echo "$raw"; return 0; fi
+  apply_capacity_floor "$raw" "$1" "$2"
+}
+
+_desired_tier_raw() {
+  local avail="$1" phys="$2" max need need_now tier low_floor low_cap manual
   max="$(max_tier_mib "$phys")"
   if [ "$avail" -lt 2048 ] || [ "$BACKOFF_LEVEL" = "CRITICAL" ]; then
     echo 0
     return
+  fi
+  manual="$(manual_tier_mib)"
+  if [ "$manual" -gt 0 ]; then
+    # 手动档位优先；仅 NORMAL 允许扩到手动值，PRESSURE/CAUTION 维持当前容量不强行扩档
+    if [ "$BACKOFF_LEVEL" = "NORMAL" ]; then
+      echo "$manual"
+    else
+      echo "$(mounted_tier_mib)"
+    fi
+    return 0
   fi
   # 退避期（CAUTION/PRESSURE）：禁止扩档，保留当前已挂载容量（不卸载不丢数据）
   if [ "$BACKOFF_LEVEL" != "NORMAL" ] && [ "$BACKOFF_LEVEL" != "CRITICAL" ]; then
@@ -288,6 +559,17 @@ desired_tier_mib() {
     esac
     [ "$tier" -gt "$max" ] && tier="$max"
     [ "$tier" -lt "$TIER_MIN_MIB" ] && tier="$TIER_MIN_MIB"
+  fi
+  # 内存/swap 防线：不得为了转速档位把可用内存吃穿、逼系统写 swap
+  local safe_limit
+  safe_limit="$(mem_safe_limit_mib "$avail" "$phys")"
+  if [ "$tier" -gt "$safe_limit" ]; then
+    if [ "$safe_limit" -le 0 ]; then
+      tier=0
+    else
+      tier="$safe_limit"
+      [ "$tier" -lt "$TIER_MIN_MIB" ] && tier="$TIER_MIN_MIB"
+    fi
   fi
   echo "$tier"
 }
@@ -468,8 +750,107 @@ resize_ram() {
 # 无论从 Dock 官方 Chrome 直接启动（不带 --disk-cache-dir），还是经内存盘启动器启动，
 # 默认 profile 的离线缓存/代码缓存/GPU 缓存都落内存盘，避免点 Dock 图标时缓存回到 SSD。
 # 只操作可再生缓存目录；Cookie/登录态/数据库/Preferences 永不触碰；Chrome 运行中跳过。
+PROFILE_STATE="${WB_RAM_PROFILE_STATE:-$RAM_HOME/logs/chrome_profiles.disabled}"
+# 逐子目录开关（行式：<profile>|croot|lroot|<sub>），由 settings.json 权威源同步
+SUB_STATE="${WB_RAM_CHROME_SUBFOLDERS:-$RAM_HOME/logs/chrome_subfolders.disabled}"
+
+# profile 名称白名单：仅允许字母数字空格 . _ -，禁止路径穿越与换行
+_valid_profile_name() {
+  [ -n "${1:-}" ] || return 1
+  printf '%s' "$1" | /usr/bin/grep -Eq '^[A-Za-z0-9][A-Za-z0-9 _.-]*$' || return 1
+  [ "$1" != "." ] && [ "$1" != ".." ]
+}
+
+# 每个 Chrome 空间独立分区，避免多身份共享同一 Cache 目录串缓存；Default 保持原路径兼容
 profile_cache_root() {
-  printf '%s/Default/Default\n' "$MNT"
+  local p="${1:-Default}" safe
+  if [ "$p" = "Default" ]; then
+    printf '%s/Default/Default\n' "$MNT"
+  else
+    safe="$(printf '%s' "$p" | tr ' /' '__')"
+    printf '%s/ChromeProfiles/%s\n' "$MNT" "$safe"
+  fi
+}
+
+# 被禁用的 profile 记入 chrome_profiles.disabled（每行一个）；
+# 首次无文件时默认仅 Default 开启，分身空间一律不自动上缓存盘
+_profile_enabled() {
+  local p="$1"
+  [ -f "$PROFILE_STATE" ] || { [ "$p" = "Default" ]; return; }
+  grep -Fxq -- "$p" "$PROFILE_STATE" && return 1
+  return 0
+}
+
+_profile_set_enabled() {
+  local p="$1" on="$2" tmp
+  mkdir -p "$(dirname "$PROFILE_STATE")" 2>/dev/null || return 1
+  tmp="$PROFILE_STATE.tmp.$$"
+  if [ "$on" = "1" ]; then
+    [ -f "$PROFILE_STATE" ] && grep -Fxv -- "$p" "$PROFILE_STATE" > "$tmp" 2>/dev/null || : > "$tmp"
+  else
+    { [ -f "$PROFILE_STATE" ] && grep -Fxv -- "$p" "$PROFILE_STATE"; printf '%s\n' "$p"; } > "$tmp" 2>/dev/null
+  fi
+  mv "$tmp" "$PROFILE_STATE"
+}
+
+# 逐子目录禁用表：<profile>|<croot|lroot>|<sub>
+_sub_enabled() {
+  local prof="$1" base="$2" sub="$3"
+  [ -f "$SUB_STATE" ] || return 0
+  grep -Fxq -- "$prof|$base|$sub" "$SUB_STATE" && return 1
+  return 0
+}
+
+_sub_set_enabled() {
+  local prof="$1" base="$2" sub="$3" on="$4" line="$1|$2|$3" tmp
+  mkdir -p "$(dirname "$SUB_STATE")" 2>/dev/null || return 1
+  tmp="$SUB_STATE.tmp.$$"
+  if [ "$on" = "1" ]; then
+    [ -f "$SUB_STATE" ] && grep -Fxv -- "$line" "$SUB_STATE" > "$tmp" 2>/dev/null || : > "$tmp"
+  else
+    { [ -f "$SUB_STATE" ] && grep -Fxv -- "$line" "$SUB_STATE"; printf '%s\n' "$line"; } > "$tmp" 2>/dev/null
+  fi
+  mv "$tmp" "$SUB_STATE"
+}
+
+_profile_link_one() {
+  local prof="$1" croot="$HOME/Library/Application Support/Google/Chrome" lroot="$HOME/Library/Caches/Google/Chrome"
+  local dst_root sub src dst linked=0
+  dst_root="$(profile_cache_root "$prof")"
+  mkdir -p "$dst_root" 2>/dev/null || return 1
+  if [ -d "$croot/$prof" ] && [ ! -L "$croot/$prof" ]; then
+    for sub in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do
+      _sub_enabled "$prof" "croot" "$sub" || continue
+      src="$croot/$prof/$sub"
+      _link_cache_dir "$src" "$dst_root/$sub" && linked=1
+    done
+  fi
+  if [ -d "$lroot/$prof" ] && [ ! -L "$lroot/$prof" ]; then
+    for sub in "Cache" "Code Cache"; do
+      _sub_enabled "$prof" "lroot" "$sub" || continue
+      src="$lroot/$prof/$sub"
+      _link_cache_dir "$src" "$dst_root/$sub" && linked=1
+    done
+  fi
+  return $((1 - linked))
+}
+
+_profile_unlink_one() {
+  local prof="$1" croot="$HOME/Library/Application Support/Google/Chrome" lroot="$HOME/Library/Caches/Google/Chrome"
+  local base sub src tgt ok=0
+  for base in "$croot/$prof" "$lroot/$prof"; do
+    [ -d "$base" ] || continue
+    for sub in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do
+      src="$base/$sub"
+      [ -L "$src" ] || continue
+      tgt="$(readlink "$src" 2>/dev/null || true)"
+      case "$tgt" in "$MNT"/*) ;; *) continue ;; esac
+      rm -f "$src" 2>/dev/null || continue
+      mkdir -p "$src" 2>/dev/null || true
+      ok=1
+    done
+  done
+  return $((1 - ok))
 }
 
 # 单个缓存目录 -> 内存盘软链：已有本地目录先 ditto 合并再原子替换；已是软链则跳过
@@ -504,37 +885,80 @@ ensure_profile_cache_links() {
   mount | grep -q " on $MNT " || return 0
   [ -d "$MNT/Default/Default" ] || return 0
   default_chrome_running && return 0
+  mkdir -p "$MNT/ChromeProfiles" 2>/dev/null || true
   local croot="$HOME/Library/Application Support/Google/Chrome"
   local lroot="$HOME/Library/Caches/Google/Chrome"
-  local prof base sub src dst linked=0
+  local prof base name linked=0
   for base in "$croot" "$lroot"; do
     for prof in "$base"/*; do
       [ -d "$prof" ] || continue
       [ -L "$prof" ] && continue
-      case "$(basename "$prof")" in Ident-*|System*) continue ;; esac
-      if [ "$base" = "$croot" ]; then
-        [ -f "$prof/Preferences" ] || continue
-        for sub in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do
-          src="$prof/$sub"
-          dst="$MNT/Default/Default/$sub"
-          if _link_cache_dir "$src" "$dst"; then linked=1; fi
-        done
-      else
-        for sub in "Cache" "Code Cache"; do
-          src="$prof/$sub"
-          dst="$MNT/Default/Default/$sub"
-          if _link_cache_dir "$src" "$dst"; then linked=1; fi
-        done
-      fi
+      name="$(basename "$prof")"
+      case "$name" in Ident-*|System*) continue ;; esac
+      if [ "$base" = "$croot" ] && [ ! -f "$prof/Preferences" ]; then continue; fi
+      _profile_enabled "$name" || continue
+      _profile_link_one "$name" && linked=1
     done
   done
-  # 首次启动前 ~/Library/Caches/Google/Chrome/Default 可能尚不存在：主动预建软链，避免 Chrome 自建真实目录写盘
-  local ldef="$lroot/Default"
-  [ -d "$ldef" ] || mkdir -p "$ldef" 2>/dev/null || true
-  for sub in "Cache" "Code Cache"; do
-    if _link_cache_dir "$ldef/$sub" "$MNT/Default/Default/$sub"; then linked=1; fi
-  done
-  [ "$linked" = 1 ] && log "Chrome 默认 profile 缓存已软链到内存盘（Cache/Code Cache/GPUCache/Dawn* -> $MNT/Default/Default）"
+  # 首次启动前 ~/Library/Caches/Google/Chrome/Default 可能尚不存在：主动预建软链
+  if _profile_enabled "Default"; then
+    local ldef="$lroot/Default"
+    [ -d "$ldef" ] || mkdir -p "$ldef" 2>/dev/null || true
+    local sub
+    for sub in "Cache" "Code Cache"; do
+      _sub_enabled "Default" "lroot" "$sub" || continue
+      _link_cache_dir "$ldef/$sub" "$MNT/Default/Default/$sub" && linked=1
+    done
+  fi
+  [ "$linked" = 1 ] && log "Chrome 多空间缓存已按 profile 独立软链到内存盘（Default 与 Profile N 分区隔离）"
+  return 0
+}
+
+# 显式按空间开启/关闭：更新禁用表并立即执行，守护不会覆盖用户选择
+cmd_profile_link() {
+  local on="$1" prof="${2:-}"
+  _valid_profile_name "$prof" || { echo "错误：非法 Chrome 空间名" >&2; return 2; }
+  if [ "${WB_RAM_TEST_MOUNTED:-0}" != "1" ] && ! mount | grep -q " on $MNT "; then
+    echo "错误：共享内存盘未挂载" >&2; return 2
+  fi
+  default_chrome_running && { echo "错误：Chrome 运行中，退出后再切换空间缓存" >&2; return 2; }
+  _profile_set_enabled "$prof" "$on" || { echo "错误：写入空间配置失败" >&2; return 1; }
+  if [ "$on" = "1" ]; then
+    _profile_link_one "$prof" || { echo "错误：链接 $prof 失败" >&2; return 1; }
+    echo "PROFILE_LINKED $prof"
+  else
+    _profile_unlink_one "$prof" || { echo "错误：断开 $prof 失败" >&2; return 1; }
+    echo "PROFILE_RESTORED $prof"
+  fi
+  return 0
+}
+
+# 单个子目录开关：<on 1|0> <profile> <croot|lroot> <sub>
+cmd_profile_sublink() {
+  local on="$1" prof="$2" base="$3" sub="$4" croot="$HOME/Library/Application Support/Google/Chrome"
+  local lroot="$HOME/Library/Caches/Google/Chrome" root src dst tgt
+  _valid_profile_name "$prof" || { echo "错误：非法 Chrome 空间名" >&2; return 2; }
+  case "$base" in croot) root="$croot";; lroot) root="$lroot";; *) echo "错误：非法目录根" >&2; return 2;; esac
+  case "$sub" in "Cache"|"Code Cache"|"GPUCache"|"DawnGraphiteCache"|"DawnWebGPUCache") ;; *) echo "错误：非法子目录" >&2; return 2;; esac
+  if [ "${WB_RAM_TEST_MOUNTED:-0}" != "1" ] && ! mount | grep -q " on $MNT "; then
+    echo "错误：共享内存盘未挂载" >&2; return 2
+  fi
+  default_chrome_running && { echo "错误：Chrome 运行中，退出后再切换子目录" >&2; return 2; }
+  src="$root/$prof/$sub"
+  dst="$(profile_cache_root "$prof")/$sub"
+  _sub_set_enabled "$prof" "$base" "$sub" "$on" || { echo "错误：写入子目录配置失败" >&2; return 1; }
+  if [ "$on" = "1" ]; then
+    _link_cache_dir "$src" "$dst" || { echo "错误：链接 $sub 失败" >&2; return 1; }
+    echo "SUBLINKED $prof $base $sub"
+  else
+    if [ -L "$src" ]; then
+      tgt="$(readlink "$src" 2>/dev/null || true)"
+      case "$tgt" in "$MNT"/*) ;; *) echo "错误：非本方案链接，拒绝覆盖" >&2; return 1;; esac
+      rm -f "$src" || return 1
+      mkdir -p "$src" 2>/dev/null || true
+    fi
+    echo "SUBRESTORED $prof $base $sub"
+  fi
   return 0
 }
 
@@ -559,6 +983,7 @@ restore_profile_cache_links() {
 
 # 默认 Chrome 主进程是否在运行（排除 4 个身份实例）
 default_chrome_running() {
+  [ "${WB_RAM_TEST_NO_CHROME:-0}" = "1" ] && return 1
   local pids pid cmd
   pids="$(pgrep -x "Google Chrome" 2>/dev/null || true)"
   [ -n "$pids" ] || return 1
@@ -586,9 +1011,10 @@ ensure() {
   if [ "$want" -eq 0 ]; then
     if [ "$mounted" -gt 0 ]; then
       if default_chrome_running; then
+        trim_volatile
         PENDING_RESIZE=1
         write_state
-        log "可用内存 ${avail}MiB 偏低，但默认 Chrome 在运行，暂不卸载（退出后降档）"
+        log "可用内存 ${avail}MiB 偏低；独立可变区已按 ${VOLATILE_MAX_MIB}MiB/${VOLATILE_MAX_AGE_HOURS}h 清理，整卷卸载将在 Chrome 退出边沿自动执行（无需手动关闭程序）"
       else
         writeback flush
         restore_profile_cache_links
@@ -603,6 +1029,8 @@ ensure() {
   fi
 
   if [ "$mounted" -gt 0 ]; then
+    # 独立可变区轮转优先：与 Chrome 运行状态无关，随时释放高频可删日志
+    trim_volatile
     # 已达容量上限且余量不足时，仅清理过期可再生缓存（不碰项目数据）
     smart_clean "$avail" "$phys" "$mounted"
     current_usage_mib
@@ -634,7 +1062,7 @@ ensure() {
     if default_chrome_running || { [ "$want" -lt "$mounted" ] && [ "$allow_shrink" -ne 1 ]; }; then
       PENDING_RESIZE=1
       write_state
-      log "期望 ${want}MiB / 当前 ${mounted}MiB，${LOW_STREAK}/${LOW_STREAK_NEED} 次低占用或 Chrome 运行中，暂不重建（pending_resize=1）"
+      log "期望 ${want}MiB / 当前 ${mounted}MiB，占用 ${CUR_TOTAL_MIB}MiB；可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行（${LOW_STREAK}/${LOW_STREAK_NEED} 次低占用，pending_resize=1）"
       mkdir -p "$MNT/Default" 2>/dev/null || true
       ensure_profile_cache_links
       writeback ensure
@@ -689,7 +1117,36 @@ debug_port() {
       fi
     done
   fi
-  /usr/bin/python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()' 2>/dev/null || true
+  "$PY" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()' 2>/dev/null || true
+}
+
+volatile_links_on_volume() {
+  "$PY" -B -c '
+import json, os
+home = os.path.expanduser("~")
+v = os.path.realpath(os.environ.get("WB_RAM_VOLATILE_MNT", ""))
+ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
+try:
+    d = json.load(open(os.path.join(ram_home, "settings.json"), encoding="utf-8"))
+except Exception:
+    print(0)
+    raise SystemExit
+n = 0
+for fid, meta in (d.get("user_folders") or {}).items():
+    if not isinstance(meta, dict) or not meta.get("enabled"):
+        continue
+    s = os.path.abspath(os.path.expanduser(str(meta.get("path") or "")))
+    if os.path.islink(s) and v and os.path.realpath(s).startswith(v + os.sep):
+        n += 1
+print(n)
+' 2>/dev/null || echo 0
+}
+
+volatile_status_fields() {
+  local mounted
+  if [ -n "$(mounted_volume_dev "$VOLATILE_MNT")" ]; then mounted=1; else mounted=0; fi
+  printf 'volatile_volume_mib=%s\nvolatile_mounted=%s\nvolatile_mnt=%s\nvolatile_links_on_volume=%s\n' \
+    "$VOLATILE_TIER_MIB" "$mounted" "$VOLATILE_MNT" "$(volatile_links_on_volume)"
 }
 
 print_plan() {
@@ -701,12 +1158,14 @@ print_plan() {
   phys="$(physical_mib)"
   want="$(desired_tier_mib "$avail" "$phys")"
   mounted="$(mounted_tier_mib)"
-  printf 'physical_mib=%s\nmax_tier_mib=%s\navailable_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nfree_target_mib=%s\nlow_streak=%s\npending_resize=%s\ndesired_tier_mib=%s\nchrome_cache_limit_mib=%s\nmounted_tier_mib=%s\nlearn_boost_mib=%s\nbackoff_cap_mib=%s\nbackoff_level=%s\nquota_shared_action=%s\nquota_shared_target_mib=%s\n' \
+  printf 'physical_mib=%s\nmax_tier_mib=%s\navailable_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nfree_target_mib=%s\nlow_streak=%s\npending_resize=%s\ndesired_tier_mib=%s\nmanual_tier_mib=%s\nchrome_cache_limit_mib=%s\nmounted_tier_mib=%s\nlearn_boost_mib=%s\nbackoff_cap_mib=%s\nbackoff_level=%s\nquota_shared_action=%s\nquota_shared_target_mib=%s\ncapacity_floor_mib=%s\nvolatile_max_mib=%s\nvolatile_max_age_hours=%s\nvolatile_trim_ready=1\n' \
     "$phys" "$(max_tier_mib "$phys")" "$avail" "$PEAK_TOTAL_MIB" "$PEAK_OTHER_MIB" \
     "$(free_target_mib)" "$LOW_STREAK" "$PENDING_RESIZE" \
-    "$want" "$(cache_size_mib "$want")" "$mounted" \
+    "$want" "$(manual_tier_mib)" "$(cache_size_mib "$want")" "$mounted" \
     "$LEARN_BOOST_MIB" "$LEARN_CAP_MIB" "$BACKOFF_LEVEL" \
-    "$LEARN_QUOTA_ACTION" "$LEARN_QUOTA_TARGET_MIB"
+    "$LEARN_QUOTA_ACTION" "$LEARN_QUOTA_TARGET_MIB" "$(capacity_floor_mib)" \
+    "$VOLATILE_MAX_MIB" "$VOLATILE_MAX_AGE_HOURS"
+  volatile_status_fields
 }
 
 status() {
@@ -717,30 +1176,36 @@ status() {
   phys="$(physical_mib)"
   want="$(desired_tier_mib "$avail" "$phys")"
   mounted="$(mounted_tier_mib)"
-  printf 'physical_mib=%s\nmax_tier_mib=%s\navailable_mib=%s\npeak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nfree_target_mib=%s\nlow_streak=%s\npending_resize=%s\ndesired_tier_mib=%s\nchrome_cache_limit_mib=%s\nmounted_tier_mib=%s\nlearn_boost_mib=%s\nbackoff_cap_mib=%s\nbackoff_level=%s\nquota_shared_action=%s\nquota_shared_target_mib=%s\n' \
+  printf 'physical_mib=%s\nmax_tier_mib=%s\navailable_mib=%s\npeak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nfree_target_mib=%s\nlow_streak=%s\npending_resize=%s\ndesired_tier_mib=%s\nmanual_tier_mib=%s\nchrome_cache_limit_mib=%s\nmounted_tier_mib=%s\nlearn_boost_mib=%s\nbackoff_cap_mib=%s\nbackoff_level=%s\nquota_shared_action=%s\nquota_shared_target_mib=%s\ncapacity_floor_mib=%s\nvolatile_max_mib=%s\nvolatile_max_age_hours=%s\nvolatile_trim_ready=1\n' \
     "$phys" "$(max_tier_mib "$phys")" "$avail" "$PEAK_MIB" "$PEAK_TOTAL_MIB" "$PEAK_OTHER_MIB" \
     "$(free_target_mib)" "$LOW_STREAK" "$PENDING_RESIZE" \
-    "$want" "$(cache_size_mib "$want")" "$mounted" \
+    "$want" "$(manual_tier_mib)" "$(cache_size_mib "$want")" "$mounted" \
     "$LEARN_BOOST_MIB" "$LEARN_CAP_MIB" "$BACKOFF_LEVEL" \
-    "$LEARN_QUOTA_ACTION" "$LEARN_QUOTA_TARGET_MIB"
+    "$LEARN_QUOTA_ACTION" "$LEARN_QUOTA_TARGET_MIB" "$(capacity_floor_mib)" \
+    "$VOLATILE_MAX_MIB" "$VOLATILE_MAX_AGE_HOURS"
+  volatile_status_fields
 }
 
 # 共享内存盘上的 CleanUp 主副本：切盘前强制回写，挂载后确保链接/恢复
 writeback() {
   [ -x "$ROOT/Engine/.ram_writeback.py" ] || return 0
-  /usr/bin/python3 -B "$ROOT/Engine/.ram_writeback.py" "$1" >/dev/null 2>&1 || true
+  "$PY" -B "$ROOT/Engine/.ram_writeback.py" "$1" >/dev/null 2>&1 || true
 }
 
 # 回写守护兜底保活：LaunchAgent 不可用时，由任一 Chrome 入口 ensure 时拉起
 ensure_writeback_daemon() {
+  # 主程序已统一托管时不再散落拉起，避免重复守护
+  [ "${WB_RAM_SUPERVISED:-0}" = "1" ] && return 0
   [ -x "$ROOT/Engine/.ram_writeback.py" ] || return 0
   pgrep -f "$ROOT/Engine/.ram_writeback.py --daemon" >/dev/null 2>&1 && return 0
-  /usr/bin/python3 -B "$ROOT/Engine/.ram_writeback.py" --daemon >/dev/null 2>&1 &
+  "$PY" -B "$ROOT/Engine/.ram_writeback.py" --daemon >/dev/null 2>&1 &
   disown 2>/dev/null || true
 }
 
 # 关机/睡眠写盘守卫兜底保活
 ensure_writeback_guard() {
+  # 主程序已统一托管时不再散落拉起，避免重复守护
+  [ "${WB_RAM_SUPERVISED:-0}" = "1" ] && return 0
   [ -x "$ROOT/Scripts/ram_shutdown_guard" ] || return 0
   pgrep -f "$ROOT/Scripts/ram_shutdown_guard" >/dev/null 2>&1 && return 0
   "$ROOT/Scripts/ram_shutdown_guard" "$ROOT" >/dev/null 2>&1 &
@@ -749,9 +1214,11 @@ ensure_writeback_guard() {
 
 # 多应用纳管回写/清理守护兜底保活
 ensure_apps_daemon() {
+  # 主程序已统一托管时不再散落拉起，避免重复守护
+  [ "${WB_RAM_SUPERVISED:-0}" = "1" ] && return 0
   [ -x "$ROOT/Engine/.ram_apps.py" ] || return 0
   pgrep -f "$ROOT/Engine/.ram_apps.py --daemon" >/dev/null 2>&1 && return 0
-  /usr/bin/python3 -B "$ROOT/Engine/.ram_apps.py" --daemon >/dev/null 2>&1 &
+  "$PY" -B "$ROOT/Engine/.ram_apps.py" --daemon >/dev/null 2>&1 &
   disown 2>/dev/null || true
 }
 
@@ -809,11 +1276,13 @@ ensure_chrome_bundle() {
 
 # 指标守护兜底保活：仅当 127.0.0.1:18923 无响应时拉起（现有 LaunchAgent 每 300 秒调用 ensure）
 ensure_hud() {
+  # 主程序已统一托管时不再散落拉起，避免重复守护
+  [ "${WB_RAM_SUPERVISED:-0}" = "1" ] && return 0
   [ "${WB_RAM_HUD:-1}" = "1" ] || return 0
   local hud="$ROOT/Engine/.ram_hud.py"
   [ -x "$hud" ] || return 0
   curl -s --max-time 2 http://127.0.0.1:18923/metrics >/dev/null 2>&1 && return 0
-  /usr/bin/python3 -B "$hud" --daemon >/dev/null 2>&1 &
+  "$PY" -B "$hud" --daemon >/dev/null 2>&1 &
   disown 2>/dev/null || true
 }
 
@@ -833,16 +1302,43 @@ case "${1:-ensure}" in
       sleep 0.2
     done
     ensure; ensure_writeback_daemon; ensure_writeback_guard; ensure_apps_daemon; ensure_chrome_bundle; ensure_hud ;;
+  # 由主程序 DaemonSupervisor 托管的常驻循环：监听 Chrome SingletonLock 退出边沿并立即换链
+  watch-loop)
+    _lock="$HOME/Library/Application Support/Google/Chrome/SingletonLock"
+    _prev=0
+    while :; do
+      if [ -e "$_lock" ]; then _cur=1; else _cur=0; fi
+      if [ "$_prev" = "1" ] && [ "$_cur" = "0" ]; then
+        "$0" watch-chrome >/dev/null 2>&1 || true
+      fi
+      _prev="$_cur"
+      sleep 1
+    done ;;
   ensure) ensure; ensure_writeback_daemon; ensure_writeback_guard; ensure_apps_daemon; ensure_chrome_bundle; ensure_hud ;;
+  # 独立可变区即时轮转：不检查 Chrome、不重建卷、不换链；任意时刻可安全清理高频可删数据
+  trim)
+    trim_volatile
+    avail="$(available_mib)"; phys="$(physical_mib)"; mounted="$(mounted_tier_mib)"
+    smart_clean "$avail" "$phys" "$mounted"
+    current_usage_mib
+    printf 'trim_done=1 current_mib=%s mounted_mib=%s volatile_max_mib=%s volatile_max_age_hours=%s\n' \
+      "$CUR_TOTAL_MIB" "$mounted" "$VOLATILE_MAX_MIB" "$VOLATILE_MAX_AGE_HOURS"
+    ;;
+  volatile-switch)
+    ensure_volatile_volume && switch_volatile_logs && trim_volatile
+    volatile_status_fields ;;
   status) status ;;
   plan) print_plan ;;
   port) debug_port ;;
   clear)
     writeback flush
-    [ -x "$ROOT/Engine/.ram_apps.py" ] && /usr/bin/python3 -B "$ROOT/Engine/.ram_apps.py" --flush >/dev/null 2>&1 || true
+    [ -x "$ROOT/Engine/.ram_apps.py" ] && "$PY" -B "$ROOT/Engine/.ram_apps.py" --flush >/dev/null 2>&1 || true
     restore_profile_cache_links
     detach_ram "$MNT"
     log "已回写并手动卸载共享内存盘（非 Chrome 数据未迁移，默认 Chrome 回退磁盘缓存）"
     ;;
-  *) echo "用法: $0 [ensure|status|plan|port|clear]" >&2; exit 2 ;;
+  profile-link) shift; cmd_profile_link 1 "${1:-}"; exit $? ;;
+  profile-unlink) shift; cmd_profile_link 0 "${1:-}"; exit $? ;;
+  profile-sublink) shift; cmd_profile_sublink "${1:-}" "${2:-}" "${3:-}" "${4:-}"; exit $? ;;
+  *) echo "用法: $0 [ensure|trim|volatile-switch|status|plan|port|clear|profile-link <空间>|profile-unlink <空间>|profile-sublink <1|0> <空间> <croot|lroot> <子目录>]" >&2; exit 2 ;;
 esac

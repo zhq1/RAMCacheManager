@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
 
+private var wbRamSignalQuit = false
+
 /// 菜单栏常驻主 App：统一承载 SwiftUI 主窗口与可开关的桌面空间控件。
 /// 指标与清理全部复用 RamMonitorCore.swift 的 MonitorModel（单一数据源）。
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -12,7 +14,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var panel: WidgetPanel?
     private var timer: Timer?
     private var ioTimer: Timer?
+    private var runtimeIOTimer: Timer?
+    private var diskTimer: Timer?
+    private var periodicCleanTimer: Timer?
+    private var procLiveTimer: Timer?
+    private var lastPeriodicClean: Date = Date()
     private var activity: NSObjectProtocol?
+    private var userQuitRequested = false
+    private var panelFramePersistWork: DispatchWorkItem?
 
     private let showKey = "wb.ram.showDesktopWidget"
     private let posXKey = "wb.ram.widget.x"
@@ -34,6 +43,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupMainWindow()
         setDesktopWidgetVisible(isDesktopWidgetVisible)
         startTimers()
+        DaemonSupervisor.shared.start()
+        NotificationCenter.default.addObserver(
+            forName: .wbGPUAccelChanged, object: nil, queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                let accel = AppAppearance.shared.gpuAccel
+                for w in NSApp.windows {
+                    applyGpuAccel(to: w.contentView, gpuAccel: accel)
+                    if w === self.panel { w.hasShadow = accel }
+                }
+            }
+        // 调试交割日志：仅当上次主动打开过调试开关才生成报告，并清理超过 1 天的调试日志
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.model.loadDebugState()
+        }
+        // 外部脚本/测试可用 SIGUSR1 触发与点击「退出」完全相同的优雅退出路径
+        signal(SIGUSR1) { _ in
+            wbRamSignalQuit = true
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+        // SIGTERM（安装脚本 pkill / 系统注销）：走与「退出」相同的优雅退出，停止全部守护，避免旧守护残留后再起一套重复进程
+        signal(SIGTERM) { _ in
+            wbRamSignalQuit = true
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+        if ProcessInfo.processInfo.environment["WB_RAM_TEST_CLOSE_WINDOW"] == "1" {
+            Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+                self?.window?.close()
+                Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
+                    self?.showWindow()
+                    print("WINDOW_REOPEN_OK")
+                    fflush(stdout)
+                    self?.userQuit()
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        (userQuitRequested || wbRamSignalQuit) ? .terminateNow : .terminateCancel
     }
 
     private func setupMainWindow() {
@@ -43,27 +93,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onCleanAll: { [weak self] in self?.confirmCleanAll() },
             onOpenShared: { [weak self] in self?.openShared() },
             onRestart: { [weak self] in self?.restartPanel() },
-            onQuit: { NSApp.terminate(nil) }
+            onQuit: { [weak self] in self?.userQuit() }
         )
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 740),
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 900),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false
         )
         w.center()
-        w.setFrameAutosaveName("RAMCacheManagerMainWindow")
+        w.minSize = NSSize(width: 740, height: 620)
+        w.setFrameAutosaveName("RAMCacheManagerMainWindowV6")
         w.title = "RAMCacheManager"
-        w.contentView = NSHostingView(rootView: root)
+        w.appearance = NSAppearance(named: .darkAqua)
+        // 透明内容区：多彩/液态玻璃背景与「全局不透明度」可透出桌面（标题栏仍由系统绘制）
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: root)
+        configureGpuHosting(host, gpuAccel: AppAppearance.shared.gpuAccel)
+        w.contentView = host
+        w.setContentSize(NSSize(width: 820, height: 900))
         w.delegate = self
         w.makeKeyAndOrderFront(nil)
         window = w
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === window { window = nil }
+    }
+
+    private func userQuit() {
+        userQuitRequested = true
+        NSApp.terminate(nil)
     }
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem?.button {
             button.image = NSImage(systemSymbolName: "externaldrive.fill.badge.plus",
-                                   accessibilityDescription: "RAM Cache")
+                                   accessibilityDescription: "内存盘")
         }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "显示主窗口", action: #selector(showWindow), keyEquivalent: ""))
@@ -76,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         restart.target = self
         menu.addItem(restart)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "退出（停止全部守护）", action: #selector(quitApp), keyEquivalent: "q"))
         statusItem?.menu = menu
     }
 
@@ -85,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if visible {
             ensurePanel()
         } else {
+            persistPanelFrameNow()
             panel?.orderOut(nil)
             panel = nil
         }
@@ -96,10 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard panel == nil else { panel?.orderFrontRegardless(); return }
         let root = WidgetView(
             model: model,
+            metricsState: model.metricsState,
+            cache: model.cache,
             onCleanAll: { [weak self] in self?.confirmCleanAll() },
             onOpenShared: { [weak self] in self?.openShared() },
             onRestart: { [weak self] in self?.restartPanel() },
-            onQuit: { NSApp.terminate(nil) }
+            onQuit: { [weak self] in self?.userQuit() }
         )
         let size = restoreSize()
         let p = WidgetPanel(contentRect: NSRect(origin: .zero, size: size),
@@ -107,10 +178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        p.hasShadow = AppAppearance.shared.gpuAccel
         p.minSize = minSize
         p.maxSize = maxSize
-        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        p.level = NSWindow.Level(rawValue: WidgetPanel.desktopLevelRaw)
         p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         p.isMovableByWindowBackground = true
         p.ignoresMouseEvents = false
@@ -120,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(origin: .zero, size: size)
         host.autoresizingMask = [.width, .height]
+        configureGpuHosting(host, gpuAccel: AppAppearance.shared.gpuAccel)
         p.contentView = host
         panel = p
         restorePosition()
@@ -128,16 +200,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func startTimers() {
         model.refresh(forceGroups: true)
-        let t = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in self?.model.refresh() }
+        let t = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in self?.model.refresh() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         model.refreshIO()
-        let ioT = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.model.refreshIO() }
+        // 2s 高频：直接读内存盘 runtime JSON（零子进程、零 SSD 写），过 0 点立即归零刷新
+        model.refreshRuntimeIO()
+        let rtT = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.model.refreshRuntimeIO() }
+        RunLoop.main.add(rtT, forMode: .common)
+        runtimeIOTimer = rtT
+        let ioT = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in self?.model.refreshIO() }
         RunLoop.main.add(ioT, forMode: .common)
         ioTimer = ioT
+        // 物理盘兜底：主路径已由 2s runtime 刷新覆盖，这里仅兜底旧 helper 缺少 phys_* 时的采样
+        let diskT = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in self?.model.refreshDiskIO() }
+        RunLoop.main.add(diskT, forMode: .common)
+        diskTimer = diskT
+        let cleanT = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in self?.tickPeriodicClean() }
+        RunLoop.main.add(cleanT, forMode: .common)
+        periodicCleanTimer = cleanT
+        let procT = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in self?.model.refreshProcLive() }
+        RunLoop.main.add(procT, forMode: .common)
+        procLiveTimer = procT
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .automaticTerminationDisabled],
             reason: "wb-ram-io-refresh")
+    }
+
+    private func tickPeriodicClean() {
+        let minutes = model.cache.periodicCleanMinutes
+        guard minutes > 0 else { return }
+        if Date().timeIntervalSince(lastPeriodicClean) >= Double(minutes) * 60.0 {
+            lastPeriodicClean = Date()
+            model.runPeriodicClean()
+        }
     }
 
     private func restoreSize() -> NSSize {
@@ -171,16 +267,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.setFrameOrigin(origin)
     }
 
+    /// 仅桌面卡片自身的移动/缩放才记录位置尺寸；主窗口事件不再误写卡片偏好，且拖动过程合并为落稳后写一次（减少自产磁盘写入）
+    private func isPanelEvent(_ notification: Notification) -> Bool {
+        guard let p = panel, let w = notification.object as? NSWindow else { return false }
+        return w === p
+    }
+
     func windowDidMove(_ notification: Notification) {
-        guard let p = panel else { return }
-        UserDefaults.standard.set(Double(p.frame.origin.x), forKey: posXKey)
-        UserDefaults.standard.set(Double(p.frame.origin.y), forKey: posYKey)
+        guard isPanelEvent(notification), let p = panel else { return }
+        p.scheduleIdleLower()
+        schedulePanelFramePersist()
     }
 
     func windowDidResize(_ notification: Notification) {
+        guard isPanelEvent(notification), let p = panel else { return }
+        p.scheduleIdleLower()
+        schedulePanelFramePersist()
+    }
+
+    private func schedulePanelFramePersist() {
+        panelFramePersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistPanelFrameNow() }
+        panelFramePersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    /// 把桌面卡片当前位置与尺寸写入偏好；拖动中由 schedulePanelFramePersist 合并，仅在停止 1.2 秒后落盘一次
+    func persistPanelFrameNow() {
+        panelFramePersistWork?.cancel()
+        panelFramePersistWork = nil
         guard let p = panel else { return }
-        UserDefaults.standard.set(Double(p.frame.width), forKey: sizeWKey)
-        UserDefaults.standard.set(Double(p.frame.height), forKey: sizeHKey)
+        let ud = UserDefaults.standard
+        ud.set(Double(p.frame.origin.x), forKey: posXKey)
+        ud.set(Double(p.frame.origin.y), forKey: posYKey)
+        ud.set(Double(p.frame.width), forKey: sizeWKey)
+        ud.set(Double(p.frame.height), forKey: sizeHKey)
     }
 
     func confirmCleanAll() {
@@ -210,12 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// 假死/显示异常时一键重启：保存位置尺寸后退出；手动启动场景由 open -n 兜底。
     @objc func restartPanel() {
         let ud = UserDefaults.standard
-        if let p = panel {
-            ud.set(Double(p.frame.origin.x), forKey: posXKey)
-            ud.set(Double(p.frame.origin.y), forKey: posYKey)
-            ud.set(Double(p.frame.width), forKey: sizeWKey)
-            ud.set(Double(p.frame.height), forKey: sizeHKey)
-        }
+        persistPanelFrameNow()
         ud.synchronize()
         let appPath = Bundle.main.bundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
         let script = "sleep 1.5; /usr/bin/pgrep -f 'RAMCacheManager.app/Contents/MacOS/RAMCacheManager' >/dev/null 2>&1 && exit 0; "
@@ -224,10 +340,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         proc.launchPath = "/bin/sh"
         proc.arguments = ["-c", script]
         try? proc.run()
-        NSApp.terminate(nil)
+        userQuit()
     }
 
     @objc private func showWindow() {
+        if window == nil || !(window?.isVisible ?? false) {
+            setupMainWindow()
+        }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -237,16 +356,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func quitApp() {
-        NSApp.terminate(nil)
+        userQuit()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        runtimeIOTimer?.invalidate()
         ioTimer?.invalidate()
+        diskTimer?.invalidate()
+        periodicCleanTimer?.invalidate()
+        procLiveTimer?.invalidate()
         model.persistDisk()
-        if let p = panel {
-            UserDefaults.standard.set(Double(p.frame.width), forKey: sizeWKey)
-            UserDefaults.standard.set(Double(p.frame.height), forKey: sizeHKey)
-        }
+        _ = model.runHelperSync(["--clean-on-quit"])
+        DaemonSupervisor.shared.stopAll()
+        VramAccelerator.shared.flushStatsNow()
+        persistPanelFrameNow()
     }
 }
