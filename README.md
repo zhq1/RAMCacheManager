@@ -42,7 +42,7 @@
 
 ### 5. 读写计量、在线速率与兜底
 - 状态页「读写」区分三类**真实块设备口径**：全机真实物理盘、全部内存卷、本系统内存盘⇄真实盘搬运，均显示今日累计 + 实时速率。
-- 「分软件实时」卡片显示可读应用名与读↑/写↓在线速率（10s 轮询，主进程内存保持 PID 快照做精确 10s 窗口差分，零额外写盘）；已排除系统/网卡后台守护与本程序自身采样开销；`.ram_proc_io.py --live` 在无内存基线时继承当日持久快照，程序重启后立刻给出窗口平均速率并标注离线缺口。
+- 「分软件实时」卡片带下拉切换口径，**默认「真实硬盘读写」**（`ioreg` 物理 SSD 全机真实速率；macOS 不提供按进程真实物理盘归属），可切「内存盘读写」（`ioreg ram://` 全部内存卷真实速率）或「分软件逻辑读写」（可读应用名 + 读↑/写↓，10s 精确窗口差分，零额外写盘，已排除系统/网卡后台守护与本程序自身采样开销）；选择持久化。`.ram_proc_io.py --live` 在无内存基线时继承当日持久快照并标注离线缺口。
 - 程序关闭期间已退出进程无法由 `rusage` 归属：采样间隔 ≥600s 时以内核 `ioreg` 物理盘差分写入 `offline_unattributed` 作为**物理写兜底参考**，并输出 `gap_sec`/`coverage`，绝不伪造分软件归属。
 
 ### 6. 智能分析、目录细分与隐私搜索
@@ -80,7 +80,7 @@ RAMCacheManager/
 
 ## 回归验证
 
-- `Engine/.test_ram_ui.py`：173 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件精确窗口实时速率与可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
+- `Engine/.test_ram_ui.py`：174 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
 - 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。

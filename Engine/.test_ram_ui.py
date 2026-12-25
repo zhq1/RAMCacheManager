@@ -6353,6 +6353,31 @@ print("SHARED_METRICS_DEDUP_OK")
         self.assertIn("SHARED_METRICS_DEDUP_OK", r.stdout)
 
 
+    def test_u174_proc_live_metric_picker_default_physical(self):
+        """分软件实时下拉切换分类：默认真实硬盘读写，可切内存盘/分软件逻辑，持久化。"""
+        core = read(SRC)
+        for needle in ('@Published var procLiveMetric: String = "physical"',
+                       'ud.string(forKey: "wb.ram.proclive.metric") ?? "physical"',
+                       'func setProcLiveMetric(_ value: String)',
+                       'UserDefaults.standard.set(value, forKey: "wb.ram.proclive.metric")',
+                       'Text("真实硬盘读写").tag("physical")',
+                       'Text("内存盘读写").tag("ramdisk")',
+                       'Text("分软件逻辑读写").tag("logical")',
+                       '.pickerStyle(.menu)',
+                       'accessibilityIdentifier("procLiveMetricPicker")',
+                       'accessibilityIdentifier("procLiveKernelRow")',
+                       'let rr = isPhys ? m.diskReadRateMiBps : m.ramReadRateMiBps',
+                       'let rw = isPhys ? m.diskWriteRateMiBps : m.ramWriteRateMiBps',
+                       '内核 ioreg 物理 SSD 全机真实速率'):
+            self.assertIn(needle, core, needle)
+        picker = core.split('accessibilityIdentifier("procLiveMetricPicker")')[0]
+        self.assertIn('Text("真实硬盘读写").tag("physical")', picker)
+        self.assertLess(picker.index('Text("真实硬盘读写").tag("physical")'),
+                        picker.index('Text("内存盘读写").tag("ramdisk")'))
+        self.assertLess(picker.index('Text("内存盘读写").tag("ramdisk")'),
+                        picker.index('Text("分软件逻辑读写").tag("logical")'))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

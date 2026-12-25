@@ -145,6 +145,7 @@ final class CacheState: ObservableObject {
     @Published var smartFoldersRamFreeMib: Double = 0
     @Published var smartFoldersRamFloorMib: Double = 0
     @Published var smartFoldersRamCapMib: Double = 0
+    @Published var procLiveMetric: String = "physical"
     @Published var procLiveRows: [ProcLiveRow] = []
     @Published var procLiveWindowSec: Double = 0
     @Published var procLiveGapSec: Double = 0
@@ -270,6 +271,8 @@ final class MonitorModel: ObservableObject {
         diskLastRead = ud.double(forKey: "wb.ram.disk.lastRead")
         diskLastTime = ud.double(forKey: "wb.ram.disk.lastTime")
         diskSeeded = ud.bool(forKey: "wb.ram.disk.seeded")
+        let metric = ud.string(forKey: "wb.ram.proclive.metric") ?? "physical"
+        cache.procLiveMetric = ["physical", "ramdisk", "logical"].contains(metric) ? metric : "physical"
         loadManualTier()
         loadLoginStatus()
         loadAutoClean()
@@ -426,6 +429,13 @@ final class MonitorModel: ObservableObject {
                     : "显存中暂无可恢复的冷日志"
             }
         }
+    }
+
+    /// 切换「分软件实时」口径：真实硬盘读写（默认）/ 内存盘读写 / 分软件逻辑读写
+    func setProcLiveMetric(_ value: String) {
+        guard ["physical", "ramdisk", "logical"].contains(value) else { return }
+        cache.procLiveMetric = value
+        UserDefaults.standard.set(value, forKey: "wb.ram.proclive.metric")
     }
 
     /// 分软件在线实时读写速率：主进程内存保持上一轮快照，按真实轮询窗口差分（精确 10s 窗口、零写盘）。
@@ -2848,29 +2858,70 @@ struct WidgetView: View {
                 if !live.isEmpty {
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                     SectionCard(title: "分软件实时",
-                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · 逻辑读写",
+                                subtitle: cache.procLiveMetric == "logical" ? "窗口 \(Int(cache.procLiveWindowSec))s · 逻辑" : "内核 ioreg · 2s",
                                 icon: "cpu", tint: cBlue) {
-                        ForEach(live) { row in
-                            HStack(spacing: 8) {
-                                Text(row.id)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(cText)
-                                    .lineLimit(1)
-                                Spacer(minLength: 6)
-                                Text("↑ \(fmtRate(row.readRate))")
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(cGreen)
-                                    .lineLimit(1)
-                                Text("↓ \(fmtRate(row.writeRate))")
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(cPurple)
-                                    .lineLimit(1)
+                        Picker("", selection: Binding(
+                            get: { self.model.cache.procLiveMetric },
+                            set: { self.model.setProcLiveMetric($0) }
+                        )) {
+                            Text("真实硬盘读写").tag("physical")
+                            Text("内存盘读写").tag("ramdisk")
+                            Text("分软件逻辑读写").tag("logical")
+                        }
+                        .pickerStyle(.menu)
+                        .frame(width: 160)
+                        .accessibilityIdentifier("procLiveMetricPicker")
+                        if cache.procLiveMetric == "logical" {
+                            ForEach(live) { row in
+                                HStack(spacing: 8) {
+                                    Text(row.id)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(cText)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
+                                    Text("↑ \(fmtRate(row.readRate))")
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundColor(cGreen)
+                                        .lineLimit(1)
+                                    Text("↓ \(fmtRate(row.writeRate))")
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundColor(cPurple)
+                                        .lineLimit(1)
+                                }
+                                .padding(.vertical, 2)
+                                .accessibilityIdentifier("procLiveRow")
                             }
-                            .padding(.vertical, 2)
-                            .accessibilityIdentifier("procLiveRow")
+                            Text("rusage 逻辑读写（含页缓存/内存盘写），仅作活跃度排名；真实盘写请切换「真实硬盘读写」")
+                                .font(.system(size: 9.5)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            let isPhys = cache.procLiveMetric == "physical"
+                            let rr = isPhys ? m.diskReadRateMiBps : m.ramReadRateMiBps
+                            let rw = isPhys ? m.diskWriteRateMiBps : m.ramWriteRateMiBps
+                            HStack(spacing: 10) {
+                                Text("读 ↑ \(fmtRate(rr))")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(cGreen)
+                                Spacer(minLength: 6)
+                                Text("写 ↓ \(fmtRate(rw))")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(cPurple)
+                            }
+                            .accessibilityIdentifier("procLiveKernelRow")
+                            Text(isPhys
+                                 ? "内核 ioreg 物理 SSD 全机真实速率（macOS 不提供按进程真实物理盘归属）"
+                                 : "内核 ioreg ram:// 全部内存卷真实速率（共享卷 + 微信/QQ 容器卷）")
+                                .font(.system(size: 9.5)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !live.isEmpty {
+                                Text("分软件逻辑活跃度：" + live.prefix(3).map { "\($0.id) \(fmtRate(max($0.readRate, $0.writeRate)))" }.joined(separator: " · "))
+                                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                                    .lineLimit(2)
+                                    .accessibilityIdentifier("procLiveRow")
+                            }
                         }
                     }
-                    .help("在线按软件读写速率（rusage 逻辑口径，含页缓存合并与内存盘写，仅用于活跃度与排名，不是真实物理盘写；真实物理盘写以第一行 ioreg 为准）。主程序内存保持上一轮 PID 快照，按真实 \(Int(cache.procLiveWindowSec)) 秒窗口差分；已排除系统/网卡后台与本程序自身采样开销，显示可读应用名与读↑/写↓速率。程序关闭期间已退出进程无法归属，内核 ioreg 物理盘差分作为兜底参考。")
+                    .help("下拉切换速率口径：默认「真实硬盘读写」显示内核 ioreg 物理 SSD 全机真实速率；「内存盘读写」显示内核 ioreg ram:// 全部内存卷真实速率；「分软件逻辑读写」显示按应用名聚合的 rusage 逻辑读写（窗口 \(Int(cache.procLiveWindowSec))s，已排除系统/网卡后台与本程序自身采样开销，仅作活跃度排名，不是真实物理盘写）。")
                 }
             }
         }
