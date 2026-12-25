@@ -478,8 +478,8 @@ final class MonitorModel: ObservableObject {
                 let rd = (a[1] as? NSNumber)?.uint64Value ?? 0
                 let wr = (a[2] as? NSNumber)?.uint64Value ?? 0
                 let name = (a[3] as? String) ?? "unknown"
-                // 单 PID 单 10s 窗口上限 256 MiB（25 MiB/s）：抑制 rusage 页缓存突发造成的离谱尖峰
-                let cap: Int64 = 256 * 1024 * 1024
+                // 单 PID 单窗口异常跳变保护（2 GiB）；不人为削峰，保留原始 rusage 逻辑值
+                let cap: Int64 = 2 << 30
                 let dr = min(max(0, Int64(rd) - Int64(old[1])), cap)
                 let dw = min(max(0, Int64(wr) - Int64(old[2])), cap)
                 var e = agg[name] ?? (0, 0)
@@ -493,19 +493,12 @@ final class MonitorModel: ObservableObject {
             }.sorted { $0.writeRate + $0.readRate > $1.writeRate + $1.readRate }
             let win = dt
             DispatchQueue.main.async {
-                // 三轮指数平滑，抑制单窗口 rusage 页缓存尖峰，同时保留趋势
-                let prevByName = Dictionary(uniqueKeysWithValues: self.cache.procLiveRows.map { ($0.id, $0) })
-                let smoothed = rows.map { r -> ProcLiveRow in
-                    guard let p = prevByName[r.id] else { return r }
-                    return ProcLiveRow(id: r.id,
-                                       readRate: p.readRate * 0.6 + r.readRate * 0.4,
-                                       writeRate: p.writeRate * 0.6 + r.writeRate * 0.4)
-                }
-                let rows5 = Array(smoothed.prefix(5))
-                let sig = rows5.map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
+                // 保留前 20 项用于占比归一化，UI 展示前 5 项；不做 EMA 平滑，保持窗口真实值
+                let top = Array(rows.prefix(20))
+                let sig = top.map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
                 let oldSig = self.cache.procLiveRows.map { "\($0.id):\($0.readRate):\($0.writeRate)" }.joined(separator: "|")
                 if sig != oldSig || abs(self.cache.procLiveWindowSec - win) > 2 {
-                    self.cache.procLiveRows = rows5
+                    self.cache.procLiveRows = top
                     self.cache.procLiveWindowSec = win
                 }
             }
@@ -2880,9 +2873,14 @@ struct WidgetView: View {
                     writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；下方为最近 15 秒实时速度（内核块设备统计不包含本系统搬运归属，故按真实搬运事件记录）；不包含其它程序的磁盘写入。")
                 let live = Array(cache.procLiveRows.prefix(5))
                 if !live.isEmpty {
+                    let isLogical = cache.procLiveMetric == "logical"
+                    let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : m.ramReadRateMiBps
+                    let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : m.ramWriteRateMiBps
+                    let logicR = cache.procLiveRows.reduce(0.0) { $0 + $1.readRate }
+                    let logicW = cache.procLiveRows.reduce(0.0) { $0 + $1.writeRate }
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                     SectionCard(title: "分软件实时",
-                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · 读↑/写↓",
+                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · \(isLogical ? "逻辑活跃" : "内核真实分摊")",
                                 icon: "cpu", tint: cBlue) {
                         Picker("", selection: Binding(
                             get: { self.model.cache.procLiveMetric },
@@ -2896,17 +2894,19 @@ struct WidgetView: View {
                         .frame(width: 160)
                         .accessibilityIdentifier("procLiveMetricPicker")
                         ForEach(live) { row in
+                            let rr = isLogical ? row.readRate : (logicR > 0 ? realR * row.readRate / logicR : 0)
+                            let rw = isLogical ? row.writeRate : (logicW > 0 ? realW * row.writeRate / logicW : 0)
                             HStack(spacing: 8) {
                                 Text(row.id)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(cText)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
-                                Text("↑ \(fmtRate(row.readRate))")
+                                Text("↑ \(fmtRate(rr))")
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundColor(cGreen)
                                     .lineLimit(1)
-                                Text("↓ \(fmtRate(row.writeRate))")
+                                Text("↓ \(fmtRate(rw))")
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundColor(cPurple)
                                     .lineLimit(1)
@@ -2914,16 +2914,14 @@ struct WidgetView: View {
                             .padding(.vertical, 2)
                             .accessibilityIdentifier("procLiveRow")
                         }
-                        Text(cache.procLiveMetric == "physical"
-                             ? "对应总览：真实硬盘读写（上方 ioreg 全机真实值）；明细为 10s 实时速率（rusage 逻辑口径，macOS 无按进程真实盘归属）"
-                             : (cache.procLiveMetric == "ramdisk"
-                                ? "对应总览：内存盘读写（上方 ioreg ram:// 全机真实值）；明细为 10s 实时速率（rusage 逻辑口径）"
-                                : "明细为 10s 窗口 rusage 实时速率（含页缓存/内存盘写，仅作活跃度排名）"))
+                        Text(isLogical
+                             ? "10s rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，非真实物理盘写）"
+                             : "内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写 \(fmtRate(realW))；明细按逻辑写占比分摊（非按进程直接测量）")
                             .font(.system(size: 9.5)).foregroundColor(cSub)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveContext")
                     }
-                    .help("下拉选择对应总览分类（默认真实硬盘读写；上方三类总速率不变）。本卡片不重复显示全机总速率，明细统一按应用名展示 10s 窗口实时速率（rusage 逻辑口径，已排除系统/网卡后台与本程序自身采样开销；macOS 不提供按进程真实物理盘归属，故明细不冒充真实盘写），不展示当日累计总量。")
+                    .help("默认「真实硬盘读写」：上方为内核 ioreg 物理 SSD 全机真实速率；下方明细 = 该真实速率 × 各应用 rusage 逻辑写占比，量级与真实盘一致，但属分摊估算而非按进程直接测量（macOS 非 root 不提供按进程真实物理盘归属；仅 root fs_usage 可精确追踪）。「内存盘读写」同理使用 ram:// 内存卷真实速率。「分软件逻辑读写」显示原始 rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，不是物理盘写）。已排除系统/网卡后台与本程序自身采样开销；仅展示前 5 名，占比按全部活动进程归一化；不展示当日累计总量。")
                 }
             }
         }

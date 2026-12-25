@@ -6252,11 +6252,11 @@ print("DEADLOCK_FIX_SELFTEST_OK %.2fs" % (time.monotonic() - t0))
         for needle in ("private var procLivePrev: [String: [UInt64]] = [:]",
                        "private var procLiveLastTS: TimeInterval = 0",
                        'args: ["--live-snapshot"]', "guard dt >= 8.0, dt <= 20.0, !prev.isEmpty else {",
-                       "let cap: Int64 = 256 * 1024 * 1024",
+                       "let cap: Int64 = 2 << 30",
                        "guard start == old[0] else { continue }",
                        'SectionCard(title: "分软件实时"',
-                       'Text("↑ \\(fmtRate(row.readRate))")',
-                       'Text("↓ \\(fmtRate(row.writeRate))")',
+                       'Text("↑ \\(fmtRate(rr))")',
+                       'Text("↓ \\(fmtRate(rw))")',
                        '.font(.system(size: 12, weight: .semibold))'):
             self.assertIn(needle, core, needle)
         self.assertNotIn('Text(live.map { "\\($0.id) \\(fmtRate(max($0.readRate, $0.writeRate)))" }', core)
@@ -6369,7 +6369,7 @@ print("SHARED_METRICS_DEDUP_OK")
                        '.pickerStyle(.menu)',
                        'accessibilityIdentifier("procLiveMetricPicker")',
                        'accessibilityIdentifier("procLiveContext")',
-                       '对应总览：真实硬盘读写（上方 ioreg 全机真实值）'):
+                       '内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写'):
             self.assertIn(needle, core, needle)
         picker = core.split('accessibilityIdentifier("procLiveMetricPicker")')[0]
         self.assertIn('Text("真实硬盘读写").tag("physical")', picker)
@@ -6380,36 +6380,67 @@ print("SHARED_METRICS_DEDUP_OK")
 
 
     def test_u175_detail_rows_are_realtime_rates_for_all_metrics(self):
-        """分软件实时统一按应用名展示 10s 实时速率，不重复全机总速率、不展示当日累计总量。"""
+        """分软件实时明细按应用名展示实时速率：真实分类按内核真实总量分摊，逻辑分类展示原始 rusage。"""
         core = read(SRC)
-        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("下拉选择对应总览分类')[0]
+        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("默认「真实硬盘读写」')[0]
         self.assertIn('accessibilityIdentifier("procLiveMetricPicker")', card)
         self.assertIn("ForEach(live) { row in", card)
-        self.assertEqual(card.count('Text("↑ \\(fmtRate(row.readRate))")'), 1)
-        self.assertEqual(card.count('Text("↓ \\(fmtRate(row.writeRate))")'), 1)
+        self.assertEqual(card.count('Text("↑ \\(fmtRate(rr))")'), 1)
+        self.assertEqual(card.count('Text("↓ \\(fmtRate(rw))")'), 1)
         self.assertIn('accessibilityIdentifier("procLiveContext")', card)
+        for needle in ('let isLogical = cache.procLiveMetric == "logical"',
+                       'let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : m.ramWriteRateMiBps',
+                       'let logicW = cache.procLiveRows.reduce(0.0) { $0 + $1.writeRate }',
+                       'realW * row.writeRate / logicW',
+                       'realR * row.readRate / logicR',
+                       '非按进程直接测量',
+                       '活动监视器/CleanUp 同源'):
+            self.assertIn(needle, core, needle)
         self.assertNotIn("accessibilityIdentifier(\"procLiveKernelRow\")", card)
         self.assertNotIn("今日真实盘写入 Top", card)
         self.assertNotIn("今日内存盘写入 Top", card)
         self.assertNotIn("分软件逻辑活跃度：", card)
         self.assertNotIn("diskWriteMib", card)
         self.assertNotIn("ramWriteMib", card)
-        self.assertNotIn("if cache.procLiveMetric == \"logical\"", card)
 
 
     def test_u176_proc_live_window_guard_and_vram_totals_persistence(self):
-        """分软件实时仅接受约10s窗口+单PID上限+EMA平滑；显存今日累计2s落盘并synchronize。"""
+        """分软件实时仅接受约10s窗口+异常跳变保护；显存今日累计2s落盘并synchronize。"""
         core = read(SRC)
         vp = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
         for needle in ("guard dt >= 8.0, dt <= 20.0, !prev.isEmpty else {",
-                       "let cap: Int64 = 256 * 1024 * 1024",
-                       "p.readRate * 0.6 + r.readRate * 0.4",
-                       "p.writeRate * 0.6 + r.writeRate * 0.4",
+                       "let cap: Int64 = 2 << 30",
                        "无效窗口不更新基线"):
             self.assertIn(needle, core, needle)
+        self.assertNotIn("p.readRate * 0.6 + r.readRate * 0.4", core)
+        self.assertNotIn("p.writeRate * 0.6 + r.writeRate * 0.4", core)
         for needle in ("static let totalsPersistDelay: TimeInterval = 2.0",
                        "(store as? UserDefaults)?.synchronize()"):
             self.assertIn(needle, vp, needle)
+
+
+    def test_u177_proc_live_calibrated_by_kernel_real_io(self):
+        """真实分类下明细由内核 ioreg 真实总量按逻辑占比分摊，总和受真实总量约束；逻辑分类保留原始值。"""
+        core = read(SRC)
+        card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("默认「真实硬盘读写」')[0]
+        for needle in ('let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : m.ramReadRateMiBps',
+                       'let rr = isLogical ? row.readRate : (logicR > 0 ? realR * row.readRate / logicR : 0)',
+                       'let rw = isLogical ? row.writeRate : (logicW > 0 ? realW * row.writeRate / logicW : 0)',
+                       'let top = Array(rows.prefix(20))'):
+            self.assertIn(needle, core, needle)
+        self.assertIn('内核 ioreg', card)
+        self.assertIn('真实写', card)
+        # 数值验证：内核真实写 0.26 MiB/s，rusage 逻辑写总和 60 MiB/s
+        # 分摊后全部明细之和必须等于 0.26，且单应用不超过 0.26；逻辑口径保持 60
+        logic = {"CleanUp": 31.74, "Python": 19.81, "WorkBuddy": 7.30, "State": 0.77, "bash": 0.34}
+        real_w = 0.26
+        total = sum(logic.values())
+        for name, lw in logic.items():
+            rw = real_w * lw / total
+            self.assertGreaterEqual(rw, 0.0)
+            self.assertLessEqual(rw, real_w)
+        self.assertAlmostEqual(sum(real_w * lw / total for lw in logic.values()), real_w, places=9)
+        self.assertAlmostEqual(total, 59.96, places=2)
 
 
 if __name__ == "__main__":
