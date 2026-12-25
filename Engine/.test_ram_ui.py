@@ -6200,6 +6200,41 @@ finally:
         self.assertIn("SELFTEST_OK_FMT", r.stdout)
 
 
+    def test_u171_vram_publish_deadlock_and_finder_mtime(self):
+        """修复主线程/helper线程 @Published 锁序死锁；Finder 显示真实构建日期。"""
+        vp = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
+        tier = read(os.path.join(SOURCES, "App", "VramLogTier.swift"))
+        installer = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
+        ci = read(os.path.join(ROOT, ".github", "workflows", "build.yml"))
+        for needle in ("private let statsPublishLock = NSRecursiveLock()",
+                       "private var statsFlushScheduled = false",
+                       "private func enqueueStatsPublish(",
+                       "DispatchQueue.main.async { [weak self] in self?.flushStatsOnMain() }",
+                       "private func flushStatsOnMain()",
+                       "func peekRaw(key: String) -> Data?"):
+            self.assertIn(needle, vp, needle)
+        body = vp.split("private func refreshStats()")[1].split("private func enqueueStatsPublish(")[0]
+        self.assertNotIn("capacityBytes = s.capacityBytes", body)
+        self.assertNotIn("accumulateTotals(", body)
+        self.assertIn("accelerator.peekRaw(key: Self.manifestKey)", tier)
+        self.assertIn('touch "$app/Contents/MacOS" "$app/Contents" "$app"', installer)
+        self.assertIn('touch "$APP/Contents/MacOS" "$APP/Contents" "$APP"', ci)
+        # 真实编译日期自检：后台线程高频写入与主线程读取并发，不得卡死
+        code = r"""
+import os, subprocess, sys, time
+BIN = sys.argv[1]
+env = dict(os.environ, WB_RAM_UI_SELFTEST_FMT="1")
+t0 = time.monotonic()
+r = subprocess.run([BIN], capture_output=True, text=True, env=env, timeout=30)
+assert r.returncode == 0 and "SELFTEST_OK_FMT" in r.stdout, r.stdout + r.stderr
+print("DEADLOCK_FIX_SELFTEST_OK %.2fs" % (time.monotonic() - t0))
+"""
+        r = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code, BIN],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("DEADLOCK_FIX_SELFTEST_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

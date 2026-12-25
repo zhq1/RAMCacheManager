@@ -305,6 +305,14 @@ final class VramAccelerator: ObservableObject {
     @Published private(set) var lastMessage: String = ""
     @Published private(set) var lastSelfTestOK: Bool?
 
+    /// 统计发布串行化：@Published 写入必须回到主线程合并执行，
+    /// 禁止在 SwiftUI body 求值或后台 helper 线程中同步触发 Combine/SwiftUI 锁。
+    private let statsPublishLock = NSRecursiveLock()
+    private var pendingStats: VramHotCache.Stats?
+    private var pendingLimitBytes: Int = 0
+    private var pendingStatsReset = false
+    private var statsFlushScheduled = false
+
     init(store: AppAppearanceStore = UserDefaults.standard,
          deviceProvider: @escaping () -> MTLDevice? = { MTLCreateSystemDefaultDevice() },
          allDevicesProvider: @escaping () -> [MTLDevice] = { MTLCopyAllDevices() }) {
@@ -596,25 +604,55 @@ final class VramAccelerator: ObservableObject {
         lastMessage = "已重置今日累计仪表"
     }
 
+    /// 仅采集快照并投递到主线程合并发布；绝不在调用线程同步写 @Published。
     private func refreshStats() {
-        guard let c = cache else {
+        if let c = cache {
+            let s = c.snapshot()
+            enqueueStatsPublish(snapshot: s, limit: c.limitBytes, reset: false)
+        } else {
+            enqueueStatsPublish(snapshot: nil, limit: 0, reset: true)
+        }
+    }
+
+    private func enqueueStatsPublish(snapshot: VramHotCache.Stats?, limit: Int, reset: Bool) {
+        statsPublishLock.lock()
+        pendingStats = snapshot
+        pendingLimitBytes = limit
+        pendingStatsReset = reset
+        let shouldSchedule = !statsFlushScheduled
+        statsFlushScheduled = true
+        statsPublishLock.unlock()
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in self?.flushStatsOnMain() }
+    }
+
+    private func flushStatsOnMain() {
+        statsPublishLock.lock()
+        let s = pendingStats
+        let lim = pendingLimitBytes
+        let needReset = pendingStatsReset
+        pendingStats = nil
+        pendingStatsReset = false
+        statsFlushScheduled = false
+        statsPublishLock.unlock()
+        if needReset || s == nil {
             resetStats()
             limitBytes = 0
             return
         }
-        let s = c.snapshot()
-        capacityBytes = s.capacityBytes
-        usedBytes = s.usedBytes
-        entryCount = s.entryCount
-        writes = s.writes
-        reads = s.reads
-        verifyFailures = s.verifyFailures
-        rejected = s.rejected
-        bytesWritten = s.bytesWritten
-        bytesRead = s.bytesRead
-        limitBytes = c.limitBytes
-        accumulateTotals(writes: s.writes, reads: s.reads, bw: s.bytesWritten,
-                         br: s.bytesRead, vf: s.verifyFailures, rj: s.rejected)
+        guard let st = s else { return }
+        capacityBytes = st.capacityBytes
+        usedBytes = st.usedBytes
+        entryCount = st.entryCount
+        writes = st.writes
+        reads = st.reads
+        verifyFailures = st.verifyFailures
+        rejected = st.rejected
+        bytesWritten = st.bytesWritten
+        bytesRead = st.bytesRead
+        limitBytes = lim
+        accumulateTotals(writes: st.writes, reads: st.reads, bw: st.bytesWritten,
+                         br: st.bytesRead, vf: st.verifyFailures, rj: st.rejected)
     }
 
     @discardableResult
@@ -717,6 +755,12 @@ final class VramAccelerator: ObservableObject {
         let ok = c.put(key: key, data: data)
         refreshStats()
         return ok
+    }
+
+    /// 只读读回显存热缓存，不触发统计发布（供 SwiftUI body 求值期间读取清单使用）。
+    func peekRaw(key: String) -> Data? {
+        guard enabled, let c = cache else { return nil }
+        return c.load(key: key)
     }
 
     /// 原始字节读回显存热缓存。

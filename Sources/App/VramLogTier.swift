@@ -47,7 +47,7 @@ final class VramLogTier: ObservableObject {
     }
 
     private func readManifest() -> [[String: Any]] {
-        guard let data = accelerator.readRaw(key: Self.manifestKey),
+        guard let data = accelerator.peekRaw(key: Self.manifestKey),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
         return arr
     }

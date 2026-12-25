@@ -411,7 +411,6 @@ cmd_ui() {
     build)
       mkdir -p "$app/Contents/MacOS"
       cp "$REPO/Sources/App/Info.plist" "$app/Contents/Info.plist"
-      plutil -replace WBBuildDate -string "$(date '+%Y-%m-%d %H:%M:%S')" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
       mkdir -p "$app/Contents/Resources"
       cp "$REPO/Resources/daemon_manifest.json" "$app/Contents/Resources/daemon_manifest.json"
       if command -v swiftc >/dev/null 2>&1; then
@@ -421,6 +420,9 @@ cmd_ui() {
           -o "$tmp/RAMCacheManager" >/dev/null 2>&1; then
           cp "$tmp/RAMCacheManager" "$bin"
           chmod +x "$bin"
+          # 编译完成后写入真实编译日期；同步更新 .app 目录 mtime，避免 Finder 仍显示旧日期
+          plutil -replace WBBuildDate -string "$(date '+%Y-%m-%d %H:%M:%S')" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+          touch "$app/Contents/MacOS" "$app/Contents" "$app"
           codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
           echo "已构建主 App: $bin"
         else

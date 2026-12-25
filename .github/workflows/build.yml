@@ -31,7 +31,6 @@ jobs:
           APP="build/Release/RAMCacheManager.app"
           mkdir -p "$APP/Contents/MacOS"
           cp Sources/App/Info.plist "$APP/Contents/Info.plist"
-          plutil -replace WBBuildDate -string "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$APP/Contents/Info.plist"
           mkdir -p "$APP/Contents/Resources"
           cp Resources/daemon_manifest.json "$APP/Contents/Resources/daemon_manifest.json"
           SRC=(Sources/App/*.swift Sources/Views/*.swift)
@@ -39,6 +38,8 @@ jobs:
           swiftc -O -target arm64-apple-macos12.0 -framework Cocoa -framework SwiftUI "${SRC[@]}" -o build/RAMCacheManager_arm64
           lipo -create build/RAMCacheManager_x86_64 build/RAMCacheManager_arm64 -output "$APP/Contents/MacOS/RAMCacheManager"
           chmod +x "$APP/Contents/MacOS/RAMCacheManager"
+          plutil -replace WBBuildDate -string "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$APP/Contents/Info.plist"
+          touch "$APP/Contents/MacOS" "$APP/Contents" "$APP"
           codesign --force --deep --sign - "$APP"
 
       - name: Create DMG
