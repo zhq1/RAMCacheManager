@@ -6651,6 +6651,8 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("split(separator: \" \").map(String.init)", src)
         self.assertIn("out.sorted { $0.swappedMiB > $1.swappedMiB }", src)
         self.assertIn("@Published var swapTop: [SwapProc] = []", src)
+        self.assertIn("func collectSwapTop(limit: Int = 4, candidates: Int = 18)", src)
+        self.assertIn("RSS Top 18", src)
 
     def test_v07_real_vmmap_swapped_parse(self):
         """真机 vmmap TOTAL SWAPPED 列可解析为真实 MiB。"""

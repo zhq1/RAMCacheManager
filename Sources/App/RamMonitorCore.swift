@@ -2499,7 +2499,7 @@ func parseVmmapSwappedMiB(_ text: String) -> Double? {
     return nil
 }
 
-func collectSwapTop(limit: Int = 4, candidates: Int = 10) -> [SwapProc] {
+func collectSwapTop(limit: Int = 4, candidates: Int = 18) -> [SwapProc] {
     var pids: [pid_t] = []
     let n = wb_proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
     guard n > 0 else { return [] }
