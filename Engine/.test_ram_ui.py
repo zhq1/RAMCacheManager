@@ -5888,7 +5888,7 @@ finally:
                     "VOLATILE_MAX_AGE_HOURS=", "--rotate-logs",
                     "volatile_max_mib=%s", "volatile_trim_ready=1",
                     "不检查 Chrome、不重建卷、不换链", "独立可变区轮转优先",
-                    "整卷降档由 Chrome 退出边沿自动执行"):
+                    "shared_mtime_idle 120", "不依赖任何程序退出"):
             self.assertIn(tok, sh, tok)
         self.assertGreaterEqual(sh.count("trim_volatile"), 4)
         for tok in ('VOLATILE_LOG_MAX_MIB = int(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_MIB", "128"))',
@@ -6524,13 +6524,13 @@ print("SHARED_METRICS_DEDUP_OK")
 
 
     def test_u180_per_app_independent_pending_and_backing_relink(self):
-        """扩容解绑 Chrome、已回退 backing 的托管软链可独立重新纳入，文案无 Chrome 依赖。"""
+        """扩缩容完全解绑 Chrome、已回退 backing 的托管软链可独立重新纳入，文案无 Chrome 依赖。"""
         sh = read("Scripts/chrome_ram_disk.sh")
         ensure = sh.split("ensure() {")[1].split("\n# 输出默认 Chrome")[0]
-        # 扩容不受 default_chrome_running 阻塞；仅降档受 Chrome 退出边沿约束
-        self.assertIn('if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then',
+        # 扩容与降档均由内部数据量与 mtime 静默决定，不看 default_chrome_running
+        self.assertIn('if [ "$want" -lt "$mounted" ] && { [ "$allow_shrink" -ne 1 ] || ! shared_mtime_idle 120; }; then',
                       ensure)
-        self.assertNotIn("if default_chrome_running || { [ \"$want\" -lt \"$mounted\" ]", ensure)
+        self.assertNotIn("default_chrome_running", ensure)
         self.assertIn("resize_ram", ensure)
 
         ap = read("Engine/.ram_apps.py")

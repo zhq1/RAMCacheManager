@@ -1005,6 +1005,19 @@ default_chrome_running() {
   return 1
 }
 
+# 共享卷内文件 mtime 静默判定：不依赖任何程序退出，只看数据是否停止写入
+shared_mtime_idle() {
+  local sec="${1:-120}" newest=0 now m f
+  [ -d "$MNT" ] || return 0
+  now="$(date +%s)"
+  while IFS= read -r f; do
+    m="$(stat -f %m "$f" 2>/dev/null || echo 0)"
+    [ "$m" -gt "$newest" ] && newest="$m"
+  done < <(find "$MNT" -type f 2>/dev/null | head -300)
+  [ "$newest" -eq 0 ] && return 0
+  [ $((now - newest)) -ge "$sec" ]
+}
+
 ensure() {
   local avail phys want mounted shrink_floor allow_shrink
   read_learn
@@ -1017,11 +1030,11 @@ ensure() {
 
   if [ "$want" -eq 0 ]; then
     if [ "$mounted" -gt 0 ]; then
-      if default_chrome_running; then
+      if ! shared_mtime_idle 120; then
         trim_volatile
         PENDING_RESIZE=1
         write_state
-        log "可用内存 ${avail}MiB 偏低；独立可变区已按 ${VOLATILE_MAX_MIB}MiB/${VOLATILE_MAX_AGE_HOURS}h 清理，整卷卸载将在 Chrome 退出边沿自动执行（无需手动关闭程序）"
+        log "可用内存 ${avail}MiB 偏低；共享卷近 120s 仍有写入，独立可变区已清理，待数据静默后自动内部回写并卸载（无需等待任何程序退出）"
       else
         writeback flush
         restore_profile_cache_links
@@ -1066,12 +1079,12 @@ ensure() {
       LOW_STREAK=0
       allow_shrink=1
     fi
-    # 仅「降档」受 Chrome 退出边沿约束；「扩容」按任一程序的待纳入需求即时执行，不等待 Chrome，
-    # 保证每个程序独立加入内存盘、互不牵连。扩容采用先复制后切换（resize_ram），不丢数据。
-    if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then
+    # 扩缩容完全由内存盘内部数据量与 mtime 活跃度决定，不绑定任何程序退出；
+    # 扩容即时执行；降档要求连续低占用且共享卷近 120s 无写入，避免复制窗口丢失活跃缓存。
+    if [ "$want" -lt "$mounted" ] && { [ "$allow_shrink" -ne 1 ] || ! shared_mtime_idle 120; }; then
       PENDING_RESIZE=1
       write_state
-      log "期望 ${want}MiB / 当前 ${mounted}MiB，占用 ${CUR_TOTAL_MIB}MiB；可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行（${LOW_STREAK}/${LOW_STREAK_NEED} 次低占用，pending_resize=1）"
+      log "期望 ${want}MiB / 当前 ${mounted}MiB，占用 ${CUR_TOTAL_MIB}MiB；待低占用连续且共享卷 120s 静默后自动内部复制降档（不依赖任何程序退出，${LOW_STREAK}/${LOW_STREAK_NEED}）"
       mkdir -p "$MNT/Default" 2>/dev/null || true
       ensure_profile_cache_links
       writeback ensure

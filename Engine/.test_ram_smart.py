@@ -142,12 +142,13 @@ class RamSmartTest(unittest.TestCase):
             self.assertEqual(json.loads(out.stdout)["deleted_files"], 0)
             self.assertTrue(os.path.exists(p))
 
-    def test_s09_chrome_running_blocks_downscale_only(self):
-        """仅降档受 Chrome 退出边沿约束；扩容按任一程序需求即时执行，互不牵连。"""
+    def test_s09_shared_volume_scale_decoupled_from_chrome(self):
+        """S09：共享卷扩缩容由内部数据量与 mtime 静默决定，不绑定 Chrome 退出。"""
         s = read("Scripts/chrome_ram_disk.sh")
-        self.assertIn('if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then', s)
-        self.assertNotIn('if default_chrome_running || { [ "$want" -lt "$mounted" ]', s)
-        self.assertIn("可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行", s)
+        self.assertIn("shared_mtime_idle()", s)
+        self.assertIn('if [ "$want" -lt "$mounted" ] && { [ "$allow_shrink" -ne 1 ] || ! shared_mtime_idle 120; }; then', s)
+        self.assertNotIn('if [ "$want" -lt "$mounted" ] && { default_chrome_running', s)
+        self.assertIn("不依赖任何程序退出", s)
 
     def test_s10_existing_capacity_matrix_unchanged(self):
         cases = [

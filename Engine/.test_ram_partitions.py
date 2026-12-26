@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -520,7 +521,7 @@ class PartitionTests(unittest.TestCase):
         orig_free = self.m.free_mib
         self.m.free_mib = lambda mnt: 10.0 if self.m.mount_path("qq") == mnt else 240.0
         try:
-            b = self.m.auto_balance()
+            b = self.m.auto_balance(idle_sec=0)
             self.assertEqual(b["borrowed"], [{"key": "qq_caches", "from": "qq", "to": "workbuddy"}])
             e = self.m.load_index()["targets"]["qq_caches"]
             self.assertEqual(e["borrowed_from"], "workbuddy")
@@ -530,7 +531,7 @@ class PartitionTests(unittest.TestCase):
             self.m.free_mib = orig_free
         self.m.free_mib = lambda mnt: 240.0
         try:
-            b2 = self.m.auto_balance()
+            b2 = self.m.auto_balance(idle_sec=0)
             self.assertEqual(b2["returned"], ["qq_caches"])
             e2 = self.m.load_index()["targets"]["qq_caches"]
             self.assertIsNone(e2["borrowed_from"])
@@ -762,6 +763,182 @@ class PartitionTests(unittest.TestCase):
         t = self._backing_target("qq_caches", "INIT")
         self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
         self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+
+    def test_p55_reconcile_links_fixes_index_drift(self):
+        """P55：实链在共享卷而索引记 backing 时以真实软链回写；外部软链不接管。"""
+        t = self._backing_target("qq_caches", "DRIFT")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        # 模拟外部重建把软链指回共享卷，索引仍记专有卷
+        shared_dir = os.path.join(self.m.SHARED_MNT, "Apps", "qq_caches")
+        os.makedirs(shared_dir, exist_ok=True)
+        os.unlink(t["src"])
+        os.symlink(shared_dir, t["src"])
+        ext_dir = os.path.join(self.tmp, "external_logs")
+        os.makedirs(ext_dir)
+        ext_src = os.path.join(self.tmp, "src", "external_logs")
+        os.symlink(ext_dir, ext_src)
+        ext_t = {"key": "external_logs", "src": ext_src, "backing": "", "app": "QQ", "name": "QQ/ext"}
+        r = self.m.reconcile_links(targets=[t, ext_t])
+        self.assertEqual(r["fixed"], ["qq_caches"])
+        self.assertEqual(r["added"], [])
+        e = self.m.load_index()["targets"]["qq_caches"]
+        self.assertEqual(os.path.realpath(e["dest"]), os.path.realpath(shared_dir))
+        self.assertEqual(e["vol_key"], "")
+        self.assertNotIn("external_logs", self.m.load_index()["targets"])
+
+    def test_p56_p57_volume_activity_mtime(self):
+        """P56/P57：文件 mtime 活跃度与签名随写入变化。"""
+        self._make_vol("system", 64)
+        t = self._backing_target("system_helpd", "HOT")
+        self.assertTrue(self.m.switch_app_volume("System", [t])["ok"])
+        idx = self.m.load_index()
+        act = self.m.volume_activity(idx, "system")
+        self.assertLess(act["max_age_sec"], 120)
+        self.assertEqual(act["files"], 1)
+        hot_sig = act["signature"]
+        f = os.path.join(idx["targets"]["system_helpd"]["dest"], "a.txt")
+        old = time.time() - 300
+        os.utime(f, (old, old))
+        cold = self.m.volume_activity(idx, "system")
+        self.assertGreaterEqual(cold["max_age_sec"], 120)
+        self.assertNotEqual(cold["signature"], hot_sig)
+
+    def test_p58_system_dev_reclaim_by_mtime_not_app_running(self):
+        """P58：System/Dev 用 mtime 静默+连续低载回收，不看 app_running。"""
+        self._make_vol("system", 64)
+        t = self._backing_target("system_helpd", "COLD")
+        t["policy"] = "cache"  # System/Dev 真实策略均为 cache
+        self.assertTrue(self.m.switch_app_volume("System", [t])["ok"])
+        f = os.path.join(self.m.load_index()["targets"]["system_helpd"]["dest"], "a.txt")
+        old = time.time() - 300
+        os.utime(f, (old, old))
+        apps = self._load_apps()
+        apps._partition_mod = lambda: self.m
+        apps.TARGETS = [t]
+        apps.app_running = lambda a: False
+        apps._RECLAIM_IDLE_ROUNDS.clear()
+        apps._MTIME_SIGNATURE.clear()
+        apps._RECLAIM_WAIT_RUNNING.clear()
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 63.0 if self.m.mount_path("system") == mnt else orig_free(mnt)
+        try:
+            r1 = apps.partition_tick()  # 建立签名基线
+            self.assertNotIn("system", r1["reclaimed"])
+            apps.partition_tick()
+            apps.partition_tick()
+            r4 = apps.partition_tick()  # 连续 3 轮签名稳定且低载
+            self.assertIn("system", r4["reclaimed"])
+            self.assertEqual(os.readlink(t["src"]), t["backing"])
+            self.assertFalse(self.m.is_mounted(self.m.mount_path("system")))
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p59_shared_volume_registration(self):
+        """P59：共享卷登记进统一索引，卸载后自动移除。"""
+        os.makedirs(self.m.SHARED_MNT, exist_ok=True)
+        self.mounts["/dev/disk200"] = self.m.SHARED_MNT
+        r = self.m.ensure_shared_volume()
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["registered"])
+        idx = self.m.load_index()
+        self.assertEqual(idx["volumes"]["shared"]["kind"], "shared")
+        self.assertEqual(idx["volumes"]["shared"]["dev"], "/dev/disk200")
+        self.mounts.pop("/dev/disk200", None)
+        r2 = self.m.ensure_shared_volume()
+        self.assertFalse(r2["registered"])
+        self.assertNotIn("shared", self.m.load_index()["volumes"])
+
+    def test_p60_p61_shared_targets_and_unified_scale(self):
+        """P60/P61：共享卷目标 RAM→RAM 迁入专有卷；统一调度不误操作 shared 卷。"""
+        t = self._shared_target("qq_caches", "FROM-SHARED", app="QQ")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        self.assertEqual(os.readlink(t["src"]),
+                         os.path.join(self.m.mount_path("qq"), "qq_caches"))
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+                         {"a.txt": "FROM-SHARED"})
+        self.assertFalse(os.path.exists(t["backing"]))
+        os.makedirs(self.m.SHARED_MNT, exist_ok=True)
+        self.mounts["/dev/disk201"] = self.m.SHARED_MNT
+        self.assertTrue(self.m.ensure_shared_volume()["registered"])
+        self.assertEqual(self.m.auto_scale_volumes()["events"], [])
+        self.assertFalse(self.m.reclaim_idle_volume("shared")["ok"])
+        self.assertEqual(self.m.auto_balance()["borrowed"], [])
+        self.assertIn("shared", self.m.load_index()["volumes"])
+
+    def test_p62_no_borrow_return_oscillation(self):
+        """P62：专有卷余量不足以容纳归还后余量时，不触发借出→同轮归还振荡。"""
+        self._make_vol("qq", 64)
+        self._make_vol("workbuddy", 64)
+        t = self._backing_target("workbuddy_caches", "OSC")
+        t["app"] = "WorkBuddy"
+        self.assertTrue(self.m.switch_app_volume("WorkBuddy", [t])["ok"])
+        idx = self.m.load_index()
+        idx["targets"]["workbuddy_caches"]["size_mib"] = 40.0
+        self.m.save_index(idx)
+        free = {"workbuddy": 21.0, "qq": 200.0}
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: free.get(os.path.basename(mnt), orig_free(mnt))
+        try:
+            r1 = self.m.auto_balance(idle_sec=0)
+            self.assertEqual(r1["returned"], [])  # 借出后余量不足以立刻归还
+            self.assertEqual(len(r1["borrowed"]), 1)
+            e = self.m.load_index()["targets"]["workbuddy_caches"]
+            self.assertEqual(e["borrowed_from"], "qq")
+            r2 = self.m.auto_balance(idle_sec=0)
+            self.assertEqual(r2["borrowed"], [])
+            self.assertEqual(r2["returned"], [])  # 不重复借用、不振荡
+            self.assertEqual(self.m.load_index()["targets"]["workbuddy_caches"]["borrowed_from"], "qq")
+            # 专有卷真正腾出空间（size 40 + 32 余量）后自动归还
+            free["workbuddy"] = 75.0
+            r3 = self.m.auto_balance(idle_sec=0)
+            self.assertEqual(r3["returned"], ["workbuddy_caches"])
+            self.assertIsNone(self.m.load_index()["targets"]["workbuddy_caches"].get("borrowed_from"))
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p63_no_cross_volume_borrow_of_active_dir(self):
+        """P63：mtime 活跃的目录禁止跨卷借用，静默后方可借用。"""
+        self._make_vol("qq", 64)
+        self._make_vol("workbuddy", 64)
+        t = self._backing_target("workbuddy_caches", "ACTIVE")
+        t["app"] = "WorkBuddy"
+        self.assertTrue(self.m.switch_app_volume("WorkBuddy", [t])["ok"])
+        idx = self.m.load_index()
+        idx["targets"]["workbuddy_caches"]["size_mib"] = 40.0
+        self.m.save_index(idx)
+        dest = idx["targets"]["workbuddy_caches"]["dest"]
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 10.0 if self.m.mount_path("workbuddy") == mnt else 200.0
+        try:
+            r1 = self.m.auto_balance()
+            self.assertEqual(r1["borrowed"], [])  # 活跃写入，禁止搬运
+            self.assertIsNone(self.m.load_index()["targets"]["workbuddy_caches"].get("borrowed_from"))
+            old = time.time() - 300
+            os.utime(os.path.join(dest, "a.txt"), (old, old))
+            r2 = self.m.auto_balance()
+            self.assertEqual(len(r2["borrowed"]), 1)
+            self.assertEqual(self.m.load_index()["targets"]["workbuddy_caches"]["borrowed_from"], "qq")
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p64_resize_detach_busy_keeps_old_volume_data(self):
+        """P64：resize 卸载旧卷失败时旧卷数据与软链保持完整（先复制后切换）。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        orig_detach = self.m.detach_volume
+        self.m.detach_volume = lambda key, idx=None, force=False: (
+            {"ok": False, "error": "Resource busy"} if key == "qq" and force
+            else orig_detach(key, idx, force))
+        try:
+            r = self.m.resize_volume("qq", 128)
+            self.assertFalse(r["ok"])
+            self.assertIn("busy", r["error"])
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+                             {"a.txt": "SAFE"})
+            self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+        finally:
+            self.m.detach_volume = orig_detach
 
 
 if __name__ == "__main__":

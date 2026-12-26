@@ -21,8 +21,9 @@
 ## 功能总览
 
 ### 1. 内存盘与动态容量
-- 共享卷（`/Volumes/ChromeRAMCache`，默认 1280 MiB，可 1–16 GiB 手动档位）动态右调：按占用、峰值、可用内存和退避预算调档；扩容即时执行，缩容迟滞防抖。
-- 高频可变日志**独立卷** `WBVolatileLogs`（默认 192 MiB，挂载到 `$RAM_HOME/WBVolatileLogs`，无需 `/Volumes` 写权限或 sudo）：`user_auto_*` 日志从共享卷迁出并原子切换软链，使日志轮转与共享卷缩容**完全不依赖 Chrome 退出**。
+- 共享卷（`/Volumes/ChromeRAMCache`）已登记进 `partition_index.json`（`kind=shared`），与程序卷同一套索引调度；动态右调/缩容由卷内实际数据量与文件 mtime 静默度决定（连续低占用 + 120s 无写入即内部复制降档），**不绑定 Chrome 或其它程序退出**。扩容即时执行，缩容迟滞防抖。
+- 程序卷（QQ / WorkBuddy / Safari / System / Dev 等）各自独立 `ram://` 小卷，不足自动 +64 MiB、低载 64 MiB 对齐缩容、退出或持续空闲则落 backing 后卸载整卷释放真实内存；`System`/`Dev` 等无可靠进程判据的应用改用文件 mtime 活跃度 + 签名稳定判定，不依赖任何其它程序。`reconcile_links()` 以真实软链为准回写索引，防止外部重建造成索引漂移。
+- 高频可变日志**独立卷** `WBVolatileLogs`（挂载到 `$RAM_HOME/WBVolatileLogs`，无需 `/Volumes` 写权限或 sudo）：`user_auto_*` 日志从共享卷迁出并原子切换软链，不纳入程序卷索引。
 - 社交独立卷（微信多账户 / QQ）按设备号 `nobrowse`，按实际挂载容量计算高水位（修复了配置上限与真实卷容量不一致导致清理永不触发的缺陷）。
 - 块分区智能调度（`Engine/.ram_blocks.py`）：`hdiutil` 设备号动态解析，不硬编码 `disk1`。
 
@@ -82,7 +83,7 @@ RAMCacheManager/
 ## 回归验证
 
 - `Engine/.test_ram_ui.py`：180 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
-- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(28，统一内存盘逻辑视图、重启自愈、空闲回收与动态调度 P01–P54)、`.test_ram_discover.py`(6，通用识别与保护语义 D01–D08)。
+- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(36，统一内存盘逻辑视图、重启自愈、mtime 活跃度回收、共享卷统一调度、跨卷搬运防振荡与 resize 数据安全 P01–P64)、`.test_ram_discover.py`(6，通用识别与保护语义 D01–D08)。
 - 统一内存盘（程序只见固定路径，物理分块透明）：`Engine/.ram_partitions.py` 以 `partition_index.json` 为索引管理多块 `ram://` 分块，提供创建/卸载/在线扩容与缩容（`resize_volume` 新建→迁移→接管原挂载点）、RAM→RAM 复制迁移、跨卷借用与 `reconcile` 自动归还、自扩容（剩余 <16 MiB +64 MiB）与低负载缩容（使用率 <40% 且 ≥128 MiB，64 MiB 对齐）、`auto_balance` 跨区文件索引调度。所有 `.ram_apps.py` 托管应用分组（QQ / WorkBuddy / Safari / System / Dev）均自动生成独立卷策略；运行中绝不触碰活目录，退出边沿自动切至程序卷并刷新 Finder 逻辑入口，任何程序卷独立伸缩、不依赖其它程序退出。独立可变日志卷（如 `~/.workbuddy/logs`）自带轮转，不参与程序卷切换。
 - **重启自愈与空闲彻底回收**：`heal_missing_volumes` + `ensure_target_dirs` 在开机后自动按索引重建所有 active 卷并补建卷内目录，消除悬空软链（writeback 目标从 backing 回灌）；`auto_reclaim` 在应用退出且连续 3 轮（90s）使用率 <5% 时把目标落回 backing 并卸载整卷，真正释放真实内存，下次该应用运行并退出时自动扩回（防振荡）。
 - Finder 统一入口 `~/内存盘分卷`：按程序聚合（Chrome / CleanUp / Dev / QQ / Safari / System / WorkBuddy 等）并递归展开发现到的多身份（如 `wxid_*` / `nt_qq_*` / Chrome profile），每个程序目录内逐项软链指向当前真实落点；物理块变化对用户透明，状态页「内存盘 · 程序卷」同步展示逻辑入口、身份数与内部物理分块诊断。

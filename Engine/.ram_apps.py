@@ -2124,26 +2124,44 @@ def partition_tick():
         return {"ok": True, "idle": True}
     healed = pm.heal_missing_volumes(idx)
     pm.ensure_target_dirs(idx)
+    sync = pm.reconcile_links(idx)
+    sh = pm.ensure_shared_volume(idx)
     scale = pm.auto_scale_volumes(idx)
     bal = pm.auto_balance(idx)
     pm.sync_finder_root(idx)
     res = pm.reconcile(idx)
-    # 应用退出 + 连续 3 轮(90s)使用 <5% → 目标落回 backing 并卸载整卷，彻底释放真实内存
+    # 低载 + 连续 3 轮(90s)使用 <5% → 目标落回 backing 并卸载整卷，彻底释放真实内存。
+    # 有可靠进程判据的应用（QQ/WorkBuddy/Safari）以 app_running 为硬门禁；
+    # System/Dev 无可靠进程判据，改用文件 mtime 活跃度 + 签名稳定判定，不看其它程序。
     pol = pm.policies(idx)
     reclaimed = []
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or not pm.is_mounted(rec["mount"]):
+        if rec.get("status") != "active" or rec.get("kind") == "shared" or not pm.is_mounted(rec["mount"]):
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
             continue
         app = rec.get("app") or key
-        if app not in pol or app in ("System", "Dev"):
+        if app not in pol:
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
             continue
         size = float(rec["size_mib"])
         ratio = max(0.0, size - pm.free_mib(rec["mount"])) / max(1.0, size)
         active = [tk for tk, e in idx["targets"].items()
                   if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
-        if not active or ratio >= 0.05 or app_running(app):
+        if not active or ratio >= 0.05:
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            continue
+        mtime_ok = True
+        if app in ("System", "Dev"):
+            act = pm.volume_activity(idx, key)
+            prev = _MTIME_SIGNATURE.get(key)
+            _MTIME_SIGNATURE[key] = act["signature"]
+            mtime_ok = (act["max_age_sec"] >= _MTIME_IDLE_SEC and prev == act["signature"])
+        elif app_running(app):
+            mtime_ok = False
+        if not mtime_ok:
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
             continue
         rounds = _RECLAIM_IDLE_ROUNDS.get(key, 0) + 1
@@ -2156,39 +2174,46 @@ def partition_tick():
         r = pm.reclaim_idle_volume(key, idx, flush=_flush)
         if r.get("ok"):
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
             _RECLAIM_WAIT_RUNNING.add(app)
             reclaimed.append(key)
     released = []
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active":
+        if rec.get("status") != "active" or rec.get("kind") == "shared":
             continue
         active = [tk for tk, e in idx["targets"].items()
                   if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
         if active:
             continue
         app = rec.get("app") or key
-        try:
-            if app_running(app):
+        if app not in ("System", "Dev"):
+            try:
+                if app_running(app):
+                    continue
+            except Exception:
                 continue
-        except Exception:
-            continue
         if pm.detach_volume(key, idx, force=True).get("ok"):
             released.append(key)
-    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed:
-        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s"
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered"):
+        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s"
             % (",".join(res.get("returned") or []), ",".join(released),
                json.dumps(scale.get("events") or [], ensure_ascii=False),
                json.dumps(bal.get("borrowed") or [], ensure_ascii=False),
-               ",".join(healed.get("healed") or []), ",".join(reclaimed)))
+               ",".join(healed.get("healed") or []), ",".join(reclaimed),
+               ",".join((sync.get("fixed") or []) + (sync.get("added") or []))))
     return {"ok": True, "returned": res.get("returned") or [], "released": released,
             "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or [],
-            "healed": healed.get("healed") or [], "reclaimed": reclaimed}
+            "healed": healed.get("healed") or [], "reclaimed": reclaimed,
+            "synced": (sync.get("fixed") or []) + (sync.get("added") or []),
+            "shared": sh.get("registered", False)}
 
 
 _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
 _RECLAIM_IDLE_ROUNDS = {}
 _RECLAIM_WAIT_RUNNING = set()
+_MTIME_IDLE_SEC = 120
+_MTIME_SIGNATURE = {}
 
 
 def _partition_needs_switch(app, tgs, idx, pm):

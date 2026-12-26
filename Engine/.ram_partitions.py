@@ -9,6 +9,7 @@
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -226,6 +227,19 @@ def _merge_move(src_path, dst_path):
     shutil.move(src_path, dst_path)
 
 
+def _merge_copy(src_path, dst_path):
+    """RAM→RAM 复制（不删除源），供在线 resize 在卸载旧卷失败时保留旧卷完整数据。"""
+    if os.path.islink(src_path):
+        if os.path.lexists(dst_path):
+            os.unlink(dst_path)
+        os.symlink(os.readlink(src_path), dst_path)
+        return
+    if os.path.isdir(src_path):
+        shutil.copytree(src_path, dst_path, dirs_exist_ok=True, symlinks=True)
+        return
+    shutil.copy2(src_path, dst_path)
+
+
 def _tree_mib(path):
     if not os.path.isdir(path):
         return 0.0
@@ -334,7 +348,8 @@ def return_borrowed(tkey, idx=None):
     if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
         return {"ok": False, "error": "owner volume not ready", "owner": owner}
     need = e.get("size_mib", 0)
-    if free_mib(rec["mount"]) < need + 4:
+    # 归还后须留出足够余量，避免「刚借出又归还」的 30s 周期振荡
+    if free_mib(rec["mount"]) < need + 32:
         return {"ok": False, "error": "owner volume lacks space", "need_mib": need,
                 "free_mib": round(free_mib(rec["mount"]), 2)}
     dest = os.path.join(rec["mount"], tkey)
@@ -395,7 +410,8 @@ def resize_volume(key, new_size_mib, idx=None):
     for entry in os.listdir(old_mnt):
         if entry in (".DS_Store", ".Trashes", ".fseventsd"):
             continue
-        _merge_move(os.path.join(old_mnt, entry), os.path.join(new_mnt, entry))
+        # 先复制不删除源：旧卷卸载失败时，已有软链与原卷数据保持完整
+        _merge_copy(os.path.join(old_mnt, entry), os.path.join(new_mnt, entry))
     # 卸载旧卷并让新卷接管原挂载点：已有软链无需改写，原路径即指向新容量
     d = detach_volume(key, idx, force=True)
     if not d.get("ok"):
@@ -587,7 +603,7 @@ def reclaim_idle_volume(key, idx=None, flush=None):
     """
     idx = idx if idx is not None else load_index()
     rec = idx["volumes"].get(key)
-    if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+    if not rec or rec.get("status") != "active" or rec.get("kind") == "shared" or not is_mounted(rec["mount"]):
         return {"ok": False, "error": "volume not active", "key": key}
     size = float(rec["size_mib"])
     used = max(0.0, size - free_mib(rec["mount"]))
@@ -711,7 +727,7 @@ def reconcile(idx=None, reserve_mib=16):
         rec = idx["volumes"].get(owner)
         if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
             continue
-        if free_mib(rec["mount"]) < e.get("size_mib", 0) + reserve_mib:
+        if free_mib(rec["mount"]) < e.get("size_mib", 0) + max(32, reserve_mib * 2):
             continue
         if return_borrowed(tkey, idx).get("ok"):
             returned.append(tkey)
@@ -997,7 +1013,7 @@ def auto_scale_volumes(idx=None):
     idx = idx if idx is not None else load_index()
     events = []
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or not is_mounted(rec["mount"]):
+        if rec.get("status") != "active" or rec.get("kind") == "shared" or not is_mounted(rec["mount"]):
             continue
         size = int(rec["size_mib"])
         free = free_mib(rec["mount"])
@@ -1020,13 +1036,13 @@ def auto_scale_volumes(idx=None):
     return {"ok": True, "events": events}
 
 
-def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB):
+def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120):
     """跨区文件索引调度：专有卷不足时借最大空闲卷，空闲后自动归还。"""
     idx = idx if idx is not None else load_index()
     pol = policies(idx)
     moved = []
     vols = {k: free_mib(v["mount"]) for k, v in idx["volumes"].items()
-            if v.get("status") == "active" and is_mounted(v["mount"])}
+            if v.get("status") == "active" and v.get("kind") != "shared" and is_mounted(v["mount"])}
     for app, p in pol.items():
         key = p["vol_key"]
         if key not in vols:
@@ -1047,6 +1063,9 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB):
         for tk, e in own:
             if float(e.get("size_mib") or 0) < need * 0.5:
                 break
+            # 禁止跨卷搬运正在写入的活目录；由本卷自扩容承接热点数据
+            if path_max_age(e.get("dest") or "") < idle_sec:
+                continue
             t = {"key": tk, "src": e["src"], "dest": e["dest"], "backing": "",
                  "app": app, "name": e.get("name") or tk}
             r = borrow_target(t, donor, idx)
@@ -1058,6 +1077,149 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB):
     if moved:
         sync_finder_root(idx)
     return {"ok": True, "borrowed": moved, "returned": ret.get("returned") or []}
+
+
+def total_mib(mnt):
+    """返回挂载点总容量 MiB（statvfs，零外部命令）。"""
+    if not mnt or not os.path.isdir(mnt):
+        return 0.0
+    try:
+        st = os.statvfs(mnt)
+        return st.f_frsize * st.f_blocks / 1048576.0
+    except OSError:
+        return 0.0
+
+
+def path_max_age(path, max_files=300):
+    """目录内最近写入距今秒数；用于跨卷搬运前禁止触碰活跃目录。"""
+    if not path or not os.path.isdir(path):
+        return 0.0
+    latest = time.time()
+    count = 0
+    for dp, _, names in os.walk(path, followlinks=False):
+        for fn in names:
+            try:
+                st = os.lstat(os.path.join(dp, fn))
+            except OSError:
+                continue
+            latest = min(latest, st.st_mtime)
+            count += 1
+            if count >= max_files:
+                return round(max(0.0, time.time() - latest), 1)
+    return round(max(0.0, time.time() - latest), 1)
+
+
+def volume_activity(idx, key, max_files=300):
+    """按文件 mtime 与签名判定卷活跃度，替代无可靠进程判据的应用（System/Dev）。
+
+    返回 max_age_sec（最近写入距今秒数）、signature（路径/大小/mtime 摘要）、files。
+    """
+    now = time.time()
+    roots = [e.get("dest") or "" for e in idx["targets"].values()
+             if e.get("vol_key") == key and e.get("dest")]
+    latest = now
+    items = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        count = 0
+        for dp, _, names in os.walk(root, followlinks=False):
+            for fn in names:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                latest = min(latest, st.st_mtime)
+                items.append((os.path.relpath(p, root), int(st.st_size), int(st.st_mtime_ns)))
+                count += 1
+                if count >= max_files:
+                    break
+            if count >= max_files:
+                break
+    sig = hashlib.sha1(repr(sorted(items)).encode("utf-8")).hexdigest()[:16]
+    return {"max_age_sec": round(max(0.0, now - latest), 1), "signature": sig,
+            "files": len(items), "roots": len(roots)}
+
+
+def reconcile_links(idx=None, targets=None):
+    """以真实软链为准回写索引，修复 watch-loop/缓存重建导致的索引漂移。
+
+    场景：空闲回收把软链改到 backing 后，外部重建又把软链指回共享卷；
+    索引若仍记 backing，统一调度器会漏掉共享卷上的活跃目标。
+    """
+    idx = idx if idx is not None else load_index()
+    targets = targets if targets is not None else _app_targets()
+    shared = os.path.realpath(os.environ.get("WB_RAM_MNT", SHARED_MNT))
+    part_root_real = os.path.realpath(part_root())
+    back_real = os.path.realpath(BACK_ROOT)
+    fixed = []
+    added = []
+    for t in targets:
+        tkey = str(t["key"])
+        src = t.get("src") or ""
+        if not os.path.islink(src):
+            continue
+        rp = os.path.realpath(src)
+        managed_link = (rp == shared or rp.startswith(shared + os.sep)
+                        or rp == back_real or rp.startswith(back_real + os.sep)
+                        or rp == part_root_real or rp.startswith(part_root_real + os.sep))
+        e = idx["targets"].get(tkey)
+        if e is None:
+            if not managed_link:
+                continue  # 独立可变日志卷等外部软链不纳入程序卷索引
+            vol_key = ""
+            if rp.startswith(part_root_real + os.sep):
+                vol_key = rp[len(part_root_real) + 1:].split(os.sep, 1)[0]
+            e = {"src": src, "dest": rp, "vol_key": vol_key, "app_key": t.get("app") or "",
+                 "name": t.get("name") or tkey, "size_mib": round(_tree_mib(rp), 2),
+                 "borrowed_from": None, "ts": int(time.time())}
+            idx["targets"][tkey] = e
+            added.append(tkey)
+            continue
+        if os.path.realpath(e.get("dest") or "") == rp:
+            continue
+        if not managed_link:
+            continue  # 外部软链绝不接管
+        vol_key = ""
+        if rp.startswith(part_root_real + os.sep):
+            vol_key = rp[len(part_root_real) + 1:].split(os.sep, 1)[0]
+        e.update({"src": src, "dest": rp, "vol_key": vol_key, "borrowed_from": None,
+                  "app_key": t.get("app") or e.get("app_key") or "",
+                  "size_mib": round(_tree_mib(rp), 2), "ts": int(time.time())})
+        fixed.append(tkey)
+    if fixed or added:
+        save_index(idx)
+    return {"ok": True, "fixed": fixed, "added": added}
+
+
+def ensure_shared_volume(idx=None):
+    """把共享内存盘登记进统一索引，使其容量/占用/调度对上层透明。"""
+    idx = idx if idx is not None else load_index()
+    mnt = os.environ.get("WB_RAM_MNT", SHARED_MNT)
+    if not is_mounted(mnt):
+        if "shared" in idx["volumes"]:
+            idx["volumes"].pop("shared", None)
+            save_index(idx)
+        return {"ok": True, "registered": False}
+    rc, out, _ = _run(["/sbin/mount"], timeout=5)
+    dev = ""
+    if rc == 0:
+        for line in out.splitlines():
+            if line.startswith("/dev/") and (" on " + mnt + " ") in line:
+                dev = line.split()[0]
+                break
+    rec = idx["volumes"].get("shared") or {}
+    rec.update({"key": "shared", "app": "Shared", "kind": "shared",
+                "mount": mnt, "dev": dev, "status": "active",
+                "size_mib": round(total_mib(mnt), 2), "managed_by": "unified"})
+    idx["volumes"]["shared"] = rec
+    for tkey, e in idx["targets"].items():
+        dest = e.get("dest") or ""
+        if dest.startswith(os.path.realpath(mnt) + os.sep):
+            e["shared_volume"] = True
+    save_index(idx)
+    return {"ok": True, "registered": True, "size_mib": rec["size_mib"]}
 
 
 def ensure_target_dirs(idx=None):
@@ -1100,6 +1262,8 @@ def main():
     sub.add_parser("policies")
     sub.add_parser("finder")
     sub.add_parser("heal")
+    sub.add_parser("sync-links")
+    sub.add_parser("shared")
     sub.add_parser("scale")
     sub.add_parser("balance")
     rc = sub.add_parser("reclaim")
@@ -1114,6 +1278,10 @@ def main():
         res = sync_finder_root(idx)
     elif a.cmd == "heal":
         res = heal_missing_volumes(idx)
+    elif a.cmd == "sync-links":
+        res = reconcile_links(idx)
+    elif a.cmd == "shared":
+        res = ensure_shared_volume(idx)
     elif a.cmd == "reclaim":
         res = reclaim_idle_volume(a.key, idx)
     elif a.cmd == "scale":
