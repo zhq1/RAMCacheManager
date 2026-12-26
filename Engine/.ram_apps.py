@@ -2114,6 +2114,116 @@ def _self_clean_mod():
         return None
 
 
+# P58 空闲回收显式流程参数（无需改代码即可调优，默认 120s 静默 + 连续 3 轮 <5%）
+RECLAIM_INTERVAL_SEC = 30
+RECLAIM_IDLE_RATIO = float(os.environ.get("WB_RAM_RECLAIM_IDLE_RATIO", "0.05"))
+RECLAIM_IDLE_ROUNDS = max(1, int(os.environ.get("WB_RAM_RECLAIM_IDLE_ROUNDS", "3")))
+RECLAIM_MTIME_IDLE_SEC = float(os.environ.get("WB_RAM_RECLAIM_MTIME_IDLE_SEC", "120"))
+RECLAIM_STATE_PATH = os.path.join(os.path.dirname(LOG), "reclaim_state.json")
+_RECLAIM_STATE_LAST = ""
+
+
+def _write_reclaim_state(state):
+    """仅在状态变化时落盘，供常驻监控读取 P58 静默与轮次证据（低磁盘写入）。"""
+    global _RECLAIM_STATE_LAST
+    path = os.environ.get("WB_RAM_RECLAIM_STATE", RECLAIM_STATE_PATH)
+    payload = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    if payload == _RECLAIM_STATE_LAST:
+        return
+    _RECLAIM_STATE_LAST = payload
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _reclaim_flow(idx, pm, pol, reclaimed):
+    """P58 三阶段回收：低载(<5%) → mtime 静默(≥120s)+签名稳定 → 连续 3 轮 → 落 backing 卸载释放真实内存。
+
+    有可靠进程判据的应用（QQ/WorkBuddy/Safari）以 app_running 为硬门禁；
+    System/Dev 无可靠进程判据，改用文件 mtime 活跃度 + 签名稳定判定，不看其它程序。
+    """
+    state = {"updated": int(time.time()),
+             "config": {"interval_sec": RECLAIM_INTERVAL_SEC,
+                        "idle_ratio": RECLAIM_IDLE_RATIO,
+                        "mtime_idle_sec": RECLAIM_MTIME_IDLE_SEC,
+                        "idle_rounds": RECLAIM_IDLE_ROUNDS},
+             "volumes": {}}
+    for key, rec in list(idx["volumes"].items()):
+        if rec.get("status") != "active" or rec.get("kind") == "shared" or not pm.is_mounted(rec["mount"]):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            continue
+        app = rec.get("app") or key
+        if app not in pol:
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            continue
+        size = float(rec["size_mib"])
+        ratio = max(0.0, size - pm.free_mib(rec["mount"])) / max(1.0, size)
+        active = [tk for tk, e in idx["targets"].items()
+                  if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
+        # 阶段 1：卷使用率 <5% 且有活跃托管目标
+        if not active or ratio >= RECLAIM_IDLE_RATIO:
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            continue
+        # 阶段 2：mtime 静默 + 签名稳定（System/Dev）或进程已退出（其它应用）
+        mtime_ok = True
+        idle_sec = None
+        if app in ("System", "Dev"):
+            act = pm.volume_activity(idx, key)
+            idle_sec = act["max_age_sec"]
+            prev = _MTIME_SIGNATURE.get(key)
+            _MTIME_SIGNATURE[key] = act["signature"]
+            mtime_ok = (idle_sec >= RECLAIM_MTIME_IDLE_SEC and prev == act["signature"])
+            state["volumes"][key] = {"app": app, "ratio": round(ratio, 4),
+                                     "idle_sec": idle_sec, "signature": act["signature"],
+                                     "signature_stable": (prev == act["signature"]),
+                                     "rounds": _RECLAIM_IDLE_ROUNDS.get(key, 0),
+                                     "gate": "mtime"}
+        elif app_running(app):
+            mtime_ok = False
+        else:
+            state["volumes"][key] = {"app": app, "ratio": round(ratio, 4),
+                                     "idle_sec": None, "signature": "",
+                                     "signature_stable": True,
+                                     "rounds": _RECLAIM_IDLE_ROUNDS.get(key, 0),
+                                     "gate": "app_running"}
+        if not mtime_ok:
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            if key in state["volumes"]:
+                state["volumes"][key]["rounds"] = 0
+            continue
+        # 阶段 3：连续 3 轮（90s）满足前两阶段 → 落 backing + 卸载整卷，释放真实内存
+        rounds = _RECLAIM_IDLE_ROUNDS.get(key, 0) + 1
+        _RECLAIM_IDLE_ROUNDS[key] = rounds
+        if key in state["volumes"]:
+            state["volumes"][key]["rounds"] = rounds
+        if rounds < RECLAIM_IDLE_ROUNDS:
+            continue
+        def _flush(tkey, active_keys=active):
+            t = next((x for x in TARGETS if x["key"] == tkey), None)
+            return True if not t or t.get("policy") != "writeback" else flush_target(t, force=True)
+        r = pm.reclaim_idle_volume(key, idx, flush=_flush)
+        if r.get("ok"):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            _RECLAIM_WAIT_RUNNING.add(app)
+            reclaimed.append(key)
+            log("PARTITION_RECLAIM key=%s app=%s idle_sec=%s rounds=%d ratio=%.4f released_mib=%s"
+                % (key, app, idle_sec, rounds, ratio, r.get("reclaimed_mib")))
+            state["volumes"][key] = {"app": app, "reclaimed": True,
+                                     "released_mib": r.get("reclaimed_mib"),
+                                     "idle_sec": idle_sec, "rounds": rounds}
+    _write_reclaim_state(state)
+    return reclaimed
+
+
 def partition_tick():
     """A 方案独立卷调度：归还借用内容；应用退出且卷无活跃软链时立即释放该卷。"""
     pm = _partition_mod()
@@ -2130,53 +2240,9 @@ def partition_tick():
     bal = pm.auto_balance(idx)
     pm.sync_finder_root(idx)
     res = pm.reconcile(idx)
-    # 低载 + 连续 3 轮(90s)使用 <5% → 目标落回 backing 并卸载整卷，彻底释放真实内存。
-    # 有可靠进程判据的应用（QQ/WorkBuddy/Safari）以 app_running 为硬门禁；
-    # System/Dev 无可靠进程判据，改用文件 mtime 活跃度 + 签名稳定判定，不看其它程序。
+    # P58 三阶段空闲回收（静默 + 连续 3 轮），详见 _reclaim_flow()
     pol = pm.policies(idx)
-    reclaimed = []
-    for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or rec.get("kind") == "shared" or not pm.is_mounted(rec["mount"]):
-            _RECLAIM_IDLE_ROUNDS.pop(key, None)
-            _MTIME_SIGNATURE.pop(key, None)
-            continue
-        app = rec.get("app") or key
-        if app not in pol:
-            _RECLAIM_IDLE_ROUNDS.pop(key, None)
-            _MTIME_SIGNATURE.pop(key, None)
-            continue
-        size = float(rec["size_mib"])
-        ratio = max(0.0, size - pm.free_mib(rec["mount"])) / max(1.0, size)
-        active = [tk for tk, e in idx["targets"].items()
-                  if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
-        if not active or ratio >= 0.05:
-            _RECLAIM_IDLE_ROUNDS.pop(key, None)
-            _MTIME_SIGNATURE.pop(key, None)
-            continue
-        mtime_ok = True
-        if app in ("System", "Dev"):
-            act = pm.volume_activity(idx, key)
-            prev = _MTIME_SIGNATURE.get(key)
-            _MTIME_SIGNATURE[key] = act["signature"]
-            mtime_ok = (act["max_age_sec"] >= _MTIME_IDLE_SEC and prev == act["signature"])
-        elif app_running(app):
-            mtime_ok = False
-        if not mtime_ok:
-            _RECLAIM_IDLE_ROUNDS.pop(key, None)
-            continue
-        rounds = _RECLAIM_IDLE_ROUNDS.get(key, 0) + 1
-        _RECLAIM_IDLE_ROUNDS[key] = rounds
-        if rounds < 3:
-            continue
-        def _flush(tkey, active_keys=active):
-            t = next((x for x in TARGETS if x["key"] == tkey), None)
-            return True if not t or t.get("policy") != "writeback" else flush_target(t, force=True)
-        r = pm.reclaim_idle_volume(key, idx, flush=_flush)
-        if r.get("ok"):
-            _RECLAIM_IDLE_ROUNDS.pop(key, None)
-            _MTIME_SIGNATURE.pop(key, None)
-            _RECLAIM_WAIT_RUNNING.add(app)
-            reclaimed.append(key)
+    reclaimed = _reclaim_flow(idx, pm, pol, [])
     released = []
     for key, rec in list(idx["volumes"].items()):
         if rec.get("status") != "active" or rec.get("kind") == "shared":
@@ -2212,7 +2278,7 @@ _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
 _RECLAIM_IDLE_ROUNDS = {}
 _RECLAIM_WAIT_RUNNING = set()
-_MTIME_IDLE_SEC = 120
+_MTIME_IDLE_SEC = RECLAIM_MTIME_IDLE_SEC
 _MTIME_SIGNATURE = {}
 
 

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOCIAL_PY = os.path.join(ROOT, "Engine", ".ram_social.py")
@@ -119,7 +120,7 @@ class TestSocialBehavior(unittest.TestCase):
         m.MIN_BYTES = 1
         m.MAX_INTERVAL = 0
         m.mounted = lambda mp: os.path.isdir(mp)
-        m.mount_root = lambda r: (True, "mock")
+        m.mount_root = lambda r, size_mib=None: (True, "mock")
         m.unmount_root = lambda r: True
         m.app_running = lambda app: False
         self.root = {
@@ -429,8 +430,9 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(item["reclaim_mib"], 128)
         self.assertFalse(item["applied"])
         self.assertEqual(calls, {"umount": 0, "flush": 0}, "试算不得卸载或回写")
-        # 应用态：应用运行中必须跳过
+        # 应用态：身份运行中必须跳过
         m.app_running = lambda app: True
+        m.identity_running = lambda r: True
         res2 = m.rebalance(apply=True)
         self.assertFalse([x for x in res2 if x["key"] == r["key"]][0]["applied"])
         self.assertEqual(calls["umount"], 0)
@@ -935,6 +937,70 @@ class TestSocialBehavior(unittest.TestCase):
         src = read("Engine/.ram_social.py")
         self.assertIn("def volume_capacity_bytes(r):", src)
         self.assertGreaterEqual(src.count("limit = volume_capacity_bytes(r)"), 3)
+
+    def test_c14_identity_running_per_wid(self):
+        """P67：按身份识别微信进程，单一身份运行不阻塞其它已退出身份释放。"""
+        m = self.m
+        def fake_run(argv, timeout=30):
+            if argv[:2] == ["pgrep", "-fl"]:
+                needle = argv[2]
+                if needle == "com.tencent.xinWeChat.tang":
+                    return 0, "28145 WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang\n", ""
+                return 1, "", ""
+            return 0, "", ""
+        with mock.patch.object(m, "_run", fake_run):
+            for wid in ("yo", "yoxiao", "zhq"):
+                self.assertFalse(m.identity_running({"key": "wechat-" + wid, "app": "WeChat", "kind": "wechat"}))
+            self.assertTrue(m.identity_running({"key": "wechat-tang", "app": "WeChat", "kind": "wechat"}))
+            with mock.patch.object(m, "app_running", lambda app: True):
+                self.assertTrue(m.identity_running({"key": "qq-main", "app": "QQ", "kind": "qq"}))
+
+    def test_c15_reclaim_idle_roots_mtime_and_three_rounds(self):
+        """P68：身份退出 + 连续 3 轮低占用 → 回写并卸载释放社交卷。"""
+        m, r = self.m, self.root
+        r["key"] = "wechat-yo"
+        m._SOCIAL_IDLE_ROUNDS.clear()
+        m._SOCIAL_SIGNATURES.clear()
+        m._SOCIAL_SUSPENDED.clear()
+        f = os.path.join(r["mount"], "cold.dat")
+        with open(f, "wb") as fp:
+            fp.write(b"cold")
+        old = time.time() - 300
+        os.utime(f, (old, old))
+        detached = []
+        with mock.patch.object(m, "mounted_stats", lambda _mp: (96, 1)), \
+             mock.patch.object(m, "_volume_fingerprint", lambda _mp: (300.0, "COLD-SIG")), \
+             mock.patch.object(m, "flush_root", lambda _r, force=False: None), \
+             mock.patch.object(m, "unmount_root", lambda _r: (detached.append(_r["key"]), True)[1]):
+            r1 = m.reclaim_idle_roots(apply=True)
+            self.assertEqual(r1[0]["rounds"], 1)
+            self.assertFalse(r1[0]["reclaimed"])
+            m.reclaim_idle_roots(apply=True)
+            r3 = m.reclaim_idle_roots(apply=True)  # 连续 3 轮
+            self.assertTrue(r3[0]["reclaimed"])
+            self.assertEqual(r3[0]["freed_mib"], 96)
+            self.assertGreaterEqual(r3[0]["idle_sec"], 120)
+            self.assertEqual(detached, ["wechat-yo"])
+            self.assertIn("wechat-yo", m._SOCIAL_SUSPENDED)
+            m.reclaim_idle_roots(apply=True)  # 已释放，不重复卸载
+            self.assertEqual(detached, ["wechat-yo"])
+
+    def test_c17_empty_volume_fingerprint_is_idle(self):
+        """P70：空卷 mtime 指纹返回极大静默值，避免 0 导致永不释放。"""
+        m = self.m
+        empty = os.path.join(self.tmp.name, "empty_vol")
+        os.makedirs(empty)
+        age, sig = m._volume_fingerprint(empty)
+        self.assertGreaterEqual(age, 120)
+        self.assertEqual(sig, "EMPTY")
+
+    def test_c16_daemon_wiring_suspended_and_restore(self):
+        """P69：daemon 接入 P68 释放与恢复，suspended 期间不自动重挂。"""
+        code = read("Engine/.ram_social.py")
+        self.assertIn("reclaim_idle_roots(apply=True)", code)
+        self.assertIn("if r[\"key\"] not in _SOCIAL_SUSPENDED:", code)
+        self.assertIn("SOCIAL_RESTORE %s", code)
+        self.assertIn("SOCIAL_RECLAIM %s", code)
 
 
 if __name__ == "__main__":

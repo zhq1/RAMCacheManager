@@ -820,6 +820,9 @@ class PartitionTests(unittest.TestCase):
         apps._MTIME_SIGNATURE.clear()
         apps._RECLAIM_WAIT_RUNNING.clear()
         orig_free = self.m.free_mib
+        state_path = os.path.join(self.tmp, "reclaim_state.json")
+        prev_state = os.environ.get("WB_RAM_RECLAIM_STATE")
+        os.environ["WB_RAM_RECLAIM_STATE"] = state_path
         self.m.free_mib = lambda mnt: 63.0 if self.m.mount_path("system") == mnt else orig_free(mnt)
         try:
             r1 = apps.partition_tick()  # 建立签名基线
@@ -830,8 +833,40 @@ class PartitionTests(unittest.TestCase):
             self.assertIn("system", r4["reclaimed"])
             self.assertEqual(os.readlink(t["src"]), t["backing"])
             self.assertFalse(self.m.is_mounted(self.m.mount_path("system")))
+            # P65：P58 静默与 3 轮回收流程证据落盘
+            st = json.load(open(state_path, encoding="utf-8"))
+            self.assertEqual(st["config"]["mtime_idle_sec"], 120)
+            self.assertEqual(st["config"]["idle_rounds"], 3)
+            self.assertEqual(st["config"]["interval_sec"], 30)
+            rec = st["volumes"]["system"]
+            self.assertTrue(rec["reclaimed"])
+            self.assertGreaterEqual(rec["idle_sec"], 120)
+            self.assertEqual(rec["rounds"], 3)
+            self.assertEqual(rec["released_mib"], 64)
         finally:
             self.m.free_mib = orig_free
+            if prev_state is None:
+                os.environ.pop("WB_RAM_RECLAIM_STATE", None)
+            else:
+                os.environ["WB_RAM_RECLAIM_STATE"] = prev_state
+
+    def test_p66_reclaim_params_env_override(self):
+        """P66：P58 静默秒数与轮次支持环境变量覆盖，默认 120s / 3 轮。"""
+        env_bak = {k: os.environ.get(k) for k in
+                   ("WB_RAM_RECLAIM_MTIME_IDLE_SEC", "WB_RAM_RECLAIM_IDLE_ROUNDS")}
+        try:
+            os.environ["WB_RAM_RECLAIM_MTIME_IDLE_SEC"] = "30"
+            os.environ["WB_RAM_RECLAIM_IDLE_ROUNDS"] = "2"
+            apps = self._load_apps()
+            self.assertEqual(apps.RECLAIM_MTIME_IDLE_SEC, 30.0)
+            self.assertEqual(apps.RECLAIM_IDLE_ROUNDS, 2)
+            self.assertEqual(apps._MTIME_IDLE_SEC, 30.0)
+        finally:
+            for k, v in env_bak.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_p59_shared_volume_registration(self):
         """P59：共享卷登记进统一索引，卸载后自动移除。"""

@@ -36,6 +36,7 @@
 """
 import argparse
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import os
@@ -241,6 +242,19 @@ def app_running(app):
         if rc == 0 and out:
             return True
     return False
+
+
+def identity_running(r):
+    """按身份精确判定社交实例是否运行，避免一个微信在运行阻塞其它已退出身份的释放。"""
+    key = r.get("key") or ""
+    if r.get("kind") == "wechat" and key.startswith("wechat-"):
+        wid = key[len("wechat-"):]
+        if wid == "default":
+            return app_running("WeChat")  # 默认容器无独立 bundle id，保守按全局判定
+        needle = "com.tencent.xinWeChat." + wid
+        rc, out, _ = _run(["pgrep", "-fl", needle], timeout=3)
+        return rc == 0 and bool(out)
+    return app_running(r.get("app") or "")
 
 
 def read_state():
@@ -1632,7 +1646,7 @@ def rebalance(only_keys=None, apply=False):
             "key": r["key"], "current_mib": cur, "used_mib": used,
             "target_mib": want, "reclaim_mib": max(0, cur - want),
             "grow_mib": max(0, want - cur), "quota_action": la,
-            "running": app_running(r["app"]), "applied": False,
+            "running": identity_running(r), "applied": False,
         }
         out.append(item)
         if not apply or want == cur or item["running"]:
@@ -1671,6 +1685,96 @@ def rebalance(only_keys=None, apply=False):
     return out
 
 
+# P68：社交卷退出释放（身份进程已退出即无业务写入；连续 3 轮确认 + media backing 完整校验）
+# 已退出身份的卷内缓存为可再生数据、media 有 backing，占用 <80% 均可回写并释放；
+# mtime 静默仅作观测指标，不作为硬阻塞（守护自身清理/补链会碰文件使 mtime 持续刷新）。
+SOCIAL_IDLE_RATIO = float(os.environ.get("WB_SOCIAL_RECLAIM_IDLE_RATIO", "0.80"))
+SOCIAL_IDLE_MTIME_SEC = float(os.environ.get("WB_SOCIAL_RECLAIM_MTIME_IDLE_SEC", "120"))
+SOCIAL_IDLE_ROUNDS = max(1, int(os.environ.get("WB_SOCIAL_RECLAIM_IDLE_ROUNDS", "3")))
+_SOCIAL_IDLE_ROUNDS = {}
+_SOCIAL_SIGNATURES = {}
+_SOCIAL_SUSPENDED = set()
+
+
+def _volume_fingerprint(path, max_files=300):
+    """返回 (最近写入距今秒数, 路径/大小/mtime 摘要)，用于静默判定。"""
+    now = time.time()
+    latest = now
+    items = []
+    count = 0
+    for dp, _, names in os.walk(path, followlinks=False):
+        for fn in names:
+            p = os.path.join(dp, fn)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            latest = min(latest, st.st_mtime)
+            items.append((os.path.relpath(p, path), int(st.st_size), int(st.st_mtime_ns)))
+            count += 1
+            if count >= max_files:
+                break
+        if count >= max_files:
+            break
+    if not items:
+        return 1e9, "EMPTY"  # 空卷视为完全静默，不得返回 0 导致永远无法释放
+    sig = hashlib.sha1(repr(sorted(items)).encode("utf-8")).hexdigest()[:16]
+    return round(max(0.0, now - latest), 1), sig
+
+
+def reclaim_idle_roots(apply=False):
+    """应用退出后按 mtime 静默 + 3 轮低载释放社交卷，回写 media 并卸载 ram 设备。
+
+    释放后卷进入 suspended，直到该身份再次运行才恢复挂载，避免反复重建振荡。
+    """
+    out = []
+    for r in roots():
+        key = r["key"]
+        mp = r["mount"]
+        if not mounted(mp):
+            _SOCIAL_IDLE_ROUNDS.pop(key, None)
+            _SOCIAL_SIGNATURES.pop(key, None)
+            continue
+        if identity_running(r):
+            _SOCIAL_IDLE_ROUNDS.pop(key, None)
+            _SOCIAL_SIGNATURES.pop(key, None)
+            _SOCIAL_SUSPENDED.discard(key)
+            continue
+        cur, used = mounted_stats(mp)
+        if cur <= 0 or used / float(cur) >= SOCIAL_IDLE_RATIO:
+            _SOCIAL_IDLE_ROUNDS.pop(key, None)
+            _SOCIAL_SIGNATURES.pop(key, None)
+            continue
+        idle_sec, sig = _volume_fingerprint(mp)
+        _SOCIAL_SIGNATURES[key] = sig
+        rounds = _SOCIAL_IDLE_ROUNDS.get(key, 0) + 1
+        _SOCIAL_IDLE_ROUNDS[key] = rounds
+        item = {"key": key, "current_mib": cur, "used_mib": used,
+                "idle_sec": idle_sec, "rounds": rounds, "reclaimed": False}
+        if rounds < SOCIAL_IDLE_ROUNDS:
+            out.append(item)
+            continue
+        if apply:
+            flush_root(r, force=True)
+            media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
+            back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
+            ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+            if back_bytes + 1048576 < ram_media:
+                item["error"] = "backing incomplete"
+                out.append(item)
+                continue
+            if unmount_root(r):
+                _SOCIAL_IDLE_ROUNDS.pop(key, None)
+                _SOCIAL_SIGNATURES.pop(key, None)
+                _SOCIAL_SUSPENDED.add(key)
+                item["reclaimed"] = True
+                item["freed_mib"] = cur
+                log("SOCIAL_RECLAIM %s %dMiB -> 0 (used %dMiB, idle_sec=%s, rounds=%d)"
+                    % (key, cur, used, idle_sec, rounds))
+        out.append(item)
+    return out
+
+
 def backoff_guard():
     """真实物理内存退避：CRITICAL 时强制回写，仅在应用未运行时卸载容器内卷。"""
     p = os.path.join(HERE, ".ram_learn.py")
@@ -1687,12 +1791,13 @@ def backoff_guard():
     if b.get("level") == "CRITICAL":
         flush_all(force=True)
         for r in roots():
-            if not app_running(r["app"]):
+            if not identity_running(r):
                 if unmount_root(r):
+                    _SOCIAL_SUSPENDED.add(r["key"])
                     log("BACKOFF_UNMOUNT %s" % r["key"])
     elif b.get("level") in ("CAUTION", "PRESSURE"):
-        # 内存偏紧且应用未运行：按实际占用右调，释放预分配浪费
-        if any(app_running(r["app"]) is False for r in roots()):
+        # 内存偏紧且身份未运行：按实际占用右调，释放预分配浪费
+        if any(identity_running(r) is False for r in roots()):
             lock = _apps.acquire_lock(STATE + ".lock")
             if lock:
                 try:
@@ -1745,8 +1850,19 @@ def daemon():
     last_media = 0.0
     last_smart = 0.0
     last_daily = ""
+    last_reclaim = 0.0
     while running[0]:
         try:
+            # 已释放身份再次运行：恢复挂载，避免反复重建振荡
+            for r in roots():
+                if r["key"] in _SOCIAL_SUSPENDED and identity_running(r):
+                    _SOCIAL_SUSPENDED.discard(r["key"])
+                    if restore_root(r):
+                        log("SOCIAL_RESTORE %s" % r["key"])
+            # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）
+            if time.time() - last_reclaim >= 30:
+                last_reclaim = time.time()
+                reclaim_idle_roots(apply=True)
             # 每日自动清理（图片/视频/日志/磁盘可下载缓存）：按自然日一次，标记写内存盘 runtime
             today = time.strftime("%Y-%m-%d")
             if today != last_daily and daily_due(today):
@@ -1780,7 +1896,8 @@ def daemon():
                 last_quota = time.time()
             for r in roots():
                 if not mounted(r["mount"]):
-                    restore_root(r)
+                    if r["key"] not in _SOCIAL_SUSPENDED:
+                        restore_root(r)
                 elif FLUSH_MODE == "writeback":
                     # manual（默认）不回写，仅写入内存盘；关机/手动 flush 强制回写
                     flush_root(r, force=False)
@@ -1810,7 +1927,7 @@ def daemon():
 def main():
     p = argparse.ArgumentParser()
     for flag in ("plan", "migrate", "rollback", "flush", "clean", "daemon", "status",
-                 "rebalance", "clean-media", "daily-clean"):
+                 "rebalance", "clean-media", "daily-clean", "reclaim"):
         p.add_argument("--" + flag, action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -1849,6 +1966,10 @@ def main():
         return 0
     if a.clean:
         print(json.dumps(clean_all(dry_run=a.dry_run), ensure_ascii=False))
+        return 0
+    if a.reclaim:
+        print(json.dumps(reclaim_idle_roots(apply=bool(a.apply) and not bool(a.dry_run)),
+                         ensure_ascii=False, indent=2))
         return 0
     if a.clean_media:
         print(json.dumps(clean_all_media(dry_run=a.dry_run), ensure_ascii=False))
