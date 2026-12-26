@@ -52,6 +52,8 @@ RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Applicat
 BACK_ROOT = os.environ.get("WB_SOCIAL_BACKING", os.path.join(RAM_HOME, "内存盘社交数据"))
 STATE = os.environ.get("WB_SOCIAL_STATE", os.path.join(RAM_HOME, "日志", "ram_social.state"))
 LOG = os.environ.get("WB_SOCIAL_LOG", os.path.join(RAM_HOME, "日志", "ram_social.log"))
+SUSPENDED_PATH = os.environ.get("WB_SOCIAL_SUSPENDED",
+                                os.path.join(RAM_HOME, "日志", "social_suspended.json"))
 ARCHIVE_PARENT = os.environ.get("WB_SOCIAL_ARCHIVE", os.path.join(RAM_HOME, "归档"))
 MIN_BYTES = int(os.environ.get("WB_SOCIAL_MIN_BYTES", str(256 * 1024)))
 MAX_INTERVAL = int(os.environ.get("WB_SOCIAL_MAX_INTERVAL", "30"))
@@ -195,6 +197,8 @@ def roots(include_wechat=None):
                 "key": "wechat-" + wid,
                 "app": "WeChat",
                 "kind": "wechat",
+                "bundle": bundle,
+                "wxid": wid,
                 "mib": int(os.environ.get("WB_SOCIAL_WECHAT_MIB", "192")),
                 "data_root": os.path.join(base, "Documents", "xwechat_files"),
                 "mount": os.path.join(base, "Documents", "xwechat_files", MOUNT_NAME),
@@ -207,11 +211,25 @@ def roots(include_wechat=None):
         "key": "qq",
         "app": "QQ",
         "kind": "qq",
+        "bundle": "com.tencent.qq",
         "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
         "data_root": qq,
         "mount": os.path.join(qq, MOUNT_NAME),
     })
     return out
+
+
+def _proc_map():
+    p = os.path.join(HERE, ".ram_proc_map.py")
+    if not os.path.isfile(p):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_proc_map", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
 
 
 def log(msg):
@@ -245,16 +263,40 @@ def app_running(app):
 
 
 def identity_running(r):
-    """按身份精确判定社交实例是否运行，避免一个微信在运行阻塞其它已退出身份的释放。"""
+    """按身份精确判定社交实例是否运行（统一多进程占用识别 + 身份级交叉验证）。
+
+    只允许「精确判定未运行」时返回 False；进程快照失败或存在未归属的同应用进程时
+    一律保守返回 True，绝不允许误释放正在运行的实例。
+    """
+    pm = _proc_map()
+    if pm is None:
+        return app_running(r.get("app") or "")
+    m = pm.match_identity(r, all_identities=roots())
+    if m["running"]:
+        return True
+    if m["confidence"] != "exact_idle":
+        return True  # ambiguous / unknown 一律保守
+    # 交叉验证：身份级 bundle pgrep，覆盖命令行形态差异与极端捕获失败
     key = r.get("key") or ""
     if r.get("kind") == "wechat" and key.startswith("wechat-"):
         wid = key[len("wechat-"):]
-        if wid == "default":
-            return app_running("WeChat")  # 默认容器无独立 bundle id，保守按全局判定
-        needle = "com.tencent.xinWeChat." + wid
+        needle = ("com.tencent.xinWeChat" if wid == "default"
+                  else "com.tencent.xinWeChat." + wid)
         rc, out, _ = _run(["pgrep", "-fl", needle], timeout=3)
+        if rc > 1:
+            return True
         return rc == 0 and bool(out)
     return app_running(r.get("app") or "")
+
+
+def identity_running_map(items=None):
+    """一次进程快照批量判定全部身份，避免多次 pgrep 与状态漂移。"""
+    items = items if items is not None else roots()
+    pm = _proc_map()
+    if pm is None:
+        return {r["key"]: app_running(r.get("app") or "") for r in items}
+    res = pm.match_all(items)
+    return {r["key"]: res[r["key"]]["running"] for r in items}
 
 
 def read_state():
@@ -371,9 +413,98 @@ def _ram_device_for(mp):
     return ""
 
 
+def _link_targets(r):
+    """返回该身份全部托管软链 [(src, backing, ram)]，精确对应 plan_targets。"""
+    out = []
+    try:
+        pairs = plan_targets(r)
+    except Exception:
+        return out
+    for rel, _kind in pairs:
+        src = resolve_target(r, rel)
+        if os.path.islink(src):
+            out.append((src, backing_of(r, rel), ram_of(r, rel)))
+    return out
+
+
+def dangling_links(r):
+    """返回托管软链中悬空的路径（0 悬空不变量）。"""
+    out = []
+    for src, _b, _ram in _link_targets(r):
+        rp = os.path.realpath(src)
+        if not (os.path.isdir(rp) or os.path.isfile(rp)):
+            out.append(src)
+    return out
+
+
+def heal_dangling_links(r):
+    """自愈托管软链：挂载时指向内存盘，未挂载时回退物理 backing，杜绝悬空导致程序无法启动。"""
+    mp = r["mount"]
+    on = mounted(mp)
+    fixed = 0
+    for src, back, ram in _link_targets(r):
+        rp = os.path.realpath(src)
+        if os.path.isdir(rp) or os.path.isfile(rp):
+            continue
+        link = os.readlink(src)
+        if MOUNT_NAME not in link:
+            continue  # 非本程序托管软链，绝不接管
+        dest = ram if (on and os.path.isdir(ram)) else back
+        if not os.path.isdir(dest):
+            if on:
+                continue
+            # cache/log 无 backing：建立真实空目录（0 字节文件）作为回退落点，
+            # 保证卸载后软链仍有效、0 悬空，微信/QQ 启动不报错。
+            try:
+                os.makedirs(dest, exist_ok=True)
+            except OSError:
+                continue
+        try:
+            os.unlink(src)
+            os.symlink(dest, src)
+            fixed += 1
+        except OSError:
+            pass
+    return fixed
+
+
+def relink_ram_links(r):
+    """卷就绪后把回退到 backing 的托管软链切回内存盘，恢复加速且 0 悬空。"""
+    mp = r["mount"]
+    if not mounted(mp):
+        return 0
+    fixed = 0
+    ram_real = os.path.realpath(mp)
+    for src, back, ram in _link_targets(r):
+        rp = os.path.realpath(src)
+        if rp == os.path.realpath(ram) or rp == ram_real or rp.startswith(ram_real + os.sep):
+            continue
+        link = os.readlink(src)
+        back_real = os.path.realpath(back)
+        is_back = rp == back_real or rp.startswith(back_real + os.sep)
+        if MOUNT_NAME not in link and not is_back:
+            continue
+        try:
+            os.makedirs(os.path.dirname(ram), exist_ok=True)
+            if not os.path.isdir(ram):
+                if os.path.isdir(back):
+                    shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True)
+                else:
+                    os.makedirs(ram, exist_ok=True)
+            os.unlink(src)
+            os.symlink(ram, src)
+            fixed += 1
+        except OSError:
+            pass
+    return fixed
+
+
 def unmount_root(r):
     mp = r["mount"]
     if not mounted(mp):
+        n = heal_dangling_links(r)
+        if n:
+            log("HEAL_DANGLING %s %d" % (r["key"], n))
         return True
     dev = _ram_device_for(mp)
     rc, _, err = _run(["/sbin/umount", mp])
@@ -386,6 +517,14 @@ def unmount_root(r):
         os.rmdir(mp)
     except OSError:
         pass
+    # 0 悬空不变量：卸载后所有托管软链必须回退 backing，否则微信/QQ 启动即失败
+    healed = heal_dangling_links(r)
+    left = len(dangling_links(r))
+    if left:
+        log("DANGLING_GUARD %s left=%d" % (r["key"], left))
+        return False
+    if healed:
+        log("LINK_FALLBACK %s %d -> backing" % (r["key"], healed))
     return True
 
 
@@ -1617,15 +1756,24 @@ def _restore_from_backing(r):
 def restore_root(r):
     """开机/掉盘自愈：按配置容量挂载并回灌历史图片/视频附件（cache/log 空盘起步）。
 
-    不再仅按 backing 体积右调：cache/log 无 backing，按 backing 缩小会把卷压到最小容量导致缓存
-    频繁写满；配置上限已由挪迹/学习配额管理。
+    挂载成功后把回退到 backing 的托管软链切回内存盘；挂载失败也必须保证 0 悬空，
+    确保任何时刻微信/QQ 都能正常启动。
     """
     ok, why = mount_root(r, size_mib=r["mib"])
     if not ok:
         log("MOUNT_FAIL %s %s" % (r["key"], why))
+        n = heal_dangling_links(r)
+        if n:
+            log("HEAL_DANGLING %s %d" % (r["key"], n))
         return False
+    n = relink_ram_links(r)
+    if n:
+        log("LINK_RELINK %s %d -> ram" % (r["key"], n))
     _restore_from_backing(r)
-    return True
+    left = len(dangling_links(r))
+    if left:
+        log("DANGLING_GUARD_RESTORE %s left=%d" % (r["key"], left))
+    return left == 0
 
 
 def rebalance(only_keys=None, apply=False):
@@ -1665,9 +1813,11 @@ def rebalance(only_keys=None, apply=False):
         ok, why = mount_root(r, size_mib=want)
         if not ok:
             if mount_root(r, size_mib=cur)[0]:
+                relink_ram_links(r)
                 _restore_from_backing(r)
             item["error"] = "mount failed: %s" % why
             continue
+        relink_ram_links(r)
         _restore_from_backing(r)
         _ensure_cache_dirs(r)
         # 只校验 media 字节：cache/log 无 backing、空盘起步，重挂后本就为空，不得因缓存文件
@@ -1677,6 +1827,7 @@ def rebalance(only_keys=None, apply=False):
         if now_media + 1048576 < back_bytes:
             unmount_root(r)
             if mount_root(r, size_mib=cur)[0]:
+                relink_ram_links(r)
                 _restore_from_backing(r)
             item["error"] = "verify failed, rolled back"
             continue
@@ -1694,6 +1845,45 @@ SOCIAL_IDLE_ROUNDS = max(1, int(os.environ.get("WB_SOCIAL_RECLAIM_IDLE_ROUNDS", 
 _SOCIAL_IDLE_ROUNDS = {}
 _SOCIAL_SIGNATURES = {}
 _SOCIAL_SUSPENDED = set()
+
+
+def load_suspended():
+    """跨进程共享已释放身份集合，避免 CLI 释放与守护重挂相互打架。"""
+    try:
+        with open(SUSPENDED_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, list):
+            _SOCIAL_SUSPENDED.clear()
+            _SOCIAL_SUSPENDED.update(str(x) for x in d)
+    except Exception:
+        pass
+    return _SOCIAL_SUSPENDED
+
+
+def save_suspended():
+    try:
+        os.makedirs(os.path.dirname(SUSPENDED_PATH), exist_ok=True)
+        tmp = SUSPENDED_PATH + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(_SOCIAL_SUSPENDED), f)
+        os.replace(tmp, SUSPENDED_PATH)
+    except OSError:
+        pass
+
+
+def suspend_key(key):
+    if key not in _SOCIAL_SUSPENDED:
+        _SOCIAL_SUSPENDED.add(key)
+        save_suspended()
+
+
+def resume_key(key):
+    if key in _SOCIAL_SUSPENDED:
+        _SOCIAL_SUSPENDED.discard(key)
+        save_suspended()
+
+
+load_suspended()
 
 
 def _volume_fingerprint(path, max_files=300):
@@ -1738,7 +1928,7 @@ def reclaim_idle_roots(apply=False):
         if identity_running(r):
             _SOCIAL_IDLE_ROUNDS.pop(key, None)
             _SOCIAL_SIGNATURES.pop(key, None)
-            _SOCIAL_SUSPENDED.discard(key)
+            resume_key(key)
             continue
         cur, used = mounted_stats(mp)
         if cur <= 0 or used / float(cur) >= SOCIAL_IDLE_RATIO:
@@ -1766,11 +1956,14 @@ def reclaim_idle_roots(apply=False):
             if unmount_root(r):
                 _SOCIAL_IDLE_ROUNDS.pop(key, None)
                 _SOCIAL_SIGNATURES.pop(key, None)
-                _SOCIAL_SUSPENDED.add(key)
+                suspend_key(key)
                 item["reclaimed"] = True
                 item["freed_mib"] = cur
                 log("SOCIAL_RECLAIM %s %dMiB -> 0 (used %dMiB, idle_sec=%s, rounds=%d)"
                     % (key, cur, used, idle_sec, rounds))
+            else:
+                heal_dangling_links(r)
+                item["error"] = "unmount blocked or dangling"
         out.append(item)
     return out
 
@@ -1793,7 +1986,7 @@ def backoff_guard():
         for r in roots():
             if not identity_running(r):
                 if unmount_root(r):
-                    _SOCIAL_SUSPENDED.add(r["key"])
+                    suspend_key(r["key"])
                     log("BACKOFF_UNMOUNT %s" % r["key"])
     elif b.get("level") in ("CAUTION", "PRESSURE"):
         # 内存偏紧且身份未运行：按实际占用右调，释放预分配浪费
@@ -1853,15 +2046,20 @@ def daemon():
     last_reclaim = 0.0
     while running[0]:
         try:
-            # 已释放身份再次运行：恢复挂载，避免反复重建振荡
+            load_suspended()
+            # 已释放身份再次运行：按精确多进程判据恢复挂载，避免反复重建振荡
             for r in roots():
                 if r["key"] in _SOCIAL_SUSPENDED and identity_running(r):
-                    _SOCIAL_SUSPENDED.discard(r["key"])
+                    resume_key(r["key"])
                     if restore_root(r):
                         log("SOCIAL_RESTORE %s" % r["key"])
-            # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）
+            # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）；同时全局自愈 0 悬空
             if time.time() - last_reclaim >= 30:
                 last_reclaim = time.time()
+                for r in roots():
+                    n = heal_dangling_links(r)
+                    if n:
+                        log("HEAL_DANGLING %s %d" % (r["key"], n))
                 reclaim_idle_roots(apply=True)
             # 每日自动清理（图片/视频/日志/磁盘可下载缓存）：按自然日一次，标记写内存盘 runtime
             today = time.strftime("%Y-%m-%d")

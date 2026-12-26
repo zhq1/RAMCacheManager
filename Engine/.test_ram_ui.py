@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -6584,6 +6585,55 @@ print("SHARED_METRICS_DEDUP_OK")
             self.assertEqual(m.rollback(only_names=["u180"], targets=[t]), 0)
         finally:
             _sh.rmtree(tmp, ignore_errors=True)
+
+
+class TestVirtualMemoryCards(unittest.TestCase):
+    """V01–V04：内存盘卡片虚拟内存真实数据展示契约。"""
+
+    def test_v01_kernel_sources(self):
+        src = read(SRC)
+        self.assertIn("sysctlbyname(\"vm.swapusage\"", src)
+        self.assertIn("var xsw = xsw_usage()", src)
+        self.assertIn("xsw.xsu_used", src)
+        self.assertIn("xsw.xsu_total", src)
+        self.assertIn("xsw.xsu_avail", src)
+        self.assertIn("host_statistics64(mach_host_self(), HOST_VM_INFO64", src)
+        self.assertIn("vm.compressor_page_count", src)
+        self.assertIn("vm.total_uncompressed_pages_in_compressor", src)
+        self.assertIn("sysctlbyname(\"hw.memsize\"", src)
+
+    def test_v02_metrics_fields_assigned(self):
+        src = read(SRC)
+        for f in ("swapUsedMiB", "swapTotalMiB", "swapFreeMiB", "compressorMiB",
+                  "compressedMiB", "pageins", "pageouts", "swapins", "swapouts"):
+            self.assertIn("var " + f + ":", src)
+            self.assertIn("m." + f + " = mem." + f, src)
+        self.assertIn("var vmOK: Bool", src)
+        self.assertIn("m.vmOK = mem.ok", src)
+
+    def test_v03_hero_card_display(self):
+        src = read(SRC)
+        card = src.split("private func heroCard(")[1].split("private func ")[0]
+        self.assertIn("虚拟内存", card)
+        self.assertIn("Swap ", card)
+        self.assertIn("压缩 ", card)
+        self.assertIn("fmtCompact(m.swapUsedMiB)", card)
+        self.assertIn("fmtCompact(m.compressorMiB)", card)
+        self.assertIn("fmtCompact(m.memAvailMiB)", card)
+        self.assertIn("host_statistics64(HOST_VM_INFO64)", card)
+
+    def test_v04_real_kernel_consistent(self):
+        """真机内核输出与展示口径一致（不估算、不倒置）。"""
+        out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True)
+        nums = [float(x.rstrip("M")) for x in re.findall(r"=\s*([\d.]+)M", out)]
+        self.assertEqual(len(nums), 3)
+        total, used, free = nums
+        self.assertGreaterEqual(total, used)
+        self.assertGreaterEqual(total, free)
+        vm = subprocess.check_output(["vm_stat"], text=True)
+        self.assertIn("Pages occupied by compressor:", vm)
+        self.assertIn("Swapins:", vm)
+        self.assertIn("Swapouts:", vm)
 
 
 if __name__ == "__main__":

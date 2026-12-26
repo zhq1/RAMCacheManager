@@ -157,6 +157,15 @@ struct Metrics {
     var physMiB: Double = 0
     var memAvailMiB: Double = 0
     var swapUsedMiB: Double = 0
+    var swapTotalMiB: Double = 0
+    var swapFreeMiB: Double = 0
+    var compressorMiB: Double = 0
+    var compressedMiB: Double = 0
+    var pageins: UInt64 = 0
+    var pageouts: UInt64 = 0
+    var swapins: UInt64 = 0
+    var swapouts: UInt64 = 0
+    var vmOK: Bool = false
     var level: String = "NORMAL"
     var budgetMiB: Double = 0
     var sharedCapMiB: Double = 0
@@ -376,9 +385,18 @@ final class MonitorModel: ObservableObject {
         m.usedMiB = vols.reduce(0) { $0 + $1.usedMiB }
         m.freeMiB = max(0, m.totalMiB - m.usedMiB)
         let mem = collectMemory()
-        m.physMiB = mem.phys
-        m.memAvailMiB = mem.avail
-        m.swapUsedMiB = mem.swap
+        m.physMiB = mem.physMiB
+        m.memAvailMiB = mem.availMiB
+        m.swapUsedMiB = mem.swapUsedMiB
+        m.swapTotalMiB = mem.swapTotalMiB
+        m.swapFreeMiB = mem.swapFreeMiB
+        m.compressorMiB = mem.compressorMiB
+        m.compressedMiB = mem.compressedMiB
+        m.pageins = mem.pageins
+        m.pageouts = mem.pageouts
+        m.swapins = mem.swapins
+        m.swapouts = mem.swapouts
+        m.vmOK = mem.ok
         let st = readLearnState()
         m.level = st.level
         m.budgetMiB = st.budget
@@ -2360,10 +2378,29 @@ func collectVolumes() -> [VolumeStat] {
     return out
 }
 
-func collectMemory() -> (phys: Double, avail: Double, swap: Double) {
+/// 真实虚拟内存与物理内存采样（内核 syscall，非估算）：
+/// hw.memsize / vm.swapusage(xsw_usage) / host_statistics64(HOST_VM_INFO64)
+struct VmMemory {
+    var physMiB: Double = 0
+    var availMiB: Double = 0
+    var swapUsedMiB: Double = 0
+    var swapTotalMiB: Double = 0
+    var swapFreeMiB: Double = 0
+    var compressorMiB: Double = 0
+    var compressedMiB: Double = 0
+    var pageins: UInt64 = 0
+    var pageouts: UInt64 = 0
+    var swapins: UInt64 = 0
+    var swapouts: UInt64 = 0
+    var ok: Bool = false
+}
+
+func collectMemory() -> VmMemory {
+    var res = VmMemory()
     var physBytes: UInt64 = 0
     var sz = MemoryLayout<UInt64>.size
-    sysctlbyname("hw.memsize", &physBytes, &sz, nil, 0)
+    res.ok = sysctlbyname("hw.memsize", &physBytes, &sz, nil, 0) == 0
+    res.physMiB = Double(physBytes) / 1048576.0
 
     var vm = vm_statistics64_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
@@ -2374,18 +2411,25 @@ func collectMemory() -> (phys: Double, avail: Double, swap: Double) {
     }
     var pageSize: vm_size_t = 0
     host_page_size(mach_host_self(), &pageSize)
-    var avail = 0.0
+    let perPage = Double(pageSize) / 1048576.0
     if kr == KERN_SUCCESS {
         let pages = UInt64(vm.free_count) + UInt64(vm.inactive_count)
-        avail = Double(pages) * Double(pageSize) / 1048576.0
+        res.availMiB = Double(pages) * perPage
+        res.compressorMiB = Double(vm.compressor_page_count) * perPage
+        res.compressedMiB = Double(vm.total_uncompressed_pages_in_compressor) * perPage
+        res.pageins = vm.pageins
+        res.pageouts = vm.pageouts
+        res.swapins = vm.swapins
+        res.swapouts = vm.swapouts
     }
-    var swapUsed = 0.0
     var xsw = xsw_usage()
     var xsize = MemoryLayout<xsw_usage>.size
     if sysctlbyname("vm.swapusage", &xsw, &xsize, nil, 0) == 0 {
-        swapUsed = Double(xsw.xsu_used) / 1048576.0
+        res.swapUsedMiB = Double(xsw.xsu_used) / 1048576.0
+        res.swapTotalMiB = Double(xsw.xsu_total) / 1048576.0
+        res.swapFreeMiB = Double(xsw.xsu_avail) / 1048576.0
     }
-    return (Double(physBytes) / 1048576.0, avail, swapUsed)
+    return res
 }
 
 struct LearnState {
@@ -2993,22 +3037,31 @@ struct WidgetView: View {
                         .minimumScaleFactor(0.75)
                 }
                 Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text("物理可用")
-                        .font(.system(size: 9, weight: .medium))
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("虚拟内存")
+                        .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(cSub)
-                    Text(fmtMiB(m.memAvailMiB))
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundColor(cText)
-                    Text("预算 " + fmtMiB(m.budgetMiB))
+                    if m.vmOK {
+                        Text("Swap " + fmtCompact(m.swapUsedMiB) + "/" + fmtCompact(m.swapTotalMiB))
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundColor(m.swapUsedMiB > 0 ? cAmber : cText)
+                        Text("压缩 " + fmtCompact(m.compressorMiB))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundColor(cSub)
+                    } else {
+                        Text("Swap --")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundColor(cSub)
+                    }
+                    Text("物理 " + fmtCompact(m.memAvailMiB))
                         .font(.system(size: 8.5, design: .monospaced))
                         .foregroundColor(cSub)
                 }
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
+                .minimumScaleFactor(0.72)
             }
         }
-        .help("内存盘总览：\(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。右侧为真实物理可用内存与学习退避预算；右上角退避级别：正常/注意/紧张/临界。")
+        .help("内存盘总览：\(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。\n虚拟内存（真实内核数据，非估算）：Swap 已用 \(fmtCompact(m.swapUsedMiB)) / 总量 \(fmtCompact(m.swapTotalMiB))，空闲 \(fmtCompact(m.swapFreeMiB))；压缩器占用 \(fmtCompact(m.compressorMiB))，未压缩数据 \(fmtCompact(m.compressedMiB))；换入 \(m.swapins) 页 / 换出 \(m.swapouts) 页，页入 \(m.pageins) / 页出 \(m.pageouts)。来源：sysctl vm.swapusage + host_statistics64(HOST_VM_INFO64)。物理可用 \(fmtCompact(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))；右上角退避级别：正常/注意/紧张/临界。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {

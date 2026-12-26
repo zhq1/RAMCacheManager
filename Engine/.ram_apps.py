@@ -430,9 +430,34 @@ def linked_ram(t):
     return dest or t["ram"]
 
 
+def _proc_map():
+    p = os.path.join(HERE, ".ram_proc_map.py")
+    if not os.path.isfile(p):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_proc_map_apps", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def app_processes(app):
+    """返回应用真实进程数（支持多实例）；-1 表示进程快照失败，必须保守判运行中。"""
+    pm = _proc_map()
+    return pm.app_process_count(app) if pm else -1
+
+
 def app_running(app):
+    """多进程占用判定：任一实例运行或快照失败即判运行中，禁止误释放活目录。"""
     if app == "System":
         return False
+    pm = _proc_map()
+    if pm is not None:
+        n = pm.app_process_count(app)
+        if n != 0:
+            return True
     if app == "WorkBuddy":
         # WorkBuddy 桌面进程实际位于 WorkBuddy.app/Contents/Frameworks（Helper/Electron）
         # 与 Contents/Resources；仅匹配 Contents/MacOS/ 检测不到，曾导致守护在 WorkBuddy

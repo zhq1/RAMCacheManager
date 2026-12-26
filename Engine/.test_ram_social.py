@@ -12,8 +12,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOCIAL_PY = os.path.join(ROOT, "Engine", ".ram_social.py")
 
 
-def load_mod():
-    spec = importlib.util.spec_from_file_location("wb_ram_social_test", SOCIAL_PY)
+def load_mod(name="wb_ram_social_test"):
+    spec = importlib.util.spec_from_file_location(name, SOCIAL_PY)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -1001,6 +1001,64 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertIn("if r[\"key\"] not in _SOCIAL_SUSPENDED:", code)
         self.assertIn("SOCIAL_RESTORE %s", code)
         self.assertIn("SOCIAL_RECLAIM %s", code)
+
+    def test_c18_heal_dangling_fallback_to_backing(self):
+        """P73：卸载后托管软链回退物理 backing，0 悬空，微信可启动。"""
+        m, r = self.m, self.root
+        m.migrate()
+        rel = self.user + "/msg/video"
+        back = m.backing_of(r, rel)
+        self.assertTrue(os.path.isdir(back))
+        shutil.rmtree(r["mount"])
+        self.assertTrue(len(m.dangling_links(r)) > 0)
+        fixed = m.heal_dangling_links(r)
+        self.assertGreater(fixed, 0)
+        self.assertEqual(m.dangling_links(r), [])
+        self.assertEqual(os.path.realpath(os.path.join(r["data_root"], rel)),
+                         os.path.realpath(back))
+
+    def test_c19_relink_ram_and_restore(self):
+        """P74：卷就绪后托管软链切回内存盘且 0 悬空。"""
+        m, r = self.m, self.root
+        m.migrate()
+        rel = self.user + "/msg/video"
+        shutil.rmtree(r["mount"])
+        m.heal_dangling_links(r)
+        os.makedirs(r["mount"])
+        n = m.relink_ram_links(r)
+        self.assertGreater(n, 0)
+        self.assertEqual(m.dangling_links(r), [])
+        self.assertEqual(os.path.realpath(os.path.join(r["data_root"], rel)),
+                         os.path.realpath(m.ram_of(r, rel)))
+
+    def test_c20_unmount_root_zero_dangling(self):
+        """P73/P75：真实 unmount_root 卸载后 0 悬空；悬空不可修复时拒绝卸载。"""
+        m, r = self.m, self.root
+        m.migrate()
+        clean = load_mod("wb_ram_social_clean")
+        clean.HOME = m.HOME
+        clean.BACK_ROOT = m.BACK_ROOT
+        clean.LOG = m.LOG
+        clean.mounted = m.mounted
+        clean._ram_device_for = lambda _mp: ""
+        clean._run = lambda argv, timeout=20: (0, "", "")
+        # os.rmdir 由 unmount_root 执行；软链必须回退 backing
+        self.assertTrue(clean.unmount_root(r))
+        self.assertEqual(clean.dangling_links(r), [])
+
+    def test_c21_suspended_persistent(self):
+        """P76：suspended 状态跨进程落盘，CLI 释放与守护状态一致。"""
+        m = self.m
+        m.SUSPENDED_PATH = os.path.join(self.tmp.name, "suspended.json")
+        m._SOCIAL_SUSPENDED.clear()
+        m.suspend_key("wechat-yo")
+        m._SOCIAL_SUSPENDED.clear()
+        m.load_suspended()
+        self.assertIn("wechat-yo", m._SOCIAL_SUSPENDED)
+        m.resume_key("wechat-yo")
+        m._SOCIAL_SUSPENDED.clear()
+        m.load_suspended()
+        self.assertNotIn("wechat-yo", m._SOCIAL_SUSPENDED)
 
 
 if __name__ == "__main__":
