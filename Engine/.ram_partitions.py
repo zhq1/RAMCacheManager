@@ -28,8 +28,8 @@ MAX_VOL_MIB = 16384
 FREE_RESERVE_MIB = 16
 # 自动切换策略：仅可再生缓存/日志目录纳入专有卷；登录态/聊天库/凭据永不在 TARGETS 内
 APP_POLICIES = {
-    "QQ": {"vol_key": "qq", "size_mib": 128},
-    "WorkBuddy": {"vol_key": "workbuddy", "size_mib": 128},
+    "QQ": {"vol_key": "qq", "size_mib": 64},
+    "WorkBuddy": {"vol_key": "workbuddy", "size_mib": 64},
 }
 DEV_RE = re.compile(r"/dev/disk\d+")
 SHARED_MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
@@ -747,7 +747,9 @@ def app_status(targets=None, idx=None, running=None):
         key = p["vol_key"]
         rec = idx["volumes"].get(key)
         mounted = bool(rec and rec.get("status") == "active" and is_mounted(rec["mount"]))
-        own = [t for t in tgts if t.get("app") == app]
+        # 仅统计本机真实存在且非独立可变卷的目标；未安装条目与已隔离日志卷不计入待切换
+        own = [t for t in tgts if t.get("app") == app and not t.get("volatile_volume")
+               and (os.path.isdir(t.get("src") or "") or os.path.islink(t.get("src") or ""))]
         linked = [t for t in own if linked_partition(t["src"], idx)]
         borrowed = [t["key"] for t in own if (idx["targets"].get(t["key"]) or {}).get("borrowed_from")]
         free = round(free_mib(rec["mount"]), 2) if mounted else 0.0

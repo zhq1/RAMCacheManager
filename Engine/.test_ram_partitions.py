@@ -318,7 +318,7 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(r["vol_key"], "qq")
         self.assertEqual(sorted(r["switched"]), sorted(keys))
         self.assertEqual(r["failed"], [])
-        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
         for t in tgts:
             dest = os.path.join(self.m.mount_path("qq"), t["key"])
             self.assertEqual(os.readlink(t["src"]), dest)
@@ -735,6 +735,33 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(d["auto"]["cross_volume_balance"])
         self.assertTrue(d["auto"]["app_independent"])
         self.assertIsInstance(d["identities"], list)
+
+    def test_p53_app_status_ignores_missing_targets(self):
+        """P53：本机不存在目标不计入 target_total / pending_count。"""
+        t = self._backing_target("qq_caches", "EXIST")
+        ghost = {"key": "qq_not_installed", "src": os.path.join(self.tmp, "no_such_dir"),
+                 "backing": os.path.join(self.tmp, "no_such_back"), "app": "QQ", "name": "QQ/ghost"}
+        volatile_dir = os.path.join(self.tmp, "volatile_logs")
+        os.makedirs(volatile_dir)
+        vol = {"key": "qq_volatile", "src": volatile_dir, "backing": "",
+               "app": "QQ", "name": "QQ/volatile", "volatile_volume": True}
+        st = self.m.app_status(targets=[t, ghost, vol], running={"QQ": False})
+        self.assertEqual(st["QQ"]["target_total"], 1)
+        self.assertEqual(st["QQ"]["pending_count"], 1)
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        st2 = self.m.app_status(targets=[t, ghost, vol], running={"QQ": False})
+        self.assertEqual(st2["QQ"]["target_total"], 1)
+        self.assertEqual(st2["QQ"]["linked_count"], 1)
+        self.assertEqual(st2["QQ"]["pending_count"], 0)
+
+    def test_p54_policy_initial_size_matches_steady_state(self):
+        """P54：策略初始卷 64 MiB，与稳定态一致，避免切回即缩容抖动。"""
+        pol = self.m.policies()
+        self.assertEqual(pol["QQ"]["size_mib"], 64)
+        self.assertEqual(pol["WorkBuddy"]["size_mib"], 64)
+        t = self._backing_target("qq_caches", "INIT")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
 
 
 if __name__ == "__main__":
