@@ -462,15 +462,20 @@ def _cleanup_resize_tmp(mnt):
         return False
 
 
-def reclaim_orphan_ram_images(idx=None, dry_run=False):
-    """回收扩容失败遗留的无挂载 ram:// 映像，释放真实物理内存。
+_ORPHAN_NOISE = frozenset((".DS_Store", ".fseventsd", ".TemporaryItems", ".Trashes"))
 
-    仅处理 hdiutil info 中 image-path=ram://、无挂载点、且不在当前索引中的
-    /dev/diskN；按本程序档位大小过滤，避免触碰其它程序的临时映像。
+
+def reclaim_orphan_ram_images(idx=None, dry_run=False):
+    """回收扩容失败遗留的 ram:// 映像（含已挂载的空 __resize 临时卷），释放真实物理内存。
+
+    仅处理 hdiutil info 中 image-path=ram://、不在当前索引中的 /dev/diskN；
+    已挂载者须为 __resize 临时挂载点且目录内无业务数据，避免触碰其它程序映像。
     """
     idx = idx if idx is not None else load_index()
     in_use = {str(v.get("dev") or "") for v in idx["volumes"].values()
               if v.get("status") == "active"}
+    in_use_mounts = {str(v.get("mount") or "") for v in idx["volumes"].values()
+                     if v.get("status") == "active"}
     rc, out, _ = _run(["/usr/bin/hdiutil", "info"], timeout=15)
     if rc != 0 or not out:
         return {"ok": False, "error": "hdiutil info failed", "ejected": []}
@@ -493,7 +498,17 @@ def reclaim_orphan_ram_images(idx=None, dry_run=False):
                     blocks = int(s.split(":", 1)[1].strip())
                 except ValueError:
                     pass
-        if not dev or dev in in_use or blocks <= 0 or mount_point:
+        if mount_point:
+            # 已挂载者仅允许清理不在索引中的空 __resize 临时副本
+            if "__resize" not in os.path.basename(mount_point) or mount_point in in_use_mounts:
+                continue
+            try:
+                names = set(os.listdir(mount_point)) if os.path.isdir(mount_point) else set()
+            except OSError:
+                continue
+            if names - _ORPHAN_NOISE:
+                continue
+        if not dev or dev in in_use or blocks <= 0:
             continue
         mib = blocks / 2048.0
         if mib < MIN_VOL_MIB or mib > MAX_VOL_MIB * 2 or mib % 32:

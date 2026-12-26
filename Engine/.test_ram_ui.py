@@ -6669,6 +6669,14 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("static let totalsPersistDelay: TimeInterval = 0.5", vram_src)
         self.assertIn("当日累计 WAL 未落盘", read(SRC))
 
+    def test_v09_collect_volumes_parses_mount_paths_with_spaces(self):
+        """V09：/sbin/mount 挂载路径含空格（Application Support）时不得被截断。"""
+        src = read(SRC)
+        self.assertIn('guard let on = s.range(of: " on ")', src)
+        self.assertIn('s[on.upperBound...].range(of: " (")', src)
+        self.assertIn('let path = String(s[on.upperBound..<par.lowerBound])', src)
+        self.assertNotIn('let f = line.split(separator: " ", omittingEmptySubsequences: true)', src)
+
     def test_v07_real_vmmap_swapped_parse(self):
         """真机 vmmap TOTAL SWAPPED 列可解析为真实 MiB。"""
         out = subprocess.check_output(["vmmap", "--summary", str(os.getpid())],

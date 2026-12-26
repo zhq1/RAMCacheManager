@@ -66,6 +66,12 @@ SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "64"))
 SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "32"))
 SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "35"))
 SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "32"))
+# 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
+LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
+LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
+_LIVE_RESIZE_AT = {}
+_LIVE_DETACH_AT = {}
+_FS_NOISE = frozenset((".TemporaryItems", ".Trashes", ".fseventsd", ".DS_Store"))
 
 # 复用 .ram_apps.py 中已验证的白名单/两级黑名单/父子去重/相对路径计算
 _spec = importlib.util.spec_from_file_location("wb_ram_apps_lib", os.path.join(HERE, ".ram_apps.py"))
@@ -1879,8 +1885,200 @@ def restore_root(r):
     return left == 0
 
 
-def rebalance(only_keys=None, apply=False):
-    """按学习配额/实际占用右调已挂载容器内卷（仅应用未运行时）；先回写校验，失败回滚。"""
+def live_open_refs(mp):
+    """统计挂载点内活跃打开/映射的常规文件引用。返回 (refs, pids)；None 表示检测不可用需保守禁止。"""
+    if not os.path.isdir(mp):
+        return 0, set()
+    rc, out, _ = _run(["/usr/sbin/lsof", "-F", "pftn", "+f", "--", mp], timeout=15)
+    if rc != 0 and not out:
+        return None, set()
+    prefixes = set()
+    for base in (mp, os.path.realpath(mp)):
+        prefixes.add(base)
+        prefixes.add(base.rstrip(os.sep) + os.sep)
+    refs, pids, pid, typ = 0, set(), "", ""
+    for line in out.splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:]
+        if tag == "p":
+            pid = val
+        elif tag == "t":
+            typ = val
+        elif tag == "n" and typ == "REG":
+            if val in prefixes or any(val.startswith(p) for p in prefixes if p.endswith(os.sep)):
+                refs += 1
+                if pid:
+                    pids.add(pid)
+    return refs, pids
+
+
+def _copy_ram_tree(src, dst):
+    """RAM→RAM 复制整卷内容（跳过 HFS 系统噪声），返回复制字节数。"""
+    total = 0
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        if name in _FS_NOISE:
+            continue
+        sp, dp = os.path.join(src, name), os.path.join(dst, name)
+        try:
+            if os.path.isdir(sp) and not os.path.islink(sp):
+                total += _copy_ram_tree(sp, dp)
+            elif os.path.islink(sp):
+                os.symlink(os.readlink(sp), dp)
+            else:
+                shutil.copy2(sp, dp)
+                total += os.path.getsize(dp)
+        except OSError:
+            continue
+    return total
+
+
+def _attach_ram_at(r, size_mib, mp):
+    """创建 ram 设备并挂载到指定目录，返回 (ok, dev, why)。"""
+    os.makedirs(mp, exist_ok=True)
+    sectors = int(size_mib) * 2048
+    rc, out, err = _run(["/usr/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors])
+    dev = ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("/dev/disk") and line[9:].isdigit():
+            dev = line
+            break
+    if not dev:
+        return False, "", "hdiutil attach failed: %s %s" % (err, out)
+    for _ in range(15):
+        rc2, _, _ = _run(["/usr/sbin/diskutil", "list", dev], timeout=3)
+        if rc2 == 0:
+            break
+        time.sleep(0.3)
+    rc2, _, err2 = _run(["/sbin/newfs_hfs", "-v", "WBRAM_" + r["key"], dev])
+    if rc2 != 0:
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+        return False, "", "newfs_hfs failed: %s" % err2
+    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", dev, mp])
+    if rc2 != 0:
+        _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
+        return False, "", "mount failed: %s" % err2
+    _run(["/bin/chmod", "777", mp])
+    return True, dev, ""
+
+
+def _media_backing_complete(r):
+    """回写并校验 media backing 完整，供 detach / 在线缩容共用。"""
+    flush_root(r, force=True)
+    media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
+    back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
+    ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+    return back_bytes + 1048576 >= ram_media, back_bytes
+
+
+def live_resize_root(r, want_mib):
+    """运行中在线右调：仅 0 活跃 fd/mmap 时建新卷→RAM→RAM 复制→切挂载点，失败完整回滚。
+
+    挂载点与所有托管软链保持不变，应用无感知；任何一步异常均恢复旧设备，0 悬空。
+    """
+    mp = r["mount"]
+    if not mounted(mp):
+        return False, "not mounted"
+    cur, used = mounted_stats(mp)
+    want = int(want_mib)
+    if want == cur:
+        return True, "unchanged"
+    if want < SIZE_MIN_MIB or want > int(r["mib"]):
+        return False, "out of range"
+    if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < LIVE_RESIZE_COOLDOWN_SEC:
+        return False, "cooldown"
+    refs, pids = live_open_refs(mp)
+    if refs is None:
+        return False, "lsof unavailable"
+    if refs:
+        return False, "live refs=%d pids=%s" % (refs, ",".join(sorted(pids)[:4]))
+    if dangling_links(r):
+        return False, "dangling before resize"
+    complete, _ = _media_backing_complete(r)
+    if not complete:
+        return False, "backing incomplete"
+    refs2, _ = live_open_refs(mp)
+    if refs2:
+        return False, "live refs appeared during flush"
+    old_dev = _ram_device_for(mp)
+    tmp_mp = mp + "__live_resize"
+    new_dev = ""
+    old_mounted = True
+    try:
+        shutil.rmtree(tmp_mp, ignore_errors=True)
+        ok, new_dev, why = _attach_ram_at(r, want, tmp_mp)
+        if not ok:
+            return False, why
+        src_bytes = _tree_bytes(mp)
+        copied = _copy_ram_tree(mp, tmp_mp)
+        if copied + 1048576 < src_bytes:
+            raise RuntimeError("copy incomplete %d < %d" % (copied, src_bytes))
+        refs3, _ = live_open_refs(mp)
+        if refs3:
+            raise RuntimeError("live refs appeared during copy")
+        rc, _, err = _run(["/sbin/umount", mp], timeout=30)
+        if rc != 0:
+            raise RuntimeError("umount busy: %s" % err)
+        old_mounted = False
+        rc, _, err = _run(["/sbin/umount", tmp_mp], timeout=30)
+        if rc != 0:
+            raise RuntimeError("tmp umount failed: %s" % err)
+        rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", new_dev, mp], timeout=30)
+        if rc != 0 or not mounted(mp):
+            raise RuntimeError("remount new failed: %s" % err)
+        _run(["/bin/chmod", "777", mp])
+        if dangling_links(r):
+            raise RuntimeError("dangling after resize")
+        if old_dev:
+            _run(["/usr/bin/hdiutil", "detach", old_dev, "-force"], timeout=20)
+        _LIVE_RESIZE_AT[r["key"]] = time.time()
+        log("LIVE_RESIZE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
+        return True, "resized"
+    except (OSError, RuntimeError) as e:
+        # 回滚：优先恢复旧设备（未 detach），否则保持新卷在线，确保 mp 始终可用
+        if old_dev and not old_mounted:
+            rc, _, _ = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", old_dev, mp], timeout=30)
+            if rc == 0 and mounted(mp):
+                if new_dev:
+                    _run(["/usr/bin/hdiutil", "detach", new_dev, "-force"], timeout=20)
+                return False, "rollback: %s" % e
+        if new_dev and mounted(tmp_mp):
+            _run(["/sbin/umount", tmp_mp], timeout=20)
+            _run(["/usr/bin/hdiutil", "detach", new_dev, "-force"], timeout=20)
+        return False, str(e)
+    finally:
+        shutil.rmtree(tmp_mp, ignore_errors=True)
+
+
+def detach_root(r, allow_running=False):
+    """安全卸载社交卷；运行中默认拒绝，显式允许须 0 活跃 fd/mmap + 静默 + backing 完整。"""
+    mp = r["mount"]
+    if not mounted(mp):
+        return True, "not mounted"
+    if identity_running(r):
+        if not allow_running:
+            return False, "running"
+        refs, pids = live_open_refs(mp)
+        if refs is None or refs:
+            return False, "live refs=%s" % (refs if refs is not None else "unknown")
+        idle_sec, _ = _volume_fingerprint(mp)
+        if idle_sec < SOCIAL_IDLE_MTIME_SEC:
+            return False, "not idle"
+    complete, _ = _media_backing_complete(r)
+    if not complete:
+        return False, "backing incomplete"
+    if not unmount_root(r):
+        return False, "unmount blocked or dangling"
+    if identity_running(r):
+        _LIVE_DETACH_AT[r["key"]] = time.time()
+        log("LIVE_DETACH %s" % r["key"])
+    return True, "detached"
+
+
+def rebalance(only_keys=None, apply=False, allow_running=False):
+    """按学习配额/实际占用右调已挂载容器内卷；allow_running 时仅 0 活跃引用在线换卷，失败回滚。"""
     out = []
     for r in roots():
         if only_keys and r["key"] not in only_keys:
@@ -1893,14 +2091,27 @@ def rebalance(only_keys=None, apply=False):
             want = lq
         else:
             want = right_size_mib(used, r["mib"])
+        running = identity_running(r)
         item = {
             "key": r["key"], "current_mib": cur, "used_mib": used,
             "target_mib": want, "reclaim_mib": max(0, cur - want),
             "grow_mib": max(0, want - cur), "quota_action": la,
-            "running": identity_running(r), "applied": False,
+            "running": running, "applied": False,
         }
         out.append(item)
-        if not apply or want == cur or item["running"]:
+        if not apply or want == cur:
+            continue
+        if running:
+            if not allow_running:
+                continue
+            ok, why = live_resize_root(r, want)
+            if not ok:
+                item["error"] = why
+                log_throttled("live_resize_" + r["key"],
+                              "LIVE_RESIZE_SKIP %s %s" % (r["key"], why))
+                continue
+            item["applied"] = True
+            item["mode"] = "live"
             continue
         flush_root(r, force=True)
         # 只有 media 有 backing；cache/log 用完即删本就无磁盘副本，重挂后为空即可（不会丢业务数据）
@@ -2032,6 +2243,14 @@ def reclaim_idle_roots(apply=False):
             _SOCIAL_IDLE_ROUNDS.pop(key, None)
             _SOCIAL_SIGNATURES.pop(key, None)
             resume_key(key)
+            # 运行中且身份精确活跃：仅 0 活跃 fd/mmap 时在线缩容，不进 suspended、不回退软链
+            if apply:
+                cur, used = mounted_stats(mp)
+                want = target_mib(r, used_mib=used)
+                if want < cur:
+                    ok, why = live_resize_root(r, want)
+                    if ok:
+                        log("RECLAIM_LIVE_RESIZE %s %dMiB -> %dMiB" % (key, cur, want))
             continue
         cur, used = mounted_stats(mp)
         if cur <= 0 or used / float(cur) >= SOCIAL_IDLE_RATIO:
@@ -2092,19 +2311,18 @@ def backoff_guard():
                     suspend_key(r["key"])
                     log("BACKOFF_UNMOUNT %s" % r["key"])
     elif b.get("level") in ("CAUTION", "PRESSURE"):
-        # 内存偏紧且身份未运行：按实际占用右调，释放预分配浪费
-        if any(identity_running(r) is False for r in roots()):
-            lock = _apps.acquire_lock(STATE + ".lock")
-            if lock:
-                try:
-                    rebalance(apply=True)
-                finally:
-                    _apps.release_lock(lock)
+        # 内存偏紧：离线卷与满足 0 活跃 fd/mmap 的运行中卷均按实际占用右调，释放预分配浪费
+        lock = _apps.acquire_lock(STATE + ".lock")
+        if lock:
+            try:
+                rebalance(apply=True, allow_running=True)
+            finally:
+                _apps.release_lock(lock)
     return b
 
 
 def apply_learned_quotas():
-    """按学习配额自动右调（应用运行中由 rebalance 内部跳过，不打断活进程）。"""
+    """按学习配额自动右调（运行中仅 0 活跃 fd/mmap 时在线缩容，不打断活进程）。"""
     pending = False
     for r in roots():
         if not mounted(r["mount"]):
@@ -2122,7 +2340,7 @@ def apply_learned_quotas():
     if not lock:
         return []
     try:
-        res = rebalance(apply=True)
+        res = rebalance(apply=True, allow_running=True)
     finally:
         _apps.release_lock(lock)
     applied = [x["key"] for x in res if x.get("applied")]
@@ -2147,6 +2365,7 @@ def daemon():
     last_smart = 0.0
     last_daily = ""
     last_reclaim = 0.0
+    last_rebalance = 0.0
     while running[0]:
         try:
             load_suspended()
@@ -2201,6 +2420,15 @@ def daemon():
                         recover_empty_targets(r)
                 apply_learned_quotas()
                 last_quota = time.time()
+            # 运行中安全窗口右调：仅 0 活跃 fd/mmap 时在线换卷，释放运行中预占的富余容量
+            if time.time() - last_rebalance >= 120:
+                lock = _apps.acquire_lock(STATE + ".lock")
+                if lock:
+                    try:
+                        rebalance(apply=True, allow_running=True)
+                    finally:
+                        _apps.release_lock(lock)
+                last_rebalance = time.time()
             # 按需挂载：未挂载卷仅在该身份「精确运行」时创建 ram 设备，
             # 禁止因同应用其它实例运行而预分配全部身份卷（每个挂载即占满标称物理内存）。
             candidates = [r for r in rs if not mounted(r["mount"])
@@ -2209,6 +2437,8 @@ def daemon():
                 exact_run = exact_running_map(rs)
                 for r in candidates:
                     if exact_run.get(r["key"]):
+                        if time.time() - _LIVE_DETACH_AT.get(r["key"], 0) < LIVE_DETACH_COOLDOWN_SEC:
+                            continue
                         restore_root(r)
             for r in rs:
                 if mounted(r["mount"]) and FLUSH_MODE == "writeback":
@@ -2240,7 +2470,7 @@ def daemon():
 def main():
     p = argparse.ArgumentParser()
     for flag in ("plan", "migrate", "rollback", "flush", "clean", "daemon", "status",
-                 "rebalance", "clean-media", "daily-clean", "reclaim"):
+                 "rebalance", "clean-media", "daily-clean", "reclaim", "detach"):
         p.add_argument("--" + flag, action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -2256,7 +2486,8 @@ def main():
             print("错误：另一实例正在迁移/回滚/右调", file=sys.stderr)
             return 1
         try:
-            res = rebalance(only, apply=bool(a.apply) and not bool(a.dry_run))
+            res = rebalance(only, apply=bool(a.apply) and not bool(a.dry_run),
+                            allow_running=True)
         finally:
             _apps.release_lock(lock)
         print(json.dumps({"volumes": res,
@@ -2264,6 +2495,22 @@ def main():
                           "applied": [x["key"] for x in res if x["applied"]]},
                          ensure_ascii=False, indent=2))
         return 0
+    if a.detach:
+        lock = _apps.acquire_lock(STATE + ".lock")
+        if not lock:
+            print("错误：另一实例正在迁移/回滚/右调", file=sys.stderr)
+            return 1
+        try:
+            out = []
+            for r in roots():
+                if only and r["key"] not in only:
+                    continue
+                ok, why = detach_root(r, allow_running=bool(a.force))
+                out.append({"key": r["key"], "ok": ok, "reason": why})
+        finally:
+            _apps.release_lock(lock)
+        print(json.dumps({"volumes": out}, ensure_ascii=False, indent=2))
+        return 0 if all(x["ok"] for x in out) else 1
     if a.migrate or a.rollback:
         lock = _apps.acquire_lock(STATE + ".lock")
         if not lock:

@@ -2394,10 +2394,13 @@ func collectVolumes() -> [VolumeStat] {
     var out: [VolumeStat] = []
     var seen = Set<String>()
     for line in text.split(separator: "\n") {
-        let f = line.split(separator: " ", omittingEmptySubsequences: true)
-        guard f.count >= 3 else { continue }
-        let path = String(f[2])
-        let opts = String(f.last ?? "")
+        // mount 路径可含空格（如 ~/Library/Application Support/...），必须按 " on " 与 " (" 定界，
+        // 禁止按空白分词，否则所有内存盘挂载点被截断为 ~/Library/Application。
+        let s = String(line)
+        guard let on = s.range(of: " on "),
+              let par = s[on.upperBound...].range(of: " (") else { continue }
+        let path = String(s[on.upperBound..<par.lowerBound])
+        let opts = String(s[par.upperBound...])
         guard opts.contains("hfs") && opts.contains("nodev") else { continue }
         guard !seen.contains(path) else { continue }
         let isShared = (path == SHARED_MOUNT)

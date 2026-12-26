@@ -1187,5 +1187,146 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(os.path.realpath(src), os.path.realpath(back))
 
 
+    def test_c26_live_open_refs_detects_real_mmap_and_failure(self):
+        """C26：运行中活跃 REG/mmap 精确计数；检测失败保守禁止换挂载点。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        out = ("p101\nftxt\ntREG\nn%s/mmap.bin\n"
+               "f3\ntREG\nn%s/mmap.bin\n"
+               "p102\nftxt\ntDIR\nn%s\n") % (mp, mp, mp)
+        with mock.patch.object(m, "_run", lambda argv, timeout=20: (0, out, "")):
+            refs, pids = m.live_open_refs(mp)
+        self.assertEqual(refs, 2)
+        self.assertEqual(pids, {"101"})
+        with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "denied")):
+            self.assertIsNone(m.live_open_refs(mp)[0])
+
+    def test_c27_live_resize_root_swaps_volume_keeping_path_and_data(self):
+        """C27：0 活跃引用时在线换卷缩容，挂载点与软链不变、数据完整、旧设备释放。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        tmp = mp + "__live_resize"
+        with open(os.path.join(mp, "data.bin"), "wb") as f:
+            f.write(b"PAYLOAD")
+        state = {"mounted": {mp: True}, "detached": []}
+
+        def fake_run(argv, timeout=20):
+            if argv[:2] == ["/usr/bin/hdiutil", "attach"]:
+                return 0, "/dev/disk99\n", ""
+            if argv[:2] == ["/sbin/mount", "-t"]:
+                state["mounted"][argv[-1]] = True
+            if argv[:1] == ["/sbin/umount"]:
+                state["mounted"][argv[-1]] = False
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                state["detached"].append(argv[2])
+            return 0, "", ""
+
+        m._LIVE_RESIZE_AT.clear()
+        with mock.patch.object(m, "mounted", lambda p: state["mounted"].get(p, False)), \
+             mock.patch.object(m, "mounted_stats", lambda p: (192, 10)), \
+             mock.patch.object(m, "live_open_refs", lambda p: (0, set())), \
+             mock.patch.object(m, "_media_backing_complete", lambda rr: (True, 0)), \
+             mock.patch.object(m, "dangling_links", lambda rr: []), \
+             mock.patch.object(m, "_ram_device_for", lambda p: "/dev/disk98"), \
+             mock.patch.object(m, "_run", fake_run):
+            ok, why = m.live_resize_root(r, 64)
+        self.assertTrue(ok, why)
+        self.assertTrue(state["mounted"][mp])
+        self.assertEqual(open(os.path.join(mp, "data.bin"), "rb").read(), b"PAYLOAD")
+        self.assertIn("/dev/disk98", state["detached"])
+        self.assertFalse(os.path.exists(tmp))
+        self.assertGreater(m._LIVE_RESIZE_AT.get(r["key"], 0), 0)
+
+    def test_c28_rebalance_running_skips_when_active_mmap(self):
+        """C28：运行中卷有活跃 mmap 时 rebalance 跳过，旧卷与数据不变。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        with open(os.path.join(mp, "mmap.bin"), "wb") as f:
+            f.write(b"LIVE")
+        m.identity_running = lambda rr: True
+        m.mounted_stats = lambda p: (192, 10)
+        m.live_open_refs = lambda p: (3, {"89373"})
+        m._media_backing_complete = lambda rr: (True, 0)
+        res = m.rebalance(apply=True, allow_running=True)
+        item = [x for x in res if x["key"] == r["key"]][0]
+        self.assertFalse(item["applied"])
+        self.assertIn("live refs", item.get("error", ""))
+        self.assertEqual(open(os.path.join(mp, "mmap.bin"), "rb").read(), b"LIVE")
+
+    def test_c29_live_resize_rolls_back_on_umount_busy(self):
+        """C29：运行中在线换卷 umount 忙时回滚，旧卷在线、临时设备 detach、0 悬空。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        tmp = mp + "__live_resize"
+        with open(os.path.join(mp, "data.bin"), "wb") as f:
+            f.write(b"KEEP")
+        state = {"mounted": {mp: True}, "detached": []}
+
+        def fake_run(argv, timeout=20):
+            if argv[:2] == ["/usr/bin/hdiutil", "attach"]:
+                return 0, "/dev/disk99\n", ""
+            if argv[:2] == ["/sbin/mount", "-t"]:
+                state["mounted"][argv[-1]] = True
+            if argv[:1] == ["/sbin/umount"] and argv[-1] == mp:
+                return 1, "", "Resource busy"
+            if argv[:1] == ["/sbin/umount"] and argv[-1] == tmp:
+                state["mounted"][tmp] = False
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                state["detached"].append(argv[2])
+            return 0, "", ""
+
+        m._LIVE_RESIZE_AT.clear()
+        with mock.patch.object(m, "mounted", lambda p: state["mounted"].get(p, False)), \
+             mock.patch.object(m, "mounted_stats", lambda p: (192, 10)), \
+             mock.patch.object(m, "live_open_refs", lambda p: (0, set())), \
+             mock.patch.object(m, "_media_backing_complete", lambda rr: (True, 0)), \
+             mock.patch.object(m, "dangling_links", lambda rr: []), \
+             mock.patch.object(m, "_ram_device_for", lambda p: "/dev/disk98"), \
+             mock.patch.object(m, "_run", fake_run):
+            ok, why = m.live_resize_root(r, 64)
+        self.assertFalse(ok)
+        self.assertTrue(state["mounted"][mp])
+        self.assertEqual(open(os.path.join(mp, "data.bin"), "rb").read(), b"KEEP")
+        self.assertIn("/dev/disk99", state["detached"])
+        self.assertFalse(os.path.exists(tmp))
+
+    def test_c30_detach_root_running_requires_safe_window_and_cooldown(self):
+        """C30：运行中 detach 默认拒绝；0 活跃引用+静默+backing 完整才允许并设冷却。"""
+        m, r = self.m, self.root
+        m.identity_running = lambda rr: True
+        m.live_open_refs = lambda p: (2, {"89373"})
+        m._media_backing_complete = lambda rr: (True, 0)
+        calls = []
+        m.unmount_root = lambda rr: calls.append(rr["key"]) or True
+        self.assertFalse(m.detach_root(r)[0])
+        self.assertFalse(m.detach_root(r, allow_running=True)[0])
+        self.assertEqual(calls, [])
+        m.live_open_refs = lambda p: (0, set())
+        m._volume_fingerprint = lambda p: (300.0, "sig")
+        ok, why = m.detach_root(r, allow_running=True)
+        self.assertTrue(ok, why)
+        self.assertEqual(calls, [r["key"]])
+        self.assertGreater(m._LIVE_DETACH_AT.get(r["key"], 0), 0)
+
+    def test_c31_running_rebalance_wiring_and_cli_detach(self):
+        """C31：daemon/backoff 接入运行中安全右调，CLI 暴露 --detach。"""
+        src = read("Engine/.ram_social.py")
+        self.assertIn("rebalance(apply=True, allow_running=True)", src)
+        self.assertIn("LIVE_DETACH_COOLDOWN_SEC", src)
+        self.assertIn('"rebalance", "clean-media", "daily-clean", "reclaim", "detach"', src)
+
+    def test_c32_reclaim_running_uses_live_resize_not_suspend(self):
+        """C32：运行中卷复用在线缩容，不进入 suspended、不回退软链。"""
+        m, r = self.m, self.root
+        m.identity_running = lambda rr: True
+        m.mounted_stats = lambda p: (192, 10)
+        m.target_mib = lambda rr, used_mib=None: 64
+        calls = []
+        m.live_resize_root = lambda rr, want: calls.append((rr["key"], want)) or (True, "resized")
+        m.reclaim_idle_roots(apply=True)
+        self.assertEqual(calls, [(r["key"], 64)])
+        self.assertNotIn(r["key"], m._SOCIAL_SUSPENDED)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

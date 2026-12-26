@@ -1261,5 +1261,46 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(self.m.is_mounted(self.m.mount_path("system__resize")))
 
 
+    def test_p81_orphan_mounted_resize_tmp_reclaimed_when_empty(self):
+        """P81：已挂载但不在索引的空 __resize 临时卷自动回收；有业务数据或索引内则不碰。"""
+        idx = self.m.load_index()
+        empty_dir = os.path.join(self.tmp, "WBPart_system__resize")
+        busy_dir = os.path.join(self.tmp, "WBPart_dev__resize")
+        in_use_dir = os.path.join(self.tmp, "WBPart_qq__resize")
+        for p in (empty_dir, busy_dir, in_use_dir):
+            os.makedirs(p, exist_ok=True)
+        with open(os.path.join(busy_dir, "important.dat"), "wb") as f:
+            f.write(b"DATA")
+        info = ("=" * 20).join([
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk91\t%s\n" % empty_dir,
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk92\t%s\n" % busy_dir,
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk93\t%s\n" % in_use_dir,
+        ])
+        idx["volumes"]["qq__resize"] = {
+            "dev": "/dev/disk93", "mount": in_use_dir, "size_mib": 64,
+            "status": "active", "kind": "partition", "app": "QQ",
+        }
+        self.m.save_index(idx)
+        calls = []
+        orig_run = self.m.RUN
+
+        def fake_run(argv, timeout=30):
+            if argv == ["/usr/bin/hdiutil", "info"]:
+                return 0, info, ""
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                calls.append(argv[2])
+                return 0, "", ""
+            return orig_run(argv, timeout)
+
+        self.m.RUN = fake_run
+        try:
+            r = self.m.reclaim_orphan_ram_images(self.m.load_index())
+            self.assertTrue(r["ok"])
+            self.assertEqual(calls, ["/dev/disk91"])
+            self.assertEqual(r["freed_mib"], 64)
+        finally:
+            self.m.RUN = orig_run
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
