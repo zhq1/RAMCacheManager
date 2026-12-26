@@ -83,6 +83,6 @@ RAMCacheManager/
 
 - `Engine/.test_ram_ui.py`：180 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
 - 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(6，A 方案独立小分区卷创建/软链迁移/借用归还/扩容调度 P01–P11)。
-- A 方案（每程序独立 `ram://` 小卷 + 索引调度）第 1 步已落地于 `Engine/.ram_partitions.py`：卷创建/卸载/扩容、软链迁移、跨卷临时借用与 `reconcile` 自动归还；现有共享卷路径暂未切换，下一步接入守护与 UI。
+- A 方案（每程序独立 `ram://` 小卷 + 索引调度）：`Engine/.ram_partitions.py` 实现卷创建/卸载/扩容、软链迁移（`adopt` 从共享卷平滑转入）、跨卷临时借用与 `reconcile` 自动归还；`.ram_apps.py` 守护每 30s 调用 `partition_tick()`（归还借用 + 应用退出且卷无活跃软链时立即释放整卷），`.ram_apps.py`/`.ram_writeback.py` 的 `linked()` 统一识别独立卷软链。已实测 3 个独立卷（`system_wetype` 64MiB、`system` 128MiB、`safari` 64MiB）承载 7 个目标，共享卷路径仍保留。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。

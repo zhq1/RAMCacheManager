@@ -32,14 +32,23 @@ class PartitionTests(unittest.TestCase):
         self.m.INDEX_PATH = os.path.join(self.tmp, "partition_index.json")
         self.m.part_root = lambda: self.m.PART_ROOT
         self.m.index_path = lambda: self.m.INDEX_PATH
+        self.env_bak = {k: os.environ.get(k) for k in ("WB_RAM_PARTITION_INDEX", "WB_RAM_PARTITION_ROOT", "WB_RAM_PARTITIONS_FAKE")}
+        os.environ["WB_RAM_PARTITION_INDEX"] = self.m.INDEX_PATH
+        os.environ["WB_RAM_PARTITION_ROOT"] = self.m.PART_ROOT
+        os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
         os.makedirs(self.m.PART_ROOT, exist_ok=True)
 
     def tearDown(self):
         self.m.RUN = self.orig_run
+        for k, v in self.env_bak.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _run(self, argv, timeout=30):
-        if argv[:3] == ["/bin/hdiutil", "attach", "-nomount"]:
+        if argv[:3] == ["/usr/bin/hdiutil", "attach", "-nomount"]:
             if self.fail_first[0] > 0:
                 self.fail_first[0] -= 1
                 return 1, "", "hdiutil busy"
@@ -58,7 +67,7 @@ class PartitionTests(unittest.TestCase):
             return 0, "", ""
         if argv[:1] == ["/sbin/mount"] and "-u" in argv:
             return 0, "", ""
-        if argv[:2] == ["/bin/hdiutil", "detach"]:
+        if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
             self.mounts.pop(argv[2], None)
             return 0, "", ""
         if argv[:1] == ["/sbin/umount"]:
@@ -215,6 +224,54 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(self.m.status()["borrowed"], [])
         self.assertEqual(os.readlink(src), os.path.join(self.m.mount_path("qq"), "qq_avatar"))
         self.assertEqual(self._tree(os.readlink(src)), {"face.png": "IMG"})
+
+    def test_p12_p15_partition_link_adopt_and_daemon_tick(self):
+        """P12–P15：独立卷链接识别、共享卷平滑转入、apps/writeback 识别、退出即释放。"""
+        self._make_vol("system_wetype", 64)
+        src = os.path.join(self.tmp, "WeType")
+        shared = os.path.join(self.tmp, "shared_ram", "system_wetype")
+        back = os.path.join(self.tmp, "backing", "system_wetype")
+        os.makedirs(shared)
+        with open(os.path.join(shared, "dict.dat"), "w") as f:
+            f.write("WETYPE")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(shared, src)
+        t = {"key": "system_wetype", "src": src, "backing": back, "app": "System"}
+        r = self.m.adopt_from_shared(t, "system_wetype", shared)
+        self.assertTrue(r["ok"], r)
+        dest = os.path.join(self.m.mount_path("system_wetype"), "system_wetype")
+        self.assertTrue(os.path.islink(src) and os.readlink(src) == dest)
+        self.assertEqual(self._tree(dest), {"dict.dat": "WETYPE"})
+        idx = self.m.load_index()
+        self.assertEqual(idx["volumes"]["system_wetype"]["app"], "System")
+        self.assertTrue(self.m.linked_partition(src))
+        self.assertEqual(self.m.linked_partition(os.path.join(self.tmp, "other")), "")
+
+        # apps.linked / writeback.linked 均识别独立卷软链
+        def load(name):
+            s = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + ".py"))
+            mo = importlib.util.module_from_spec(s)
+            s.loader.exec_module(mo)
+            return mo
+        apps = load(".ram_apps")
+        wb = load(".ram_writeback")
+        apps._PART_MOD = self.m
+        apps._PART_MOD_MTIME = os.path.getmtime(os.path.join(HERE, ".ram_partitions.py"))
+        self.assertTrue(apps.linked(src, shared))
+        wb._PART_MOD = self.m
+        wb._PART_MOD_MTIME = os.path.getmtime(os.path.join(HERE, ".ram_partitions.py"))
+        self.assertTrue(wb.linked(src, shared))
+
+        # 守护 tick：活跃软链存在时不释放；断开软链且应用退出后立即释放
+        apps.app_running = lambda a: False
+        apps.log = lambda *a, **k: None
+        self.assertEqual(apps.partition_tick()["released"], [])
+        os.unlink(src)
+        os.makedirs(src)
+        rel = apps.partition_tick()
+        self.assertEqual(rel["released"], ["system_wetype"])
+        self.assertEqual(self.m.load_index()["volumes"]["system_wetype"]["status"], "released")
+        self.assertEqual(self.m.linked_partition(src), "")
 
     def test_status_contract(self):
         """状态接口暴露卷与借用明细。"""

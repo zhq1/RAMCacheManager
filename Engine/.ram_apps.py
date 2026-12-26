@@ -388,8 +388,38 @@ def _run(cmd, timeout=15):
         return 1, "", str(e)
 
 
+_PART_MOD = None
+_PART_MOD_MTIME = 0.0
+
+
+def _partition_mod():
+    """按 mtime 懒加载独立卷模块，避免守护 1s 循环重复 import。"""
+    global _PART_MOD, _PART_MOD_MTIME
+    p = os.path.join(HERE, ".ram_partitions.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return None
+    if _PART_MOD is None or mt != _PART_MOD_MTIME:
+        try:
+            spec = importlib.util.spec_from_file_location("wb_ram_partitions_linked", p)
+            if spec is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PART_MOD, _PART_MOD_MTIME = mod, mt
+        except Exception:
+            return None
+    return _PART_MOD
+
+
 def linked(src, ram):
-    return os.path.islink(src) and os.path.realpath(src) == os.path.realpath(ram)
+    if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(ram):
+        return True
+    # A 方案：每程序独立小卷的托管软链同样视为「已在内存盘」，
+    # 保证 pending_tick / flush / rollback / UI 无需逐处改动即可识别。
+    pm = _partition_mod()
+    return bool(pm and pm.linked_partition(src))
 
 
 def app_running(app):
@@ -2073,6 +2103,37 @@ def _self_clean_mod():
         return None
 
 
+def partition_tick():
+    """A 方案独立卷调度：归还借用内容；应用退出且卷无活跃软链时立即释放该卷。"""
+    pm = _partition_mod()
+    if not pm:
+        return {"ok": False, "error": "partition module unavailable"}
+    idx = pm.load_index()
+    if not idx["volumes"] and not idx["targets"]:
+        return {"ok": True, "idle": True}
+    res = pm.reconcile(idx)
+    released = []
+    for key, rec in list(idx["volumes"].items()):
+        if rec.get("status") != "active":
+            continue
+        active = [tk for tk, e in idx["targets"].items()
+                  if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
+        if active:
+            continue
+        app = rec.get("app") or key
+        try:
+            if app_running(app):
+                continue
+        except Exception:
+            continue
+        if pm.detach_volume(key, idx, force=True).get("ok"):
+            released.append(key)
+    if released or res.get("returned"):
+        log("PARTITION_TICK returned=%s released=%s"
+            % (",".join(res.get("returned") or []), ",".join(released)))
+    return {"ok": True, "returned": res.get("returned") or [], "released": released}
+
+
 def daemon():
     # 守护与 CLI 迁移/回滚使用独立锁，避免常驻守护阻塞用户操作
     lock = acquire_lock(STATE + ".daemon.lock")
@@ -2108,6 +2169,7 @@ def daemon():
             log("BOOT_GUARD_ERR %r" % e)
     last_major = 0.0
     last_pending = 0.0
+    last_partition = 0.0
     last_targets_sig = _settings_sig()
     chrome_prev = chrome_running()
     while running[0]:
@@ -2137,6 +2199,13 @@ def daemon():
                     pending_tick()
                 except Exception as e:
                     log("PENDING_TICK_ERR %r" % e)
+            # 独立小卷调度（30s）：借用归还 + 应用退出即释放空闲卷，不依赖 Chrome
+            if now - last_partition >= 30:
+                last_partition = now
+                try:
+                    partition_tick()
+                except Exception as e:
+                    log("PARTITION_TICK_ERR %r" % e)
             # 内核级 I/O 每 2s 采样（1s 循环粒度，不受 TICK=5 的重任务节流影响）
             if now - last_kernel >= KERNEL_INTERVAL:
                 kernel_tick()

@@ -193,12 +193,33 @@ def ram_mounted():
     return os.path.isdir(MNT)
 
 
+_PART_MOD = None
+_PART_MOD_MTIME = 0.0
+
+
 def linked(src, ram):
     if not os.path.islink(src):
         return False
     try:
-        return os.path.realpath(src) == os.path.realpath(ram)
+        if os.path.realpath(src) == os.path.realpath(ram):
+            return True
     except OSError:
+        return False
+    # A 方案：识别每程序独立小卷的托管软链（按 mtime 缓存模块）
+    global _PART_MOD, _PART_MOD_MTIME
+    try:
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_partitions.py")
+        mt = os.path.getmtime(p)
+        if _PART_MOD is None or mt != _PART_MOD_MTIME:
+            spec = importlib.util.spec_from_file_location("wb_ram_partitions_wb", p)
+            if spec is None:
+                return False
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PART_MOD, _PART_MOD_MTIME = mod, mt
+        return bool(_PART_MOD.linked_partition(src))
+    except Exception:
         return False
 
 

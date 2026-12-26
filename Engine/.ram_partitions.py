@@ -137,7 +137,7 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
     label = (label_prefix + "_" + safe_key(key))[:27]
     dev = ""
     for _ in range(2):
-        rc, out, err = _run(["/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors], timeout=30)
+        rc, out, err = _run(["/usr/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors], timeout=30)
         dev = _parse_dev(out)
         if dev:
             break
@@ -145,7 +145,7 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
         return {"ok": False, "error": "hdiutil attach failed: %s" % (err or out or "").strip()[:160]}
     rc, _, err = _run(["/usr/sbin/diskutil", "eraseVolume", "HFS+", label, dev], timeout=60)
     if rc != 0:
-        _run(["/bin/hdiutil", "detach", dev], timeout=20)
+        _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
         return {"ok": False, "error": "eraseVolume failed: %s" % (err or "").strip()[:160]}
     auto_mnt = _mounted_of_dev(dev)
     if auto_mnt and auto_mnt != mnt:
@@ -155,7 +155,7 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
         # 部分环境 eraseVolume 后已挂好且 umount 失败：尝试在线 remount
         rc2, _, _ = _run(["/sbin/mount", "-u", "-o", "nobrowse,noowners", mnt], timeout=10)
         if rc2 != 0 and not is_mounted(mnt):
-            _run(["/bin/hdiutil", "detach", dev], timeout=20)
+            _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
             return {"ok": False, "error": "mount failed: %s" % (err or "").strip()[:160]}
     rec = {"key": key, "dev": dev, "mount": mnt, "size_mib": size,
            "created_at": int(time.time()), "status": "active"}
@@ -177,7 +177,7 @@ def detach_volume(key, idx=None, force=False):
         if active:
             return {"ok": False, "error": "active symlinks", "targets": active}
     if is_mounted(mnt):
-        rc, _, err = _run(["/bin/hdiutil", "detach", rec["dev"]], timeout=30)
+        rc, _, err = _run(["/usr/bin/hdiutil", "detach", rec["dev"]], timeout=30)
         if rc != 0:
             rc, _, err = _run(["/sbin/umount", mnt], timeout=15)
         if rc != 0:
@@ -389,6 +389,45 @@ def resize_volume(key, new_size_mib, idx=None):
     return {"ok": True, "volume": new, "old_size_mib": old["size_mib"]}
 
 
+def linked_partition(src, idx=None):
+    """判断 src 是否为索引托管的独立卷软链，返回目标路径；否则返回空串。"""
+    if not os.path.islink(src):
+        return ""
+    idx = idx if idx is not None else load_index()
+    dest = os.readlink(src)
+    for e in idx["targets"].values():
+        if e.get("src") == src and e.get("dest") == dest:
+            rec = idx["volumes"].get(e.get("vol_key") or "")
+            if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
+                return dest
+    return ""
+
+
+def adopt_from_shared(t, vol_key, shared_ram, idx=None):
+    """把已在共享卷的目标平滑转入独立小卷：先 rsync 到 backing，再切链到独立卷。"""
+    idx = idx if idx is not None else load_index()
+    src = t["src"]
+    if not (os.path.islink(src) and os.path.realpath(src) == os.path.realpath(shared_ram)):
+        return {"ok": False, "error": "not linked to shared volume", "src": src}
+    rec = idx["volumes"].get(vol_key)
+    if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+        return {"ok": False, "error": "partition volume not active", "vol_key": vol_key}
+    back = t.get("backing") or os.path.join(BACK_ROOT, str(t["key"]))
+    os.makedirs(back, exist_ok=True)
+    if os.path.isdir(shared_ram):
+        try:
+            shutil.copytree(shared_ram, back, dirs_exist_ok=True, symlinks=True)
+        except OSError as e:
+            return {"ok": False, "error": "backing flush failed: %s" % e}
+    os.unlink(src)
+    os.symlink(back, src)
+    r = migrate_target(t, vol_key, idx=idx)
+    if r.get("ok"):
+        idx["volumes"][vol_key]["app"] = t.get("app") or vol_key
+        save_index(idx)
+    return r
+
+
 def reconcile(idx=None, reserve_mib=16):
     """智能归还：专有卷就绪（创建/扩容/腾出）后，把借用的内容自动搬回对应项目专有卷。"""
     idx = idx if idx is not None else load_index()
@@ -428,6 +467,9 @@ def main():
     m.add_argument("--src", required=True); m.add_argument("--backing", default=""); m.add_argument("--app", default="")
     b = sub.add_parser("borrow"); b.add_argument("--key", required=True); b.add_argument("--donor", required=True)
     b.add_argument("--src", required=True); b.add_argument("--app", default=""); b.add_argument("--backing", default="")
+    ad = sub.add_parser("adopt"); ad.add_argument("--key", required=True); ad.add_argument("--vol", required=True)
+    ad.add_argument("--src", required=True); ad.add_argument("--shared", required=True)
+    ad.add_argument("--backing", default=""); ad.add_argument("--app", default="")
     r = sub.add_parser("return"); r.add_argument("--key", required=True)
     g = sub.add_parser("resize"); g.add_argument("--key", required=True); g.add_argument("--size", type=int, required=True)
     sub.add_parser("reconcile")
@@ -442,6 +484,9 @@ def main():
         res = migrate_target({"key": a.key, "src": a.src, "backing": a.backing, "app": a.app}, a.vol, idx)
     elif a.cmd == "borrow":
         res = borrow_target({"key": a.key, "src": a.src, "backing": a.backing, "app": a.app}, a.donor, idx)
+    elif a.cmd == "adopt":
+        res = adopt_from_shared({"key": a.key, "src": a.src, "backing": a.backing, "app": a.app},
+                                a.vol, a.shared, idx)
     elif a.cmd == "return":
         res = return_borrowed(a.key, idx)
     elif a.cmd == "resize":
