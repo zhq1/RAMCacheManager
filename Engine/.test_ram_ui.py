@@ -704,15 +704,29 @@ class TestRamUiHelperEnvironment(RamUiTestBase):
         r = subprocess.run([BIN], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("SELFTEST_OK_FMT", r.stdout)
-        # --projects 与 --io 今日累计同口径：允许 2s 采样间单调增长，不得回落
-        a = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--io"],
-                           capture_output=True, text=True, timeout=15)
-        b = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--projects"],
-                           capture_output=True, text=True, timeout=15)
+        # --projects 与 --io 今日累计同口径：使用自包含内核 runtime 夹具，避免依赖宿主是否已运行内存盘守护
+        with tempfile.TemporaryDirectory(prefix="ramcm-u19-") as td:
+            rt_dir = os.path.join(td, ".wb_runtime")
+            os.makedirs(rt_dir, exist_ok=True)
+            rt = os.path.join(rt_dir, "ram_io_kernel.json")
+            with open(rt, "w", encoding="utf-8") as f:
+                json.dump({"day": time.strftime("%F"), "ts": time.time(),
+                           "today_read_mib": 12.5, "today_write_mib": 34.5,
+                           "read_rate_mibps": 0.0, "write_rate_mibps": 0.0,
+                           "source": "ioreg-kernel"}, f)
+            env2 = dict(os.environ, WB_RAM_MNT=td, WB_RAM_HOME=td,
+                        WB_RAM_IO_KERNEL_RUNTIME=rt,
+                        WB_RAM_IO_STATE=os.path.join(td, "日志", "ram_io_stats.json"))
+            a = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--io"],
+                               env=env2, capture_output=True, text=True, timeout=30)
+            b = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--projects"],
+                               env=env2, capture_output=True, text=True, timeout=30)
         self.assertEqual(a.returncode, 0, a.stderr)
         self.assertEqual(b.returncode, 0, b.stderr)
         io, pr = json.loads(a.stdout), json.loads(b.stdout)
         self.assertEqual(io["io_source"], "ioreg-kernel")
+        self.assertAlmostEqual(io["today_read_mib"], 12.5, places=2)
+        self.assertAlmostEqual(io["today_write_mib"], 34.5, places=2)
         for k in ("today_read_mib", "today_write_mib"):
             self.assertGreaterEqual(pr[k], io[k] - 0.01,
                                     "%s 不得与 --io 内核口径大幅偏离" % k)
@@ -2479,7 +2493,26 @@ class TestSubfolderControlAndStatsAudit(unittest.TestCase):
         self.assertIn("ioreg 块设备 Bytes (Write) 差分", cv)
 
     def test_u102_sub_links_enumerated_for_every_identity(self):
-        rc, out, err = self._run(["--identities"], dict(os.environ))
+        with tempfile.TemporaryDirectory(prefix="ramcm-u102-") as td:
+            home = os.path.join(td, "home")
+            mnt = os.path.join(td, "mnt")
+            state = os.path.join(td, "state")
+            os.makedirs(state, exist_ok=True)
+            for p in ("Library/Application Support/Google/Chrome/Default",
+                      "Library/Application Support/Google/Chrome/Profile 1",
+                      "Library/Caches/Google/Chrome/Default",
+                      "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_test1/nt_data/Pic",
+                      "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_test1/nt_data/Video"):
+                os.makedirs(os.path.join(home, p), exist_ok=True)
+            for prof in ("Default", "Profile 1"):
+                with open(os.path.join(home, "Library/Application Support/Google/Chrome", prof, "Preferences"),
+                          "w", encoding="utf-8") as f:
+                    f.write("{}")
+            os.makedirs(os.path.join(mnt, "Default/Default"), exist_ok=True)
+            os.makedirs(os.path.join(mnt, "ChromeProfiles"), exist_ok=True)
+            env = dict(os.environ, HOME=home, WB_RAM_MNT=mnt, WB_RAM_HOME=state,
+                       WB_RAM_TEST_MOUNTED="1", WB_RAM_TEST_NO_CHROME="1")
+            rc, out, err = self._run(["--identities"], env)
         self.assertEqual(rc, 0, err)
         ids = json.loads(out)["identities"]
         self.assertTrue(ids)
@@ -2641,6 +2674,9 @@ class TestSubfolderControlAndStatsAudit(unittest.TestCase):
             blob = td + "/io.bin"
             with open(blob, "wb") as f:
                 f.write(b"x" * 10 * 1048576)
+                f.flush()
+                os.fsync(f.fileno())
+            time.sleep(0.1)
             r2 = subprocess.run(cmd + ["--tick"], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             d = json.loads(r2.stdout)
@@ -5897,7 +5933,7 @@ finally:
 
 
     def test_u165_independent_volatile_trim_and_log_rotation(self):
-        sh = read("Scripts/chrome_ram_disk.sh")
+        sh = read(os.path.join(TOOLS, "chrome_ram_disk.sh"))
         apps = read("Engine/.ram_apps.py")
         for tok in ("trim_volatile()", "  trim)", "VOLATILE_MAX_MIB=",
                     "VOLATILE_MAX_AGE_HOURS=", "--rotate-logs",
@@ -6467,7 +6503,7 @@ print("SHARED_METRICS_DEDUP_OK")
         """重启后累计续接、启动不阻塞、Chrome 空卷自愈、CleanUp 历史留物理盘。"""
         import importlib.util, tempfile, shutil, time, json
         sup = read(os.path.join(SOURCES, "App", "DaemonSupervisor.swift"))
-        sh = read("Scripts/chrome_ram_disk.sh")
+        sh = read(os.path.join(TOOLS, "chrome_ram_disk.sh"))
         wb = read("Engine/.ram_writeback.py")
         # P2：启动命令后台化，不阻塞主线程
         self.assertIn("let startup = m.startup", sup)
@@ -6530,7 +6566,7 @@ print("SHARED_METRICS_DEDUP_OK")
 
     def test_u179_volatile_volume_mounted_on_first_ram_attach(self):
         """开机首次挂载共享卷时同步建立独立可变卷，避免重启后长期缺失。"""
-        sh = read("Scripts/chrome_ram_disk.sh")
+        sh = read(os.path.join(TOOLS, "chrome_ram_disk.sh"))
         blk = sh.split('if mount_ram "$want"; then')[1].split('emit_cache "$want"')[0]
         self.assertIn("ensure_volatile_volume || true", blk)
         self.assertIn("开机首次挂载共享卷时同步建立独立可变卷", blk)
@@ -6540,7 +6576,7 @@ print("SHARED_METRICS_DEDUP_OK")
 
     def test_u180_per_app_independent_pending_and_backing_relink(self):
         """扩缩容完全解绑 Chrome、已回退 backing 的托管软链可独立重新纳入，文案无 Chrome 依赖。"""
-        sh = read("Scripts/chrome_ram_disk.sh")
+        sh = read(os.path.join(TOOLS, "chrome_ram_disk.sh"))
         ensure = sh.split("ensure() {")[1].split("\n# 输出默认 Chrome")[0]
         # 扩容与降档均由内部数据量与 mtime 静默决定，不看 default_chrome_running
         self.assertIn('if [ "$want" -lt "$mounted" ] && { [ "$allow_shrink" -ne 1 ] || ! shared_mtime_idle 120; }; then',
