@@ -661,7 +661,8 @@ class TestVolatileLogRotation(unittest.TestCase):
                     f.truncate(1024 * 512)
                 ts = now - 96 * 3600
                 os.utime(p, (ts, ts))
-            t = {"ram": tmp, "max_age_hours": 48, "max_mib": 0.1,
+            # volatile_volume=True 让 clean_target 不依赖宿主是否挂载内存盘，仅验证路径保护与后缀轮转
+            t = {"ram": tmp, "max_age_hours": 48, "max_mib": 0.1, "volatile_volume": True,
                  "clean_suffixes": (".log", ".old.log")}
             d, _ = m.clean_target(t)
             self.assertEqual(d, len(victims), "仅轮转普通运行日志")
