@@ -359,10 +359,11 @@ def borrow_target(t, donor_key, idx=None, src_override=None):
         return r
     e = idx["targets"][tkey]
     e["borrowed_from"] = donor_key
-    owner = existing.get("owner_key") or existing.get("vol_key")
+    app_name = t.get("app") or ""
+    owner = (policies(idx).get(app_name) or {}).get("vol_key")
     if not owner:
-        app_name = t.get("app") or ""
-        owner = (policies(idx).get(app_name) or {}).get("vol_key") or safe_key(app_name or donor_key)
+        cand = existing.get("owner_key") or existing.get("vol_key")
+        owner = cand if cand and cand not in (donor_key, "shared") else safe_key(app_name or donor_key)
     e["owner_key"] = owner
     save_index(idx)
     return {"ok": True, "src": e["src"], "dest": dest, "borrowed_from": donor_key,
@@ -1079,8 +1080,11 @@ def reconcile(idx=None, reserve_mib=16):
         if not e.get("borrowed_from"):
             continue
         owner = e.get("owner_key") or e.get("app_key")
+        if not owner or owner in ("shared", e.get("borrowed_from")):
+            continue  # 共享卷/借用卷本身不是有效自有卷，禁止“借出→退回共享卷”振荡
         rec = idx["volumes"].get(owner)
-        if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+        if not rec or rec.get("status") != "active" or rec.get("kind") == "shared" \
+                or not is_mounted(rec.get("mount") or ""):
             continue
         if free_mib(rec["mount"]) < e.get("size_mib", 0) + max(32, reserve_mib * 2):
             continue

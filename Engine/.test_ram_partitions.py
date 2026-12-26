@@ -1524,5 +1524,59 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 4 * 1024)
 
 
+    def test_p91_shared_target_borrow_owner_policy_no_oscillation(self):
+        """P91：原本在共享卷上的目标借调到静默卷时，owner 必须取策略自有卷，不得被 reconcile 退回共享卷。"""
+        self._make_vol("dev", 128)
+        self._make_vol("system", 64)
+        sh = self._make_vol("shared", 256)
+        idx = self.m.load_index()
+        idx["volumes"]["shared"]["kind"] = "shared"
+        shared_dir = os.path.join(self.m.SHARED_MNT, "system_helpd")
+        os.makedirs(shared_dir, exist_ok=True)
+        with open(os.path.join(shared_dir, "data.bin"), "wb") as f:
+            f.truncate(21 * 1024 * 1024)
+        src = os.path.join(self.tmp, "src", "com.apple.helpd")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(shared_dir, src)
+        idx["targets"]["system_helpd"] = {
+            "src": src, "dest": shared_dir, "vol_key": "shared", "owner_key": "shared",
+            "app_key": "System", "name": "system/helpd", "size_mib": 21.0,
+            "borrowed_from": None, "ts": int(time.time()),
+        }
+        self.m.save_index(idx)
+        orig_free = self.m.free_mib
+        def fake_free(mnt):
+            rp = os.path.realpath(mnt)
+            if rp == os.path.realpath(self.m.mount_path("system")):
+                return 18.0
+            if rp == os.path.realpath(self.m.mount_path("dev")):
+                return 84.0
+            if rp == os.path.realpath(self.m.SHARED_MNT):
+                return 240.0
+            return orig_free(mnt)
+        self.m.free_mib = fake_free
+        try:
+            t = {"key": "system_helpd", "src": src, "backing": os.path.join(self.tmp, "backing", "system_helpd"),
+                 "app": "System", "name": "system/helpd"}
+            r = self.m.switch_app_volume("System", [t])
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["borrowed"], [{"key": "system_helpd", "donor": "dev"}])
+            e = self.m.load_index()["targets"]["system_helpd"]
+            self.assertEqual(e["owner_key"], "system")
+            self.assertEqual(e["borrowed_from"], "dev")
+            borrow_link = os.readlink(src)
+            self.assertIn("_borrow", borrow_link)
+            # donor 余量健康且自有卷放不下（需 >53MiB）：不得退回共享卷，也不得每轮振荡
+            rec = self.m.reconcile()
+            self.assertEqual(rec["returned"], [])
+            e2 = self.m.load_index()["targets"]["system_helpd"]
+            self.assertEqual(e2["borrowed_from"], "dev")
+            self.assertEqual(e2["vol_key"], "dev")
+            self.assertEqual(os.readlink(src), borrow_link)
+            self.assertEqual(self.m.reconcile()["returned"], [])
+        finally:
+            self.m.free_mib = orig_free
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
