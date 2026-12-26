@@ -1891,7 +1891,7 @@ class TestSmartCleanAndPerfContracts(unittest.TestCase):
         for needle in ('WB_RAM_APPS_TICK", "15"', 'WB_RAM_APPS_CLEAN_INTERVAL", "1800"',
                        'WB_RAM_LEARN_INTERVAL", "300"', 'WB_RAM_IO_INTERVAL", "60"',
                        'WB_RAM_IO_KERNEL_INTERVAL", "2"', 'WB_RAM_APPS_FLUSH_MIN_INTERVAL", "30"',
-                       "snap_b = snapshot(t[\"backing\"])", "snap_r = snapshot(t[\"ram\"])",
+                       "snap_b = snapshot(t[\"backing\"])", "snap_r = snapshot(ram)",
                        "_FLUSH_TS"):
             self.assertIn(needle, apps, needle)
         self.assertNotIn("if _count_files(t[\"ram\"]) == 0", apps)
@@ -2097,7 +2097,7 @@ class TestScrollAndCleanupContracts(unittest.TestCase):
     def test_u80_snapshot_preloaded_applies_synchronously(self):
         core = read(SRC)
         self.assertIn("if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }", core)
-        self.assertEqual(core.count("if preloaded != nil { run() } else { queue.async(execute: run) }"), 10)
+        self.assertEqual(core.count("if preloaded != nil { run() } else { queue.async(execute: run) }"), 11)
 
     def test_u81_project_flag_no_duplicate_reload(self):
         core = read(SRC)

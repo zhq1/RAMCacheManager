@@ -33,6 +33,69 @@ struct VolumeStat: Identifiable {
     let isShared: Bool
 }
 
+/// A 方案：每程序独立 ram:// 小卷状态（逐卷/逐应用/逐目标）
+struct PartitionVolume: Identifiable {
+    let id: String
+    let app: String
+    let device: String
+    let mount: String
+    let totalMiB: Double
+    let usedMiB: Double
+    let freeMiB: Double
+    let mounted: Bool
+    let targets: [String]
+}
+
+struct PartitionApp: Identifiable {
+    let id: String
+    let volKey: String
+    let running: Bool
+    let mounted: Bool
+    let totalMiB: Double
+    let usedMiB: Double
+    let freeMiB: Double
+    let targetTotal: Int
+    let linkedCount: Int
+    let pendingCount: Int
+    let borrowed: [String]
+    let device: String
+}
+
+struct PartitionTarget: Identifiable {
+    let id: String
+    let name: String
+    let app: String
+    let volKey: String
+    let borrowedFrom: String
+    let sizeMiB: Double
+    let linked: Bool
+}
+
+struct PartitionLogical: Identifiable {
+    let id: String
+    let app: String
+    let name: String
+    let entry: String
+    let targetTotal: Int
+    let onRam: Int
+    let volKey: String
+}
+
+struct PartitionStatus {
+    var ok: Bool = true
+    var volumes: [PartitionVolume] = []
+    var logical: [PartitionLogical] = []
+    var apps: [PartitionApp] = []
+    var targets: [PartitionTarget] = []
+    var totalMiB: Double = 0
+    var usedMiB: Double = 0
+    var freeMiB: Double = 0
+    var borrowedCount: Int = 0
+    var finderRoot: String = ""
+    var logicalRoot: String = ""
+    var autoCrossVolume: Bool = false
+}
+
 struct CleanItem: Identifiable {
     let id: String
     let title: String
@@ -153,6 +216,7 @@ final class CacheState: ObservableObject {
     @Published var procLiveFallback: String = ""
     @Published var vramLogBusy: Bool = false
     @Published var vramLogMessage: String = ""
+    @Published var partitions = PartitionStatus()
 }
 
 /// 指标独立发布源：仅状态页与桌面面板订阅，避免 I/O 刷新重建缓存页/设置页
@@ -216,6 +280,7 @@ final class MonitorModel: ObservableObject {
     var cleanMessage: String { get { cache.cleanMessage } set { cache.cleanMessage = newValue } }
     private var tick = 0
     private var linksSignature = ""
+    private var partitionsSignature = ""
     private     var identitiesSignature = ""
     /// 分软件实时速率：主进程内存内维护上一轮 PID 快照，做精确窗口差分（零额外写盘）
     private var procLivePrev: [String: [UInt64]] = [:]
@@ -332,6 +397,7 @@ final class MonitorModel: ObservableObject {
             switch tick % 4 {
             case 0:
                 loadLinks()
+                loadPartitions()
                 // 待生效/容量不足项：后台扩容或应用退出后由守护消费 pending，定时回读使勾选态自动收敛
                 if cache.smartFolders.contains(where: { $0.pending || $0.capacityShort }) {
                     loadSmartFolders()
@@ -359,6 +425,7 @@ final class MonitorModel: ObservableObject {
         if let cat = snap["dev_catalog"] as? [[String: Any]] {
             loadDevCatalog(preloaded: ["catalog": cat])
         }
+        loadPartitions(preloaded: snap["partitions"] as? [String: Any])
     }
 
     /// 轻量 I/O 刷新：仅读状态 JSON（每 5s），不遍历文件、不 spawn 多个 helper
@@ -769,6 +836,20 @@ final class MonitorModel: ObservableObject {
             return
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: p.path))
+    }
+
+    /// 打开 Finder 可见的统一内存盘入口：按程序聚合，内部物理分块对用户透明
+    func openPartitionRoot() {
+        let root = cache.partitions.finderRoot.isEmpty
+            ? (NSHomeDirectory() + "/内存盘分卷")
+            : cache.partitions.finderRoot
+        loadPartitions()
+        guard FileManager.default.fileExists(atPath: root) else {
+            message = "分卷总览尚未就绪，稍后重试"
+            clearMessageLater()
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: root))
     }
 
     private func loadItems(preloaded: [String: Any]? = nil) {
@@ -1748,6 +1829,100 @@ extension MonitorModel {
                 }
             }
         }
+    }
+
+    private func parsePartitionVolumes(_ arr: [[String: Any]]) -> [PartitionVolume] {
+        arr.map { d in
+            PartitionVolume(
+                id: (d["key"] as? String) ?? "",
+                app: (d["app"] as? String) ?? "",
+                device: (d["device"] as? String) ?? "",
+                mount: (d["mount"] as? String) ?? "",
+                totalMiB: (d["size_mib"] as? NSNumber)?.doubleValue ?? 0,
+                usedMiB: (d["used_mib"] as? NSNumber)?.doubleValue ?? 0,
+                freeMiB: (d["free_mib"] as? NSNumber)?.doubleValue ?? 0,
+                mounted: (d["mounted"] as? Bool) ?? false,
+                targets: (d["targets"] as? [String]) ?? [])
+        }
+    }
+
+    private func parsePartitionLogical(_ arr: [[String: Any]]) -> [PartitionLogical] {
+        arr.map { d in
+            PartitionLogical(
+                id: (d["app"] as? String) ?? "",
+                app: (d["app"] as? String) ?? "",
+                name: (d["name"] as? String) ?? "",
+                entry: (d["entry"] as? String) ?? "",
+                targetTotal: (d["target_total"] as? NSNumber)?.intValue ?? 0,
+                onRam: (d["on_ram"] as? NSNumber)?.intValue ?? 0,
+                volKey: (d["vol_key"] as? String) ?? "")
+        }
+    }
+
+    private func parsePartitionApps(_ raw: Any?) -> [PartitionApp] {
+        guard let dict = raw as? [String: Any] else { return [] }
+        return dict.map { k, v -> PartitionApp in
+            let d = v as? [String: Any] ?? [:]
+            return PartitionApp(
+                id: k,
+                volKey: (d["vol_key"] as? String) ?? "",
+                running: (d["running"] as? Bool) ?? false,
+                mounted: (d["mounted"] as? Bool) ?? false,
+                totalMiB: (d["size_mib"] as? NSNumber)?.doubleValue ?? 0,
+                usedMiB: (d["used_mib"] as? NSNumber)?.doubleValue ?? 0,
+                freeMiB: (d["free_mib"] as? NSNumber)?.doubleValue ?? 0,
+                targetTotal: (d["target_total"] as? NSNumber)?.intValue ?? 0,
+                linkedCount: (d["linked_count"] as? NSNumber)?.intValue ?? 0,
+                pendingCount: (d["pending_count"] as? NSNumber)?.intValue ?? 0,
+                borrowed: (d["borrowed"] as? [String]) ?? [],
+                device: (d["device"] as? String) ?? "")
+        }.sorted { $0.id < $1.id }
+    }
+
+    private func parsePartitionTargets(_ arr: [[String: Any]]) -> [PartitionTarget] {
+        arr.map { d in
+            PartitionTarget(
+                id: (d["key"] as? String) ?? "",
+                name: (d["name"] as? String) ?? "",
+                app: (d["app"] as? String) ?? "",
+                volKey: (d["vol_key"] as? String) ?? "",
+                borrowedFrom: (d["borrowed_from"] as? String) ?? "",
+                sizeMiB: (d["size_mib"] as? NSNumber)?.doubleValue ?? 0,
+                linked: (d["linked"] as? Bool) ?? false)
+        }
+    }
+
+    func loadPartitions(preloaded: [String: Any]? = nil) {
+        guard FileManager.default.fileExists(atPath: helper) else { return }
+        let run: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let obj = preloaded ?? (self.runHelperSync(["--partitions"]).obj ?? [:])
+            let vols = self.parsePartitionVolumes(obj["volumes"] as? [[String: Any]] ?? [])
+            let logical = self.parsePartitionLogical(obj["logical"] as? [[String: Any]] ?? [])
+            let apps = self.parsePartitionApps(obj["apps"])
+            let targets = self.parsePartitionTargets(obj["targets"] as? [[String: Any]] ?? [])
+            var parts: [String] = []
+            parts.append(vols.map { "\($0.id)|\($0.mounted)|\($0.usedMiB)|\($0.freeMiB)|\($0.targets.count)" }.joined(separator: ";"))
+            parts.append(logical.map { "\($0.id)|\($0.onRam)|\($0.targetTotal)" }.joined(separator: ";"))
+            parts.append(apps.map { "\($0.id)|\($0.running)|\($0.mounted)|\($0.linkedCount)|\($0.pendingCount)|\($0.borrowed.count)" }.joined(separator: ";"))
+            parts.append(targets.map { "\($0.id)|\($0.linked)|\($0.borrowedFrom)|\($0.volKey)" }.joined(separator: ";"))
+            let sig = parts.joined(separator: "#")
+            self.onMain {
+                if sig == self.partitionsSignature { return }
+                self.partitionsSignature = sig
+                self.cache.partitions = PartitionStatus(
+                    ok: (obj["ok"] as? Bool) ?? true,
+                    volumes: vols, logical: logical, apps: apps, targets: targets,
+                    totalMiB: (obj["total_mib"] as? NSNumber)?.doubleValue ?? 0,
+                    usedMiB: (obj["used_mib"] as? NSNumber)?.doubleValue ?? 0,
+                    freeMiB: (obj["free_mib"] as? NSNumber)?.doubleValue ?? 0,
+                    borrowedCount: (obj["borrowed_count"] as? NSNumber)?.intValue ?? 0,
+                    finderRoot: (obj["finder_root"] as? String) ?? "",
+                    logicalRoot: (obj["logical_root"] as? String) ?? "",
+                    autoCrossVolume: ((obj["auto"] as? [String: Any])?["cross_volume_balance"] as? Bool) ?? false)
+            }
+        }
+        if preloaded != nil { run() } else { queue.async(execute: run) }
     }
 
     func loadLinks(preloaded: [String: Any]? = nil) {
@@ -2949,6 +3124,84 @@ struct WidgetView: View {
         }())
     }
 
+    private func partitionsCard(_ m: Metrics) -> some View {
+        let p = cache.partitions
+        let appState = Dictionary(uniqueKeysWithValues: p.apps.map { ($0.id, $0) })
+        return SectionCard(title: "内存盘 · 程序卷",
+                           subtitle: "\(p.logical.count) 程序 · \(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))",
+                           icon: "square.stack.3d.up.fill", tint: cPurple) {
+            if p.logical.isEmpty {
+                Text("内存盘尚未就绪")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(cSub)
+                    .padding(.vertical, 2)
+            } else {
+                ForEach(p.logical) { l in
+                    let st = appState[l.app]
+                    HStack(spacing: 6) {
+                        Text(l.name)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(cText)
+                            .lineLimit(1)
+                        Text(l.onRam >= l.targetTotal && l.targetTotal > 0 ? "内存盘"
+                             : (l.onRam > 0 ? "部分在盘" : "物理盘"))
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill((l.onRam >= l.targetTotal && l.targetTotal > 0 ? cGreen
+                                                        : (l.onRam > 0 ? cAmber : cSub)).opacity(0.22)))
+                            .foregroundColor(l.onRam >= l.targetTotal && l.targetTotal > 0 ? cGreen
+                                             : (l.onRam > 0 ? cAmber : cSub))
+                            .lineLimit(1)
+                        Spacer(minLength: 3)
+                        if let a = st, a.running {
+                            Text("运行中")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundColor(cAmber).lineLimit(1)
+                        }
+                        if let a = st, !a.borrowed.isEmpty {
+                            Text("协同 \(a.borrowed.count)")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundColor(cOrange).lineLimit(1)
+                        }
+                        Text("\(l.onRam)/\(l.targetTotal)")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundColor(cSub).lineLimit(1)
+                        if let a = st, a.mounted {
+                            Text(fmtPair(a.usedMiB, a.totalMiB))
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundColor(cText).lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                    }
+                    .frame(height: 16)
+                    .accessibilityIdentifier("partitionLogicalRow")
+                    .help("\(l.name)：入口 \(l.entry)；\(l.onRam)/\(l.targetTotal) 个目录当前在内存盘")
+                }
+                if !p.volumes.isEmpty {
+                    Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
+                                        GridItem(.flexible(), spacing: 8)], spacing: 5) {
+                        ForEach(p.volumes) { v in
+                            VolumeBar(v: VolumeStat(id: v.id, name: v.id, path: v.mount,
+                                                    totalMiB: v.totalMiB, usedMiB: v.usedMiB,
+                                                    freeMiB: v.freeMiB, isShared: false))
+                        }
+                    }
+                }
+                if p.borrowedCount > 0 {
+                    Text("跨卷协同 \(p.borrowedCount) 项：空闲后自动归还")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(cOrange)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .help({
+            let logical = p.logical.map { "\($0.name)（\($0.onRam)/\($0.targetTotal)）" }.joined(separator: "、")
+            return "统一内存盘：每个程序只看到自己的固定目录与稳定软链，不需要知道底层分了几块卷。调度层在内部自动扩容（剩余 <16 MiB +64 MiB）、缩容（使用率 <40% 且 ≥128 MiB，64 MiB 对齐）、RAM→RAM 复制迁移与跨卷借用/归还；任何程序卷独立伸缩，不依赖其它程序退出，运行中绝不触碰活目录，退出边沿自动切换。Finder 总目录：\(p.finderRoot.isEmpty ? "~/内存盘分卷" : p.finderRoot)（程序级入口）。当前程序：\(logical)。物理分块仅作内部诊断：\(p.volumes.count) 块，\(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))。"
+        }())
+    }
+
     private func projectsCard(_ m: Metrics) -> some View {
         SectionCard(title: "项目分区（点击打开）",
                     subtitle: "今日读 \(fmtCompact(m.todayReadMiB)) · 写 \(fmtCompact(m.todayWriteMiB))",
@@ -3046,6 +3299,7 @@ struct WidgetView: View {
                 pill("清理全部缓存 · 约 \(fmtMiB(m.cleanableMiB))", tint: cAmber,
                      disabled: model.isBusy, action: onCleanAll)
                 pill("打开共享卷", tint: cBlue, action: onOpenShared)
+                pill("打开内存盘", tint: cPurple, action: model.openPartitionRoot)
                 pill("重启面板", tint: cGreen, action: onRestart)
                 pill("退出", tint: Color.white.opacity(0.25), action: onQuit)
                 Spacer(minLength: 22)
@@ -3071,6 +3325,7 @@ struct WidgetView: View {
                         ioCard(m)
                         VramMetricsCard()
                         volumesCard(m)
+                        partitionsCard(m)
                         projectsCard(m)
                         cleanCard(m)
                     }

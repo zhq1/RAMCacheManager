@@ -30,12 +30,15 @@ class PartitionTests(unittest.TestCase):
         self.m.RAM_HOME = self.tmp
         self.m.BACK_ROOT = os.path.join(self.tmp, "backing")
         self.m.INDEX_PATH = os.path.join(self.tmp, "partition_index.json")
+        self.m.SHARED_MNT = os.path.join(self.tmp, "shared_ram")
         self.m.part_root = lambda: self.m.PART_ROOT
         self.m.index_path = lambda: self.m.INDEX_PATH
-        self.env_bak = {k: os.environ.get(k) for k in ("WB_RAM_PARTITION_INDEX", "WB_RAM_PARTITION_ROOT", "WB_RAM_PARTITIONS_FAKE")}
+        self.env_bak = {k: os.environ.get(k) for k in ("WB_RAM_PARTITION_INDEX", "WB_RAM_PARTITION_ROOT",
+                                                        "WB_RAM_PARTITIONS_FAKE", "WB_RAM_MNT")}
         os.environ["WB_RAM_PARTITION_INDEX"] = self.m.INDEX_PATH
         os.environ["WB_RAM_PARTITION_ROOT"] = self.m.PART_ROOT
         os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
+        os.environ["WB_RAM_MNT"] = self.m.SHARED_MNT
         os.makedirs(self.m.PART_ROOT, exist_ok=True)
 
     def tearDown(self):
@@ -280,6 +283,321 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(s["volumes"]["qq"]["mounted"])
         self.assertEqual(s["targets"], 0)
         self.assertEqual(s["borrowed"], [])
+        self.assertIn("QQ", s["policies"])
+        self.assertIn("WorkBuddy", s["policies"])
+
+    def _backing_target(self, key, content="DATA"):
+        src = os.path.join(self.tmp, "src", key)
+        back = os.path.join(self.tmp, "backing", key)
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "a.txt"), "w") as f:
+            f.write(content)
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(back, src)
+        return {"key": key, "src": src, "backing": back,
+                "ram": os.path.join(self.m.SHARED_MNT, "Apps", key),
+                "app": "QQ", "name": "qq/" + key, "policy": "writeback"}
+
+    def _shared_target(self, key, content="SHARED", app="WorkBuddy"):
+        src = os.path.join(self.tmp, "src", key)
+        shared = os.path.join(self.m.SHARED_MNT, "Apps", key)
+        os.makedirs(shared, exist_ok=True)
+        with open(os.path.join(shared, "a.txt"), "w") as f:
+            f.write(content)
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(shared, src)
+        return {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key),
+                "app": app, "name": "workbuddy/" + key}
+
+    def test_p16_p19_switch_qq_backing_targets_and_idempotent(self):
+        """P16/P19：QQ 4 目标 backing 软链逐一迁入独立卷，重复调用幂等。"""
+        keys = ("qq_caches", "qq_logs", "qq_qq_cache", "qq_qq_log")
+        tgts = [self._backing_target(k, "V-" + k) for k in keys]
+        r = self.m.switch_app_volume("QQ", tgts)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["vol_key"], "qq")
+        self.assertEqual(sorted(r["switched"]), sorted(keys))
+        self.assertEqual(r["failed"], [])
+        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+        for t in tgts:
+            dest = os.path.join(self.m.mount_path("qq"), t["key"])
+            self.assertEqual(os.readlink(t["src"]), dest)
+            self.assertEqual(self._tree(dest), {"a.txt": "V-" + t["key"]})
+            self.assertEqual(os.listdir(t["backing"]), [])
+        r2 = self.m.switch_app_volume("QQ", tgts)
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(sorted(r2["already"]), sorted(keys))
+        self.assertEqual(r2["switched"], [])
+
+    def test_p17_switch_workbuddy_from_shared_zero_disk_write(self):
+        """P17：WorkBuddy 共享卷目标 RAM→RAM 迁移，不写真实 backing。"""
+        keys = ("workbuddy_caches", "workbuddy_app_support", "workbuddy_http")
+        tgts = [self._shared_target(k, "S-" + k) for k in keys]
+        r = self.m.switch_app_volume("WorkBuddy", tgts)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["vol_key"], "workbuddy")
+        self.assertEqual(sorted(r["switched"]), sorted(keys))
+        for t in tgts:
+            dest = os.path.join(self.m.mount_path("workbuddy"), t["key"])
+            self.assertEqual(os.readlink(t["src"]), dest)
+            self.assertEqual(self._tree(dest), {"a.txt": "S-" + t["key"]})
+            self.assertFalse(os.path.exists(t["backing"]))
+        st = self.m.app_status(targets=tgts, running={"WorkBuddy": False})
+        self.assertTrue(st["WorkBuddy"]["mounted"])
+        self.assertEqual(st["WorkBuddy"]["linked_count"], 3)
+        self.assertEqual(st["WorkBuddy"]["pending_count"], 0)
+
+    def test_p20_switch_partial_failure_does_not_stop_others(self):
+        """P20：外部软链、真实目录、不存在目录混合，逐一处理不中断。"""
+        real = os.path.join(self.tmp, "real_dir")
+        os.makedirs(real)
+        with open(os.path.join(real, "x.txt"), "w") as f:
+            f.write("REAL")
+        ext = os.path.join(self.tmp, "external")
+        os.makedirs(ext)
+        ext_src = os.path.join(self.tmp, "src", "ext")
+        os.makedirs(os.path.dirname(ext_src), exist_ok=True)
+        os.symlink(ext, ext_src)
+        tgts = [
+            {"key": "ext", "src": ext_src, "backing": os.path.join(self.tmp, "backing", "ext"),
+             "app": "QQ", "name": "qq/ext"},
+            {"key": "real", "src": real, "backing": os.path.join(self.tmp, "backing", "real"),
+             "app": "QQ", "name": "qq/real"},
+            {"key": "missing", "src": os.path.join(self.tmp, "nope"),
+             "backing": os.path.join(self.tmp, "backing", "missing"), "app": "QQ", "name": "qq/missing"},
+        ]
+        r = self.m.switch_app_volume("QQ", tgts)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["failed"], ["ext"])
+        self.assertEqual(r["switched"], ["real"])
+        self.assertEqual(r["skipped"], ["missing"])
+        self.assertEqual(os.readlink(ext_src), ext)
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "real")), {"x.txt": "REAL"})
+
+    def test_p21_auto_grow_on_low_free(self):
+        """P21：专有卷剩余不足 16 MiB 时自动扩容一档。"""
+        self._make_vol("qq", 64)
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 1.0
+        try:
+            t = self._backing_target("qq_caches", "GROW")
+            r = self.m.switch_app_volume("QQ", [t])
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["size_mib"], 128)
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "GROW"})
+        finally:
+            self.m.free_mib = orig_free
+
+    def _load_apps(self):
+        s = importlib.util.spec_from_file_location("wb_apps_for_switch_test", os.path.join(HERE, ".ram_apps.py"))
+        m = importlib.util.module_from_spec(s)
+        s.loader.exec_module(m)
+        m._PART_MOD = self.m
+        m._PART_MOD_MTIME = os.path.getmtime(os.path.join(HERE, ".ram_partitions.py"))
+        m.log = lambda *a, **k: None
+        m._PARTITION_SWITCH_PREV = {}
+        m._PARTITION_SWITCH_LAST = {}
+        return m
+
+    def test_p22_p23_partition_switch_tick_exit_edge(self):
+        """P22/P23：运行中跳过、冷启动补齐、退出边沿自动切换。"""
+        apps = self._load_apps()
+        t_qq = self._backing_target("qq_caches", "Q")
+        t_wb = self._shared_target("workbuddy_caches", "W")
+        apps.TARGETS = [t_qq, t_wb]
+        apps.app_running = lambda a: True
+        r = apps.partition_switch_tick(now=1000)
+        self.assertEqual(r["skipped"], [{"app": "QQ", "reason": "running"},
+                                        {"app": "WorkBuddy", "reason": "running"}])
+        self.assertEqual(self.m.load_index()["volumes"], {})
+        apps.app_running = lambda a: False
+        r2 = apps.partition_switch_tick(now=1005)
+        self.assertEqual(len(r2["switched"]), 2)
+        self.assertEqual(os.readlink(t_qq["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
+        self.assertEqual(os.readlink(t_wb["src"]), os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"))
+        # 退出边沿：先运行中，再退出且新增目标，自动补齐
+        apps.app_running = lambda a: True
+        apps.partition_switch_tick(now=1010)
+        t_qq2 = self._backing_target("qq_logs", "Q2")
+        apps.TARGETS = [t_qq, t_qq2, t_wb]
+        apps.app_running = lambda a: False
+        r3 = apps.partition_switch_tick(now=1045)
+        self.assertEqual(r3["switched"], [{"app": "QQ", "vol_key": "qq", "targets": ["qq_logs"]}])
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_logs")), {"a.txt": "Q2"})
+
+    def test_p25_linked_ram_flush_uses_partition_dest(self):
+        """P25：独立卷目标 flush 同步真实卷目录，不误用空共享卷路径。"""
+        apps = self._load_apps()
+        t = self._backing_target("qq_caches", "FLUSH")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        cmd_seen = []
+        def fake_run(cmd, timeout=15):
+            cmd_seen.append(cmd)
+            return 0, "", ""
+        apps._run = fake_run
+        apps.ram_mounted = lambda: True
+        apps.read_state = lambda: {}
+        apps._record_backing = lambda **k: None
+        apps._FLUSH_TS = {}
+        apps.snapshot = lambda p: {"a.txt": (os.path.getsize(os.path.join(p, "a.txt")), 0.0)} if os.path.isfile(os.path.join(p, "a.txt")) else {}
+        apps.changed_bytes = lambda b, r: 5
+        apps.flush_target(t, force=True)
+        self.assertTrue(cmd_seen, "rsync should be invoked")
+        src = cmd_seen[0][-2].rstrip("/")
+        self.assertEqual(src, os.path.join(self.m.mount_path("qq"), "qq_caches"))
+        self.assertNotEqual(src, t["ram"])
+
+    def test_p30_p31_sync_finder_root_logical(self):
+        """P30/P31：Finder 统一逻辑视图按程序聚合，物理分块透明；失效软链清理且不覆盖用户文件。"""
+        t_qq = self._backing_target("qq_caches", "Q")
+        t_wb = self._shared_target("workbuddy_caches", "W")
+        self.m.FINDER_ROOT = os.path.join(self.tmp, "finder_root")
+        self.m.LOGICAL_ROOT = os.path.join(self.tmp, "logical_root")
+        os.environ.pop("WB_RAM_PARTITIONS_FAKE", None)
+        try:
+            r = self.m.sync_finder_root(targets=[t_qq, t_wb])
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["entries"], ["QQ", "WorkBuddy"])
+            qq_dir = os.path.join(self.m.LOGICAL_ROOT, "QQ")
+            self.assertEqual(os.readlink(os.path.join(self.m.FINDER_ROOT, "QQ")), qq_dir)
+            self.assertEqual(os.readlink(os.path.join(qq_dir, "qq_caches")),
+                             os.path.realpath(t_qq["src"]))
+            self.assertEqual(os.readlink(os.path.join(self.m.LOGICAL_ROOT, "WorkBuddy", "workbuddy_caches")),
+                             os.path.realpath(t_wb["src"]))
+            # 旧式物理卷入口被清理；用户真实文件保留
+            os.symlink(self.m.mount_path("qq"), os.path.join(self.m.FINDER_ROOT, "旧卷入口"))
+            keep = os.path.join(self.m.FINDER_ROOT, "我的文件")
+            with open(keep, "w") as f:
+                f.write("KEEP")
+            r2 = self.m.sync_finder_root(targets=[t_qq, t_wb])
+            self.assertIn("旧卷入口", r2["removed"])
+            self.assertFalse(os.path.islink(os.path.join(self.m.FINDER_ROOT, "旧卷入口")))
+            self.assertTrue(os.path.isfile(keep))
+            with open(keep, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "KEEP")
+            # 切换后逻辑软链自动跟随新物理落点，程序路径不变
+            self.assertTrue(self.m.switch_app_volume("QQ", [t_qq])["ok"])
+            self.m.sync_finder_root(targets=[t_qq, t_wb])
+            self.assertEqual(os.readlink(os.path.join(qq_dir, "qq_caches")),
+                             os.path.realpath(os.path.join(self.m.mount_path("qq"), "qq_caches")))
+        finally:
+            os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
+
+    def test_p32_p33_auto_scale_grow_and_shrink(self):
+        """P32/P33：剩余不足自动 +64 MiB，低负载自动缩容并留 32 MiB 余量。"""
+        self._make_vol("qq", 128)
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 1.0
+        try:
+            r = self.m.auto_scale_volumes()
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 128, "to": 192}])
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 192)
+        finally:
+            self.m.free_mib = orig_free
+        self.m.free_mib = lambda mnt: 182.0  # used=10/192=5.2% < 40%
+        try:
+            r2 = self.m.auto_scale_volumes()
+            self.assertEqual(r2["events"], [{"key": "qq", "action": "shrink", "from": 192, "to": 64}])
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+            self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p34_p35_auto_balance_borrow_and_return(self):
+        """P34/P35：专有卷不足按索引借用最大空闲卷，空间恢复后归还。"""
+        self._make_vol("qq", 128)
+        self._make_vol("workbuddy", 256)
+        t = self._backing_target("qq_caches", "BAL")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        idx = self.m.load_index()
+        idx["targets"]["qq_caches"]["size_mib"] = 100.0
+        self.m.save_index(idx)
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 10.0 if self.m.mount_path("qq") == mnt else 240.0
+        try:
+            b = self.m.auto_balance()
+            self.assertEqual(b["borrowed"], [{"key": "qq_caches", "from": "qq", "to": "workbuddy"}])
+            e = self.m.load_index()["targets"]["qq_caches"]
+            self.assertEqual(e["borrowed_from"], "workbuddy")
+            self.assertIn("_borrow/QQ/qq_caches", os.readlink(t["src"]))
+            self.assertEqual(self._tree(os.readlink(t["src"])), {"a.txt": "BAL"})
+        finally:
+            self.m.free_mib = orig_free
+        self.m.free_mib = lambda mnt: 240.0
+        try:
+            b2 = self.m.auto_balance()
+            self.assertEqual(b2["returned"], ["qq_caches"])
+            e2 = self.m.load_index()["targets"]["qq_caches"]
+            self.assertIsNone(e2["borrowed_from"])
+            self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
+            self.assertEqual(self._tree(os.readlink(t["src"])), {"a.txt": "BAL"})
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p36_switch_independent_of_chrome(self):
+        """P36：QQ/WorkBuddy 切换仅检查自身退出，不依赖 Chrome 或其它程序。"""
+        apps = self._load_apps()
+        seen = []
+        def fake_running(a):
+            seen.append(a)
+            return a == "Chrome"
+        apps.app_running = fake_running
+        apps.TARGETS = [self._backing_target("qq_caches", "Q"),
+                        self._shared_target("workbuddy_caches", "W")]
+        r = apps.partition_switch_tick(now=1000)
+        self.assertEqual(len(r["switched"]), 2)
+        self.assertNotIn("Chrome", seen)
+        self.assertEqual(sorted(set(seen)), ["QQ", "WorkBuddy"])
+
+    def test_p39_volatile_volume_excluded_from_app_switch(self):
+        """P39：独立可变日志卷目标不参与程序卷切换，避免误报失败。"""
+        t_qq = self._backing_target("qq_caches", "Q")
+        t_log = self._shared_target("user_auto_f1ce1e55025", "LOG")
+        t_log["volatile_volume"] = True
+        r = self.m.switch_app_volume("QQ", [t_qq, t_log])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["skipped"], ["user_auto_f1ce1e55025"])
+        self.assertEqual(r["switched"], ["qq_caches"])
+
+        apps = self._load_apps()
+        apps.app_running = lambda a: False
+        apps.TARGETS = [t_qq, t_log]
+        r2 = apps.partition_switch_tick(now=1000)
+        self.assertEqual(r2["failed"], [])
+        self.assertEqual(os.readlink(t_qq["src"]),
+                         os.path.join(self.m.mount_path("qq"), "qq_caches"))
+
+    def test_p26_ui_partitions_data(self):
+        """P26：UI 独立卷数据契约（卷/目标/应用策略/借用）。"""
+        t = self._backing_target("qq_caches", "UI")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        s = importlib.util.spec_from_file_location("wb_ui_data_part_test", os.path.join(HERE, ".ram_ui_data.py"))
+        ui = importlib.util.module_from_spec(s)
+        s.loader.exec_module(ui)
+        apps = self._load_apps()
+        apps.TARGETS = [t]
+        apps.app_running = lambda a: False
+        ui._partitions = lambda: self.m
+        ui._apps = lambda: apps
+        d = ui.partitions_data()
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["count"], 1)
+        self.assertEqual(d["volumes"][0]["key"], "qq")
+        self.assertIn("QQ", d["apps"])
+        self.assertIn("WorkBuddy", d["apps"])
+        self.assertTrue(d["apps"]["QQ"]["mounted"])
+        self.assertEqual(d["apps"]["QQ"]["linked_count"], 1)
+        self.assertEqual(d["target_count"], 1)
+        self.assertTrue(d["targets"][0]["linked"])
+        self.assertEqual(d["borrowed_count"], 0)
+        self.assertEqual(d["finder_root"], self.m.FINDER_ROOT)
+        self.assertEqual(d["logical_root"], self.m.LOGICAL_ROOT)
+        self.assertEqual(len(d["logical"]), 1)
+        self.assertEqual(d["logical"][0]["app"], "QQ")
+        self.assertEqual(d["logical"][0]["on_ram"], 1)
+        self.assertTrue(d["auto"]["cross_volume_balance"])
+        self.assertTrue(d["auto"]["app_independent"])
 
 
 if __name__ == "__main__":

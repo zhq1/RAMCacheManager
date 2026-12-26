@@ -422,6 +422,14 @@ def linked(src, ram):
     return bool(pm and pm.linked_partition(src))
 
 
+def linked_ram(t):
+    """返回目标当前实际落盘目录：独立卷软链时解析为专有卷路径，否则共享卷路径。"""
+    src = t.get("src") or ""
+    pm = _partition_mod() if src else None
+    dest = pm.linked_partition(src) if pm else ""
+    return dest or t["ram"]
+
+
 def app_running(app):
     if app == "System":
         return False
@@ -534,22 +542,23 @@ def _snap_bytes(snap):
 
 def ensure_target(t):
     """确保 ram/backing 内容一致：空侧从非空侧初始化，避免迁移后内存盘读不到初始数据。"""
-    os.makedirs(t["ram"], exist_ok=True)
+    ram = linked_ram(t)
+    os.makedirs(ram, exist_ok=True)
     os.makedirs(t["backing"], exist_ok=True)
     b_has = bool(os.listdir(t["backing"]))
-    r_has = bool(os.listdir(t["ram"]))
+    r_has = bool(os.listdir(ram))
     if not b_has and r_has:
         # cache 策略可再生：RAM 有数据而 backing 为空时不回写真实盘，避免白写 SSD 并重新长出 backing 垃圾
         if t.get("policy") == "cache":
             return True, "ok"
-        moved = _snap_bytes(snapshot(t["ram"]))
-        rc, _, err = _run(["/usr/bin/rsync", "-a", t["ram"] + "/", t["backing"] + "/"])
+        moved = _snap_bytes(snapshot(ram))
+        rc, _, err = _run(["/usr/bin/rsync", "-a", ram + "/", t["backing"] + "/"])
         if rc != 0:
             return False, err
         _record_backing(to_disk=moved)
     elif not r_has and b_has:
         moved = _snap_bytes(snapshot(t["backing"]))
-        rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", t["ram"] + "/"])
+        rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", ram + "/"])
         if rc != 0:
             return False, err
         _record_backing(from_disk=moved)
@@ -579,16 +588,17 @@ def flush_target(t, force=False, bwlimit_kbps=0):
     if not force and now - _FLUSH_TS.get(t["key"], 0.0) < FLUSH_MIN_INTERVAL:
         return False
     _FLUSH_TS[t["key"]] = now
+    ram = linked_ram(t)
     ok, err = ensure_target(t)
     if not ok:
         log("FLUSH_ENSURE_ERR %s %s" % (t["name"], err))
         return False
     snap_b = snapshot(t["backing"])
-    snap_r = snapshot(t["ram"])
+    snap_r = snapshot(ram)
     # 断电/重挂后 RAM 副本为空但 backing 非空：先回灌，禁止 --delete 清空磁盘备份
     if not snap_r and snap_b:
         moved = _snap_bytes(snap_b)
-        rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", t["ram"] + "/"])
+        rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", ram + "/"])
         if rc != 0:
             log("RECOVER_ERR %s %s" % (t["name"], err))
         else:
@@ -607,7 +617,7 @@ def flush_target(t, force=False, bwlimit_kbps=0):
     cmd = ["/usr/bin/rsync", "-a", "--delete"]
     if bwlimit_kbps and int(bwlimit_kbps) > 0:
         cmd.append("--bwlimit=%d" % int(bwlimit_kbps))
-    cmd += [t["ram"] + "/", t["backing"] + "/"]
+    cmd += [ram + "/", t["backing"] + "/"]
     rc, _, err = _run(cmd, timeout=FLUSH_RSYNC_TIMEOUT)
     if rc != 0:
         log("FLUSH_RSYNC_ERR %s %s" % (t["name"], err))
@@ -706,7 +716,7 @@ def smart_writeback_tick(now=None, low_override=None):
             continue  # 可再生缓存不写回真实磁盘（勾选状态保存，策略变化后生效）
         if not _smart_enabled(projects, t):
             continue
-        if not os.path.isdir(t["ram"]):
+        if not os.path.isdir(linked_ram(t)):
             continue
         if t["app"] in exited:
             _SMART_EXIT_PRI[t["key"]] = now
@@ -810,7 +820,8 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
     若目标带 clean_suffixes（用户纳入的混合目录），只把匹配后缀的文件计入候选与容量上限，
     其余数据库/会话/凭据/配置永不删除，也不占用日志轮转额度。
     """
-    if not os.path.isdir(t["ram"]):
+    ram = linked_ram(t)
+    if not os.path.isdir(ram):
         return 0, 0.0
     if not (t.get("volatile_volume") or ram_mounted()):
         return 0, 0.0
@@ -822,7 +833,7 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
     cutoff = time.time() - age_h * 3600 if age_h else 0
     files = []
     total_size = 0
-    for dirpath, _, filenames in os.walk(t["ram"], followlinks=False):
+    for dirpath, _, filenames in os.walk(ram, followlinks=False):
         for fn in filenames:
             p = os.path.join(dirpath, fn)
             try:
@@ -834,7 +845,7 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
             if suffixes and not fn.lower().endswith(suffixes):
                 continue
             if suffixes:
-                rel_parts = os.path.relpath(p, t["ram"]).lower().replace("\\", "/").split("/")
+                rel_parts = os.path.relpath(p, ram).lower().replace("\\", "/").split("/")
                 if any(seg in CONVERSATION_PROTECT_PARTS for seg in rel_parts[:-1]):
                     continue
             total_size += st.st_size
@@ -2111,6 +2122,9 @@ def partition_tick():
     idx = pm.load_index()
     if not idx["volumes"] and not idx["targets"]:
         return {"ok": True, "idle": True}
+    scale = pm.auto_scale_volumes(idx)
+    bal = pm.auto_balance(idx)
+    pm.sync_finder_root(idx)
     res = pm.reconcile(idx)
     released = []
     for key, rec in list(idx["volumes"].items()):
@@ -2128,10 +2142,76 @@ def partition_tick():
             continue
         if pm.detach_volume(key, idx, force=True).get("ok"):
             released.append(key)
-    if released or res.get("returned"):
-        log("PARTITION_TICK returned=%s released=%s"
-            % (",".join(res.get("returned") or []), ",".join(released)))
-    return {"ok": True, "returned": res.get("returned") or [], "released": released}
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed"):
+        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s"
+            % (",".join(res.get("returned") or []), ",".join(released),
+               json.dumps(scale.get("events") or [], ensure_ascii=False),
+               json.dumps(bal.get("borrowed") or [], ensure_ascii=False)))
+    return {"ok": True, "returned": res.get("returned") or [], "released": released,
+            "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or []}
+
+
+_PARTITION_SWITCH_PREV = {}
+_PARTITION_SWITCH_LAST = {}
+
+
+def _partition_needs_switch(app, tgs, idx, pm):
+    pol = pm.policies(idx).get(app) or {}
+    key = pol.get("vol_key")
+    for t in tgs:
+        src = t["src"]
+        if not (os.path.isdir(src) or os.path.islink(src)):
+            continue
+        e = idx["targets"].get(t["key"]) or {}
+        if (pm.linked_partition(src, idx) and e.get("vol_key") == key
+                and not e.get("borrowed_from")):
+            continue
+        return True
+    return False
+
+
+def partition_switch_tick(now=None):
+    """应用退出边沿自动将 QQ/WorkBuddy 的全部托管目标切至专有小卷。
+
+    运行中绝不触碰活目录；冷启动应用未运行时补齐；失败 30s 冷却后重试。
+    """
+    pm = _partition_mod()
+    if not pm:
+        return {"ok": False, "error": "partition module unavailable"}
+    now = time.time() if now is None else now
+    idx = pm.load_index()
+    pol = pm.policies(idx)
+    out = {"ok": True, "switched": [], "skipped": [], "failed": []}
+    for app in sorted(pol):
+        running = app_running(app)
+        prev = _PARTITION_SWITCH_PREV.get(app)
+        _PARTITION_SWITCH_PREV[app] = running
+        if running:
+            out["skipped"].append({"app": app, "reason": "running"})
+            continue
+        # 独立可变日志卷（如 ~/.workbuddy/logs）已自带隔离容量与轮转，不参与程序卷切换
+        tgs = [t for t in TARGETS if t.get("app") == app and not t.get("volatile_volume")]
+        if prev is not True and prev is not None and not _partition_needs_switch(app, tgs, idx, pm):
+            continue
+        if now - _PARTITION_SWITCH_LAST.get(app, 0.0) < 30:
+            continue
+        _PARTITION_SWITCH_LAST[app] = now
+        res = pm.switch_app_volume(app, tgs, idx=idx)
+        if not res.get("ok"):
+            detail = res.get("error") or json.dumps(
+                [r for r in (res.get("results") or []) if r.get("status") == "error"],
+                ensure_ascii=False)
+            out["failed"].append({"app": app, "error": detail,
+                                  "failed_targets": res.get("failed") or []})
+            log("PARTITION_SWITCH_FAIL %s %s" % (app, detail))
+            continue
+        if res.get("switched"):
+            out["switched"].append({"app": app, "vol_key": res["vol_key"],
+                                    "targets": res["switched"]})
+            log("PARTITION_SWITCH %s vol=%s switched=%s already=%s skipped=%s"
+                % (app, res["vol_key"], ",".join(res["switched"]),
+                   ",".join(res["already"]), ",".join(res["skipped"])))
+    return out
 
 
 def daemon():
@@ -2199,6 +2279,10 @@ def daemon():
                     pending_tick()
                 except Exception as e:
                     log("PENDING_TICK_ERR %r" % e)
+                try:
+                    partition_switch_tick(now=now)
+                except Exception as e:
+                    log("PARTITION_SWITCH_TICK_ERR %r" % e)
             # 独立小卷调度（30s）：借用归还 + 应用退出即释放空闲卷，不依赖 Chrome
             if now - last_partition >= 30:
                 last_partition = now
@@ -2263,6 +2347,7 @@ def main():
     p.add_argument("--self-clean", action="store_true")
     p.add_argument("--daemon", action="store_true")
     p.add_argument("--pending-tick", action="store_true")
+    p.add_argument("--partition-switch", action="store_true")
     p.add_argument("--boot-guard", action="store_true")
     p.add_argument("--env", action="store_true")
     p.add_argument("--force", action="store_true")
@@ -2277,6 +2362,9 @@ def main():
     if a.pending_tick:
         done = pending_tick()
         print(json.dumps({"ok": True, "done": done, "count": len(done)}, ensure_ascii=False))
+        return 0
+    if a.partition_switch:
+        print(json.dumps(partition_switch_tick(), ensure_ascii=False))
         return 0
     if a.plan:
         return plan()

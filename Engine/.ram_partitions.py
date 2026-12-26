@@ -24,7 +24,26 @@ BACK_ROOT = os.path.join(RAM_HOME, "内存盘应用数据")
 TIER_STEP_MIB = 64
 MIN_VOL_MIB = 64
 MAX_VOL_MIB = 16384
+FREE_RESERVE_MIB = 16
+# 自动切换策略：仅可再生缓存/日志目录纳入专有卷；登录态/聊天库/凭据永不在 TARGETS 内
+APP_POLICIES = {
+    "QQ": {"vol_key": "qq", "size_mib": 128},
+    "WorkBuddy": {"vol_key": "workbuddy", "size_mib": 128},
+}
 DEV_RE = re.compile(r"/dev/disk\d+")
+SHARED_MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+FINDER_ROOT = os.environ.get("WB_RAM_FINDER_ROOT", os.path.join(os.path.expanduser("~"), "内存盘分卷"))
+LOGICAL_ROOT = os.path.join(RAM_HOME, "逻辑卷")
+SHRINK_THRESHOLD_RATIO = 0.40
+SHRINK_HEADROOM_MIB = 32
+DISPLAY_LABELS = {
+    "qq": "QQ",
+    "workbuddy": "WorkBuddy",
+    "system": "System",
+    "system_wetype": "微信输入法",
+    "safari": "Safari",
+    "shared": "共享卷",
+}
 
 # 测试可注入命令执行器：(argv, timeout) -> (rc, stdout, stderr)
 RUN = None
@@ -161,6 +180,7 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
            "created_at": int(time.time()), "status": "active"}
     idx["volumes"][key] = rec
     save_index(idx)
+    sync_finder_root(idx)
     return {"ok": True, "volume": rec}
 
 
@@ -185,6 +205,7 @@ def detach_volume(key, idx=None, force=False):
     rec["status"] = "released"
     idx["volumes"][key] = rec
     save_index(idx)
+    sync_finder_root(idx)
     return {"ok": True, "key": key}
 
 
@@ -236,6 +257,10 @@ def _do_migrate(t, vol_key, dest, idx, src_override=None):
         if rp == os.path.realpath(dest):
             return {"ok": True, "already_linked": True, "src": src, "dest": dest, "vol_key": vol_key}
         if rp != os.path.realpath(backing) or not os.path.isdir(backing):
+            # 跨独立卷/共享卷调度：RAM→RAM 直接搬运，零真实磁盘写入
+            roots = (part_root(), os.environ.get("WB_RAM_MNT", SHARED_MNT))
+            if any(_under(rp, [r]) for r in roots if r):
+                return _move_linked_dir(t, vol_key, dest, rp, idx)
             return {"ok": False, "error": "external symlink refused", "src": src, "target": rp}
         actual = backing  # 已回退到物理 backing 的托管软链
     else:
@@ -289,7 +314,7 @@ def borrow_target(t, donor_key, idx=None, src_override=None):
         return r
     e = idx["targets"][tkey]
     e["borrowed_from"] = donor_key
-    e["owner_key"] = existing.get("owner_key") or safe_key(t.get("app") or donor_key)
+    e["owner_key"] = existing.get("owner_key") or existing.get("vol_key") or safe_key(t.get("app") or donor_key)
     save_index(idx)
     return {"ok": True, "src": e["src"], "dest": dest, "borrowed_from": donor_key,
             "size_mib": e["size_mib"]}
@@ -371,7 +396,12 @@ def resize_volume(key, new_size_mib, idx=None):
             continue
         _merge_move(os.path.join(old_mnt, entry), os.path.join(new_mnt, entry))
     # 卸载旧卷并让新卷接管原挂载点：已有软链无需改写，原路径即指向新容量
-    detach_volume(key, idx, force=True)
+    d = detach_volume(key, idx, force=True)
+    if not d.get("ok"):
+        _run(["/usr/bin/hdiutil", "detach", new["dev"]], timeout=20)
+        idx["volumes"].pop(tmp_key, None)
+        save_index(idx)
+        return {"ok": False, "error": "old detach failed: %s" % d.get("error")}
     _run(["/sbin/umount", new_mnt], timeout=15)
     try:
         os.rmdir(old_mnt)
@@ -384,8 +414,10 @@ def resize_volume(key, new_size_mib, idx=None):
     idx["volumes"].pop(key, None)
     new["key"] = key
     new["mount"] = old_mnt
+    new["app"] = old.get("app") or key
     idx["volumes"][key] = new
     save_index(idx)
+    sync_finder_root(idx)
     return {"ok": True, "volume": new, "old_size_mib": old["size_mib"]}
 
 
@@ -403,8 +435,12 @@ def linked_partition(src, idx=None):
     return ""
 
 
-def adopt_from_shared(t, vol_key, shared_ram, idx=None):
-    """把已在共享卷的目标平滑转入独立小卷：先 rsync 到 backing，再切链到独立卷。"""
+def adopt_from_shared(t, vol_key, shared_ram, idx=None, flush_backing=True):
+    """把已在共享卷的目标平滑转入独立小卷。
+
+    flush_backing=False 时直接 RAM→RAM 迁移，零真实磁盘写入；
+    True 时先落一份 backing 作为断电恢复兜底（兼容既有调用契约）。
+    """
     idx = idx if idx is not None else load_index()
     src = t["src"]
     if not (os.path.islink(src) and os.path.realpath(src) == os.path.realpath(shared_ram)):
@@ -413,19 +449,165 @@ def adopt_from_shared(t, vol_key, shared_ram, idx=None):
     if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
         return {"ok": False, "error": "partition volume not active", "vol_key": vol_key}
     back = t.get("backing") or os.path.join(BACK_ROOT, str(t["key"]))
-    os.makedirs(back, exist_ok=True)
-    if os.path.isdir(shared_ram):
-        try:
-            shutil.copytree(shared_ram, back, dirs_exist_ok=True, symlinks=True)
-        except OSError as e:
-            return {"ok": False, "error": "backing flush failed: %s" % e}
-    os.unlink(src)
-    os.symlink(back, src)
-    r = migrate_target(t, vol_key, idx=idx)
+    if flush_backing:
+        os.makedirs(back, exist_ok=True)
+        if os.path.isdir(shared_ram):
+            try:
+                shutil.copytree(shared_ram, back, dirs_exist_ok=True, symlinks=True)
+            except OSError as e:
+                return {"ok": False, "error": "backing flush failed: %s" % e}
+        os.unlink(src)
+        os.symlink(back, src)
+        r = migrate_target(t, vol_key, idx=idx)
+    else:
+        dest = os.path.join(rec["mount"], str(t["key"]))
+        r = _move_linked_dir(t, vol_key, dest, shared_ram, idx)
     if r.get("ok"):
         idx["volumes"][vol_key]["app"] = t.get("app") or vol_key
         save_index(idx)
     return r
+
+
+def _move_linked_dir(t, vol_key, dest, rp, idx):
+    """把软链当前指向的目录内容 RAM→RAM / backing→RAM 迁入目标专有卷，并原子换链。"""
+    src = t["src"]
+    tkey = str(t["key"])
+    if not os.path.isdir(rp):
+        return {"ok": False, "error": "source directory missing", "src": rp}
+    if os.path.realpath(src) == os.path.realpath(dest):
+        return {"ok": True, "already_linked": True, "src": src, "dest": dest, "vol_key": vol_key}
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.isdir(dest) and os.listdir(dest):
+        return {"ok": False, "error": "destination not empty", "dest": dest}
+    os.makedirs(dest, exist_ok=True)
+    for entry in os.listdir(rp):
+        _merge_move(os.path.join(rp, entry), os.path.join(dest, entry))
+    _relink(src, dest)
+    entry = {"src": src, "dest": dest, "vol_key": vol_key, "app_key": t.get("app") or vol_key,
+             "name": t.get("name") or tkey, "size_mib": round(_tree_mib(dest), 2),
+             "borrowed_from": None, "ts": int(time.time())}
+    idx["targets"][tkey] = entry
+    save_index(idx)
+    return {"ok": True, "src": src, "dest": dest, "vol_key": vol_key, "size_mib": entry["size_mib"]}
+
+
+def _managed_roots(t):
+    """本方案可安全迁移的软链落点：共享卷、backing、独立卷根目录。"""
+    return [os.path.realpath(p) for p in (
+        os.environ.get("WB_RAM_MNT", SHARED_MNT),
+        t.get("backing") or os.path.join(BACK_ROOT, str(t["key"])),
+        BACK_ROOT,
+        part_root(),
+    ) if p]
+
+
+def _under(path, roots):
+    rp = os.path.realpath(path)
+    return any(rp == os.path.realpath(r) or rp.startswith(os.path.realpath(r).rstrip("/") + "/")
+               for r in roots if r)
+
+
+def _ensure_app_volume(app, policy, idx, auto_grow=True):
+    key = policy["vol_key"]
+    want = int(policy.get("size_mib") or 128)
+    rec = idx["volumes"].get(key)
+    if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
+        if auto_grow and free_mib(rec["mount"]) < FREE_RESERVE_MIB and int(rec["size_mib"]) < MAX_VOL_MIB:
+            grow = resize_volume(key, min(MAX_VOL_MIB, int(rec["size_mib"]) + TIER_STEP_MIB), idx)
+            if not grow.get("ok"):
+                return None, grow.get("error")
+            rec = idx["volumes"][key]
+        rec["app"] = app
+        save_index(idx)
+        return rec, None
+    r = create_volume(key, want, idx)
+    if not r.get("ok"):
+        return None, r.get("error")
+    idx["volumes"][key]["app"] = app
+    save_index(idx)
+    return idx["volumes"][key], None
+
+
+def policies(idx=None):
+    idx = idx if idx is not None else load_index()
+    custom = idx.get("app_policies") or {}
+    out = {}
+    for app, base in APP_POLICIES.items():
+        p = dict(base)
+        p.update(custom.get(app) or {})
+        out[app] = p
+    return out
+
+
+def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=False):
+    """把指定应用全部托管目标切换到其专有卷，逐目标独立处理，不因单项失败中断。
+
+    targets: [{key, src, backing, app, name}]，应由调用方枚举该应用全部 TARGETS。
+    运行中的应用由调用方拦截；本函数只做磁盘/软链操作。
+    """
+    idx = idx if idx is not None else load_index()
+    pol = policies(idx).get(app)
+    if not pol:
+        return {"ok": False, "error": "unknown app policy", "app": app}
+    if not targets:
+        return {"ok": True, "app": app, "vol_key": pol["vol_key"], "results": [],
+                "switched": [], "already": [], "skipped": [], "failed": []}
+    rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow)
+    if not rec:
+        return {"ok": False, "error": "volume prepare failed: %s" % err, "app": app,
+                "vol_key": pol["vol_key"]}
+    vol_key = pol["vol_key"]
+    results, switched, already, skipped, failed = [], [], [], [], []
+    for t in targets:
+        tkey = str(t["key"])
+        if t.get("volatile_volume"):
+            skipped.append(tkey)
+            results.append({"key": tkey, "status": "volatile_external"})
+            continue
+        src = t["src"]
+        dest = os.path.join(rec["mount"], tkey)
+        e = idx["targets"].get(tkey) or {}
+        if os.path.islink(src):
+            rp = os.path.realpath(src)
+            if rp == os.path.realpath(dest):
+                if e.get("vol_key") != vol_key or e.get("borrowed_from"):
+                    e.update({"src": src, "dest": dest, "vol_key": vol_key, "borrowed_from": None,
+                              "app_key": app, "size_mib": round(_tree_mib(dest), 2), "ts": int(time.time())})
+                    idx["targets"][tkey] = e
+                    save_index(idx)
+                already.append(tkey)
+                results.append({"key": tkey, "status": "already", "vol_key": vol_key})
+                continue
+            if e.get("borrowed_from"):
+                ret = return_borrowed(tkey, idx)
+                if ret.get("ok"):
+                    rp = os.path.realpath(src)
+                    if rp == os.path.realpath(dest):
+                        already.append(tkey)
+                        results.append({"key": tkey, "status": "returns", "vol_key": vol_key})
+                        continue
+            if not _under(rp, _managed_roots(t)):
+                failed.append(tkey)
+                results.append({"key": tkey, "status": "error", "error": "external symlink refused", "target": rp})
+                continue
+            r = _move_linked_dir(t, vol_key, dest, rp, idx)
+        elif os.path.isdir(src):
+            r = migrate_target(t, vol_key, idx)
+        else:
+            skipped.append(tkey)
+            results.append({"key": tkey, "status": "missing"})
+            continue
+        if r.get("ok"):
+            switched.append(tkey)
+            results.append({"key": tkey, "status": "switched", "vol_key": vol_key,
+                            "size_mib": r.get("size_mib", 0)})
+        else:
+            failed.append(tkey)
+            results.append({"key": tkey, "status": "error", "error": r.get("error")})
+    sync_finder_root(idx)
+    return {"ok": not failed, "app": app, "vol_key": vol_key, "results": results,
+            "switched": switched, "already": already, "skipped": skipped, "failed": failed,
+            "size_mib": rec["size_mib"], "free_mib": round(free_mib(rec["mount"]), 2)}
 
 
 def reconcile(idx=None, reserve_mib=16):
@@ -453,9 +635,210 @@ def status(idx=None):
     for k, v in idx["volumes"].items():
         mnt = v["mount"]
         vols[k] = {"size_mib": v["size_mib"], "mounted": is_mounted(mnt),
-                   "free_mib": round(free_mib(mnt), 2), "used_mib": round(v["size_mib"] - free_mib(mnt), 2)}
+                   "free_mib": round(free_mib(mnt), 2), "used_mib": round(v["size_mib"] - free_mib(mnt), 2),
+                   "app": v.get("app") or "", "device": v.get("dev") or "",
+                   "targets": [tk for tk, e in idx["targets"].items() if e.get("vol_key") == k]}
     borrowed = [k for k, t in idx["targets"].items() if t.get("borrowed_from")]
-    return {"volumes": vols, "targets": len(idx["targets"]), "borrowed": borrowed}
+    return {"volumes": vols, "targets": len(idx["targets"]), "borrowed": borrowed,
+            "policies": policies(idx), "finder_root": FINDER_ROOT}
+
+
+def app_status(targets=None, idx=None, running=None):
+    """按应用策略聚合状态：卷容量、目标链接数、借用数、待切换数。"""
+    idx = idx if idx is not None else load_index()
+    pol = policies(idx)
+    tgts = targets or []
+    running = running or {}
+    out = {}
+    for app, p in pol.items():
+        key = p["vol_key"]
+        rec = idx["volumes"].get(key)
+        mounted = bool(rec and rec.get("status") == "active" and is_mounted(rec["mount"]))
+        own = [t for t in tgts if t.get("app") == app]
+        linked = [t for t in own if linked_partition(t["src"], idx)]
+        borrowed = [t["key"] for t in own if (idx["targets"].get(t["key"]) or {}).get("borrowed_from")]
+        free = round(free_mib(rec["mount"]), 2) if mounted else 0.0
+        size = int(rec["size_mib"]) if rec else 0
+        out[app] = {"app": app, "vol_key": key, "running": bool(running.get(app, False)),
+                    "mounted": mounted, "size_mib": size, "free_mib": free,
+                    "used_mib": round(max(0.0, size - free), 2) if mounted else 0.0,
+                    "target_total": len(own), "linked_count": len(linked),
+                    "pending_count": len(own) - len(linked), "borrowed": borrowed,
+                    "device": rec.get("dev", "") if rec else "",
+                    "mount": rec.get("mount", "") if rec else ""}
+    return out
+
+
+_APP_TARGETS_CACHE = (0.0, [])
+
+
+def _app_targets():
+    p = os.path.join(HERE, ".ram_apps.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return []
+    if _APP_TARGETS_CACHE[0] == mt:
+        return _APP_TARGETS_CACHE[1]
+    try:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("wb_apps_for_finder", p)
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        out = list(m.TARGETS)
+        globals()["_APP_TARGETS_CACHE"] = (mt, out)
+        return out
+    except Exception:
+        return []
+
+
+def _set_symlink(path, target):
+    if os.path.islink(path):
+        if os.readlink(path) == target:
+            return True
+        os.unlink(path)
+    elif os.path.exists(path):
+        return False  # 绝不覆盖用户真实目录/文件
+    os.symlink(target, path)
+    return True
+
+
+def sync_finder_root(idx=None, targets=None):
+    """统一逻辑视图：Finder 只暴露程序级入口；物理分块与跳转对用户完全透明。
+
+    程序打开固定路径，无需知道底层由几块 ram:// 小卷组成；
+    扩容/缩容/复制/迁移/借用归还由索引调度层在内部完成并刷新这里的逻辑软链。
+    """
+    if os.environ.get("WB_RAM_PARTITIONS_FAKE") == "1":
+        return {"ok": True, "skipped": "test"}
+    idx = idx if idx is not None else load_index()
+    targets = targets if targets is not None else _app_targets()
+    groups = {}
+    for t in targets:
+        app = t.get("app") or ""
+        src = t.get("src") or ""
+        if not app or not (os.path.islink(src) or os.path.isdir(src)):
+            continue
+        groups.setdefault(app, []).append(t)
+    shared = os.environ.get("WB_RAM_MNT", SHARED_MNT)
+    if is_mounted(shared):
+        for app, rel in (("Chrome", "Default"), ("CleanUp", "CleanUp")):
+            d = os.path.join(shared, rel)
+            if os.path.isdir(d):
+                groups.setdefault(app, [])
+                for name in sorted(os.listdir(d)):
+                    p = os.path.join(d, name)
+                    if name.startswith(".") or os.path.islink(p) or not os.path.isdir(p):
+                        continue
+                    groups[app].append({"key": app + "/" + name, "src": p})
+    root = FINDER_ROOT
+    logical = LOGICAL_ROOT
+    os.makedirs(root, exist_ok=True)
+    os.makedirs(logical, exist_ok=True)
+    entries = []
+    managed_names = set()
+    for app in sorted(groups):
+        app_dir = os.path.join(logical, safe_key(app))
+        os.makedirs(app_dir, exist_ok=True)
+        want = set()
+        for t in groups[app]:
+            src = t["src"]
+            rp = os.path.realpath(src)
+            label = safe_key(str(t["key"]).split("/")[-1])
+            want.add(label)
+            _set_symlink(os.path.join(app_dir, label), rp)
+        for name in os.listdir(app_dir):
+            if name in want:
+                continue
+            p = os.path.join(app_dir, name)
+            if os.path.islink(p) and _under(os.readlink(p), [part_root(), BACK_ROOT,
+                                                             shared, os.path.join(RAM_HOME, "WBVolatileLogs")]):
+                os.unlink(p)
+        name = DISPLAY_LABELS.get(app, app)
+        _set_symlink(os.path.join(root, name), app_dir)
+        entries.append(name)
+        managed_names.add(name)
+    removed = []
+    stale_roots = (logical, part_root(), shared, os.path.join(RAM_HOME, "WBVolatileLogs"))
+    for name in os.listdir(root):
+        if name in managed_names:
+            continue
+        p = os.path.join(root, name)
+        if not os.path.islink(p):
+            continue
+        if _under(os.readlink(p), stale_roots):
+            os.unlink(p)
+            removed.append(name)
+    return {"ok": True, "root": root, "logical_root": logical,
+            "entries": sorted(entries), "removed": removed}
+
+
+def auto_scale_volumes(idx=None):
+    """周期自扩容与低负载缩容：仅依据本卷使用率，不依赖其它程序退出。"""
+    idx = idx if idx is not None else load_index()
+    events = []
+    for key, rec in list(idx["volumes"].items()):
+        if rec.get("status") != "active" or not is_mounted(rec["mount"]):
+            continue
+        size = int(rec["size_mib"])
+        free = free_mib(rec["mount"])
+        used = max(0.0, size - free)
+        if free < FREE_RESERVE_MIB and size < MAX_VOL_MIB:
+            nxt = min(MAX_VOL_MIB, size + TIER_STEP_MIB)
+            r = resize_volume(key, nxt, idx)
+            if r.get("ok"):
+                events.append({"key": key, "action": "grow", "from": size, "to": nxt})
+            continue
+        if size >= MIN_VOL_MIB * 2 and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO:
+            target = max(MIN_VOL_MIB, int((used + SHRINK_HEADROOM_MIB + TIER_STEP_MIB - 1)
+                                          // TIER_STEP_MIB * TIER_STEP_MIB))
+            if target < size:
+                r = resize_volume(key, target, idx)
+                if r.get("ok"):
+                    events.append({"key": key, "action": "shrink", "from": size, "to": target})
+    if events:
+        sync_finder_root(idx)
+    return {"ok": True, "events": events}
+
+
+def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB):
+    """跨区文件索引调度：专有卷不足时借最大空闲卷，空闲后自动归还。"""
+    idx = idx if idx is not None else load_index()
+    pol = policies(idx)
+    moved = []
+    vols = {k: free_mib(v["mount"]) for k, v in idx["volumes"].items()
+            if v.get("status") == "active" and is_mounted(v["mount"])}
+    for app, p in pol.items():
+        key = p["vol_key"]
+        if key not in vols:
+            continue
+        own = [(tk, e) for tk, e in idx["targets"].items()
+               if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])
+               and not e.get("borrowed_from")]
+        if not own:
+            continue
+        own.sort(key=lambda x: -float(x[1].get("size_mib") or 0))
+        need = max(float(e.get("size_mib") or 0) for _, e in own)
+        if vols[key] >= need + reserve_mib:
+            continue
+        donors = [(v, k) for k, v in vols.items() if k != key and v >= need + reserve_mib]
+        if not donors:
+            continue
+        _, donor = max(donors)
+        for tk, e in own:
+            if float(e.get("size_mib") or 0) < need * 0.5:
+                break
+            t = {"key": tk, "src": e["src"], "dest": e["dest"], "backing": "",
+                 "app": app, "name": e.get("name") or tk}
+            r = borrow_target(t, donor, idx)
+            if r.get("ok"):
+                vols[donor] -= float(e.get("size_mib") or 0)
+                moved.append({"key": tk, "from": key, "to": donor})
+                break
+    ret = reconcile(idx, reserve_mib=reserve_mib)
+    if moved:
+        sync_finder_root(idx)
+    return {"ok": True, "borrowed": moved, "returned": ret.get("returned") or []}
 
 
 def main():
@@ -474,9 +857,35 @@ def main():
     g = sub.add_parser("resize"); g.add_argument("--key", required=True); g.add_argument("--size", type=int, required=True)
     sub.add_parser("reconcile")
     sub.add_parser("status")
+    sub.add_parser("policies")
+    sub.add_parser("finder")
+    sub.add_parser("scale")
+    sub.add_parser("balance")
+    sw = sub.add_parser("switch")
+    sw.add_argument("--app", required=True)
     a = p.parse_args()
     idx = load_index()
-    if a.cmd == "create":
+    if a.cmd == "policies":
+        res = {"ok": True, "policies": policies(idx)}
+    elif a.cmd == "finder":
+        res = sync_finder_root(idx)
+    elif a.cmd == "scale":
+        res = auto_scale_volumes(idx)
+    elif a.cmd == "balance":
+        res = auto_balance(idx)
+    elif a.cmd == "switch":
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("wb_apps_for_switch", os.path.join(HERE, ".ram_apps.py"))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        if a.app not in policies(idx):
+            res = {"ok": False, "error": "unknown app policy", "app": a.app}
+        elif m.app_running(a.app):
+            res = {"ok": False, "error": "app running", "app": a.app}
+        else:
+            tgs = [t for t in m.TARGETS if t.get("app") == a.app and not t.get("volatile_volume")]
+            res = switch_app_volume(a.app, tgs, idx)
+    elif a.cmd == "create":
         res = create_volume(a.key, a.size, idx)
     elif a.cmd == "detach":
         res = detach_volume(a.key, idx, force=a.force)

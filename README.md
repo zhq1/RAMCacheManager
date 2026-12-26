@@ -82,7 +82,8 @@ RAMCacheManager/
 ## 回归验证
 
 - `Engine/.test_ram_ui.py`：180 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约）。
-- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(6，A 方案独立小分区卷创建/软链迁移/借用归还/扩容调度 P01–P11)。
-- A 方案（每程序独立 `ram://` 小卷 + 索引调度）：`Engine/.ram_partitions.py` 实现卷创建/卸载/扩容、软链迁移（`adopt` 从共享卷平滑转入）、跨卷临时借用与 `reconcile` 自动归还；`.ram_apps.py` 守护每 30s 调用 `partition_tick()`（归还借用 + 应用退出且卷无活跃软链时立即释放整卷），`.ram_apps.py`/`.ram_writeback.py` 的 `linked()` 统一识别独立卷软链。已实测 3 个独立卷（`system_wetype` 64MiB、`system` 128MiB、`safari` 64MiB）承载 7 个目标，共享卷路径仍保留。
+- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(30)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(19，统一内存盘逻辑视图与动态调度 P01–P39)。
+- 统一内存盘（程序只见固定路径，物理分块透明）：`Engine/.ram_partitions.py` 以 `partition_index.json` 为索引管理多块 `ram://` 分块，提供创建/卸载/在线扩容与缩容（`resize_volume` 新建→迁移→接管原挂载点）、RAM→RAM 复制迁移、跨卷借用与 `reconcile` 自动归还、自扩容（剩余 <16 MiB +64 MiB）与低负载缩容（使用率 <40% 且 ≥128 MiB，64 MiB 对齐）、`auto_balance` 跨区文件索引调度。QQ / WorkBuddy 等程序只看到自身稳定软链；运行中绝不触碰活目录，退出边沿自动切至程序卷并刷新 Finder 逻辑入口，任何程序卷独立伸缩、不依赖其它程序退出。独立可变日志卷（如 `~/.workbuddy/logs`）自带轮转，不参与程序卷切换。
+- Finder 统一入口 `~/内存盘分卷`：按程序聚合（Chrome / CleanUp / Dev / QQ / Safari / System / WorkBuddy），每个程序目录内逐项软链指向当前真实落点；物理块变化对用户透明，状态页「内存盘 · 程序卷」同步展示逻辑入口与内部物理分块诊断。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。

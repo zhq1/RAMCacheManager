@@ -177,6 +177,19 @@ def _apps():
     return _load("wb_ui_apps", ".ram_apps.py")
 
 
+def _partitions():
+    return _load("wb_ui_partitions", ".ram_partitions.py")
+
+
+def _linked_ram(apps, t):
+    """目标已接入独立卷时返回专有卷真实目录，否则共享卷目录。"""
+    pm = _partitions()
+    try:
+        return (pm.linked_partition(t["src"]) if pm else "") or t["ram"]
+    except Exception:
+        return t["ram"]
+
+
 def _cache_clean():
     return _load("wb_ui_cache_clean", ".ram_cache_clean.py")
 
@@ -421,7 +434,7 @@ def _group_stats(apps, group, include_shared=False):
         if not apps.linked(t["src"], t["ram"]):
             continue
         linked += 1
-        f, s = _walk_files(t["ram"])
+        f, s = _walk_files(_linked_ram(apps, t))
         files += f
         size += s
     if group == "开发缓存" and os.path.isdir(apps.GO_CACHE_RAM):
@@ -725,7 +738,7 @@ def collect_items():
                     continue
                 title = TARGET_TITLES.get(t["name"], t["name"])
                 it = _make_item("target:" + t["key"], title, t["group"],
-                                _item_kind(t["name"], t["group"]), t["ram"])
+                                _item_kind(t["name"], t["group"]), _linked_ram(apps, t))
                 if it:
                     items.append(it)
             if os.path.isdir(apps.GO_CACHE_RAM):
@@ -1330,12 +1343,13 @@ def links_data():
         real_path = os.path.realpath(src) if (exists or os.path.islink(src)) else src
         size_mib, today_mib = (stats.get(real_path, (0.0, 0.0))
                                if (exists or os.path.islink(src)) else (0.0, 0.0))
-        on_ram = real_path == real_mnt or real_path.startswith(real_mnt + os.sep)
-        # 当日写入归因：当前落在内存盘则计入内存盘，真实磁盘侧（backing）回写计入磁盘
+        on_partition = bool(apps._partition_mod() and apps._partition_mod().linked_partition(src))
+        on_ram = on_partition or real_path == real_mnt or real_path.startswith(real_mnt + os.sep)
+        # 当日写入归因：当前落在内存盘（共享卷或专有卷）则计入内存盘，真实磁盘侧（backing）回写计入磁盘
         if on_ram:
             ram_write_mib, disk_write_mib = today_mib, stats.get(t["backing"], (0.0, 0.0))[1]
         else:
-            disk_write_mib, ram_write_mib = today_mib, stats.get(t["ram"], (0.0, 0.0))[1]
+            disk_write_mib, ram_write_mib = today_mib, stats.get(_linked_ram(apps, t), (0.0, 0.0))[1]
         migrate_rec = (bool(exists) and not on_ram and not running and size_mib >= 8.0)
         if lk:
             reason = "已链接到内存盘"
@@ -2119,7 +2133,7 @@ def identities_data():
             "sub_links": sub_links,
             "partition": os.path.join(MNT, "Default/Default" if prof == "Default"
                                       else "ChromeProfiles/" + prof.replace(" ", "_").replace("/", "_")),
-            "reason": ("已按独立分区软链" if linked else
+            "reason": ("已纳入内存盘" if linked else
                        "已关闭，缓存留在物理盘" if not identity_enabled else
                        "Chrome 运行中，退出后可切换" if running else "可开启独立空间缓存"),
             "auto_clean": _effective_auto_clean(
@@ -2965,6 +2979,90 @@ def settings_payload(sync=False):
             "auto_clean": cfg.get("auto_clean", {})}
 
 
+def logical_views(pm, apps, idx):
+    """统一逻辑视图：按程序聚合，物理分块对用户透明。"""
+    groups = {}
+    for t in apps.TARGETS:
+        app = t.get("app") or ""
+        src = t.get("src") or ""
+        if not app or not (os.path.islink(src) or os.path.isdir(src)):
+            continue
+        groups.setdefault(app, []).append(t)
+    shared = os.environ.get("WB_RAM_MNT", pm.SHARED_MNT)
+    if pm.is_mounted(shared):
+        for app, rel in (("Chrome", "Default"), ("CleanUp", "CleanUp")):
+            d = os.path.join(shared, rel)
+            if os.path.isdir(d):
+                arr = groups.setdefault(app, [])
+                for name in sorted(os.listdir(d)):
+                    p = os.path.join(d, name)
+                    if not name.startswith(".") and not os.path.islink(p) and os.path.isdir(p):
+                        arr.append({"src": p})
+    pol = pm.policies(idx)
+    roots = [pm.part_root(), shared, os.path.join(pm.RAM_HOME, "WBVolatileLogs")]
+    out = []
+    for app in sorted(groups):
+        name = pm.DISPLAY_LABELS.get(app, app)
+        tgts = groups[app]
+        on_ram = sum(1 for t in tgts if pm._under(os.path.realpath(t["src"]), roots)
+                     or bool(pm.linked_partition(t["src"], idx)))
+        out.append({"app": app, "name": name,
+                    "entry": os.path.join(pm.FINDER_ROOT, name),
+                    "target_total": len(tgts), "on_ram": on_ram,
+                    "vol_key": pol.get(app, {}).get("vol_key", "")})
+    return out
+
+
+def partitions_data():
+    """A 方案每程序独立 ram:// 小卷状态：逐卷、逐应用策略、逐目标、借用与待切换。"""
+    pm = _partitions()
+    apps = _apps()
+    if not pm or not apps:
+        return {"ok": False, "volumes": [], "apps": {}, "targets": [], "policies": {},
+                "total_mib": 0, "used_mib": 0, "free_mib": 0, "borrowed": [],
+                "count": 0, "target_count": 0, "borrowed_count": 0}
+    idx = pm.load_index()
+    pol = pm.policies(idx)
+    target_list = []
+    for key, e in sorted(idx["targets"].items()):
+        src = e.get("src") or ""
+        dest = e.get("dest") or ""
+        linked = os.path.islink(src) and os.path.realpath(src) == os.path.realpath(dest)
+        target_list.append({"key": key, "name": e.get("name") or key,
+                            "app": e.get("app_key") or e.get("vol_key") or "",
+                            "vol_key": e.get("vol_key") or "",
+                            "borrowed_from": e.get("borrowed_from"),
+                            "size_mib": round(float(e.get("size_mib") or 0), 2),
+                            "linked": linked, "src": src, "dest": dest})
+    vols = []
+    for key, rec in sorted(idx["volumes"].items()):
+        mnt = rec.get("mount") or ""
+        mounted = pm.is_mounted(mnt)
+        size = float(rec.get("size_mib") or 0)
+        free = round(pm.free_mib(mnt), 2) if mounted else 0.0
+        used = round(max(0.0, size - free), 2) if mounted else 0.0
+        vols.append({"key": key, "app": rec.get("app") or "", "device": rec.get("dev") or "",
+                     "mount": mnt, "size_mib": size, "free_mib": free, "used_mib": used,
+                     "mounted": mounted,
+                     "targets": [t["key"] for t in target_list if t["vol_key"] == key]})
+    running = {a: bool(apps.app_running(a)) for a in pol}
+    app_state = pm.app_status(targets=apps.TARGETS, idx=idx, running=running)
+    total = sum(v["size_mib"] for v in vols if v["mounted"])
+    used = sum(v["used_mib"] for v in vols if v["mounted"])
+    borrowed = [t["key"] for t in target_list if t["borrowed_from"]]
+    return {"ok": True, "volumes": vols, "apps": app_state, "targets": target_list,
+            "policies": pol, "finder_root": pm.FINDER_ROOT, "logical_root": pm.LOGICAL_ROOT,
+            "logical": logical_views(pm, apps, idx),
+            "auto": {"grow_step_mib": pm.TIER_STEP_MIB, "reserve_mib": pm.FREE_RESERVE_MIB,
+                     "shrink_ratio": pm.SHRINK_THRESHOLD_RATIO,
+                     "shrink_headroom_mib": pm.SHRINK_HEADROOM_MIB,
+                     "cross_volume_balance": True, "app_independent": True},
+            "count": len(vols), "target_count": len(target_list),
+            "total_mib": round(total, 2), "used_mib": round(used, 2),
+            "free_mib": round(max(0.0, total - used), 2), "borrowed": borrowed,
+            "borrowed_count": len(borrowed)}
+
+
 def ui_snapshot():
     """单次进程内聚合 UI 全部只读数据，复用 _MODULE_CACHE 消除重复 compile 与 Python 冷启动。"""
     out = {"ok": True}
@@ -2985,6 +3083,7 @@ def ui_snapshot():
         ("proc_io", lambda: _proc_io_summary()),
         ("smart_update", lambda: _smart_report()),
         ("dev_catalog", lambda: (lambda d: d.catalog() if d else [])(_load("wb_ui_dev_discover", ".ram_dev_discover.py"))),
+        ("partitions", lambda: partitions_data()),
     )
     for key, fn in jobs:
         try:
@@ -3004,6 +3103,7 @@ def main():
     p.add_argument("--diskio", action="store_true")
     p.add_argument("--io", action="store_true")
     p.add_argument("--links", action="store_true")
+    p.add_argument("--partitions", action="store_true")
     p.add_argument("--identities", action="store_true")
     p.add_argument("--identity-link", default=None)
     p.add_argument("--identity-unlink", default=None)
@@ -3149,6 +3249,9 @@ def main():
         return 0 if res.get("ok") else 2
     if a.links:
         print(json.dumps(links_data(), ensure_ascii=False))
+        return 0
+    if a.partitions:
+        print(json.dumps(partitions_data(), ensure_ascii=False))
         return 0
     if a.identities:
         print(json.dumps(identities_data(), ensure_ascii=False))
