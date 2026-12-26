@@ -2542,18 +2542,18 @@ class TestSubfolderControlAndStatsAudit(unittest.TestCase):
             try:
                 spec.loader.exec_module(social)
                 rel = "wxid_a/cache/2026-12/Sns"
-                self.assertTrue(social.set_sub_enabled("wechat-yo", "wxid_a", rel, False))
-                self.assertIn("wechat-yo:" + rel, social.sub_disabled_set())
-                self.assertTrue(social._rel_disabled("wechat-yo", rel))
-                self.assertFalse(social._rel_disabled("wechat-yo", "wxid_a/msg/video"))
+                self.assertTrue(social.set_sub_enabled("wechat-beta", "wxid_a", rel, False))
+                self.assertIn("wechat-beta:" + rel, social.sub_disabled_set())
+                self.assertTrue(social._rel_disabled("wechat-beta", rel))
+                self.assertFalse(social._rel_disabled("wechat-beta", "wxid_a/msg/video"))
                 os.makedirs(td + "/data/wxid_a/cache/2026-12/Sns")
-                fake = {"key": "wechat-yo", "data_root": td + "/data", "kind": "wechat"}
+                fake = {"key": "wechat-beta", "data_root": td + "/data", "kind": "wechat"}
                 full = dict(social.plan_targets(fake, include_disabled=True))
                 filt = dict(social.plan_targets(fake))
                 self.assertEqual(full.get(rel), "cache")
                 self.assertNotIn(rel, filt)
-                self.assertTrue(social.set_sub_enabled("wechat-yo", "wxid_a", rel, True))
-                self.assertNotIn("wechat-yo:" + rel, social.sub_disabled_set())
+                self.assertTrue(social.set_sub_enabled("wechat-beta", "wxid_a", rel, True))
+                self.assertNotIn("wechat-beta:" + rel, social.sub_disabled_set())
                 self.assertIn(rel, dict(social.plan_targets(fake)))
             finally:
                 for k in list(os.environ):
@@ -2800,7 +2800,7 @@ class TestDailySmartUpdate(unittest.TestCase):
 
     def test_u114_fixed_resource_forbidden_and_auto_restored(self):
         m = load_helper(".ram_smart_update.py")
-        d = m._decide("social:wechat-yo", "wxid_a/emoticon/Persist", "Persist",
+        d = m._decide("social:wechat-beta", "wxid_a/emoticon/Persist", "Persist",
                       "/tmp/emoticon/Persist", 80, 4, 2, "图片缓存", 10, False, True, None)
         self.assertEqual(d["action"], "disable")
         self.assertTrue(d["changed"])
@@ -3161,7 +3161,7 @@ class TestFolderDiscoveryAndRealMetrics(unittest.TestCase):
         self.assertIn("用户手动勾选永远优先", ui)
         self.assertIn("def set_user_folder(fid, meta, enabled=True):", st)
         m = load_helper(".ram_smart_update.py")
-        d = m._decide("social:wechat-yo", "wxid_a/emoticon/Persist", "Persist",
+        d = m._decide("social:wechat-beta", "wxid_a/emoticon/Persist", "Persist",
                       "/tmp/emoticon/Persist", 0, 0, 2, "固定资源", 10, False, False, True)
         self.assertEqual(d["action"], "manual")
         self.assertTrue(d["want"])
@@ -3550,7 +3550,7 @@ print(json.dumps({"keys": keys, "keys2": keys2}))
 
     def test_u140_social_identities_share_fixed_catalog_and_settings_stick(self):
         """同款微信账号展示同一套固定子目录；勾选状态跨重载/跨月份目录保持不丢。"""
-        base = os.path.join(self.home, "Library", "Containers", "com.tencent.xinWeChat.tang",
+        base = os.path.join(self.home, "Library", "Containers", "com.tencent.xinWeChat.alpha",
                             "Data", "Documents", "xwechat_files")
         for rel in ("wxid_a/msg/attach", "wxid_a/cache/2026-11/Sns",
                     "wxid_a/cache/2026-12/Sns", "wxid_a/cache/2026-12/Message",
@@ -3560,8 +3560,8 @@ print(json.dumps({"keys": keys, "keys2": keys2}))
         r = self._run("--identities", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         ids = {x["id"]: x for x in json.loads(r.stdout)["identities"]}
-        a = ids["social:wechat-tang:wxid_a"]
-        b = ids["social:wechat-tang:wxid_b"]
+        a = ids["social:wechat-alpha:wxid_a"]
+        b = ids["social:wechat-alpha:wxid_b"]
         suf_a = [s["key"][len("wxid_a/"):] for s in a["sub_links"]]
         suf_b = [s["key"][len("wxid_b/"):] for s in b["sub_links"]]
         want = ["msg/attach", "msg/video", "cache/*/Sns", "cache/*/Emoticon",
@@ -3574,31 +3574,31 @@ print(json.dumps({"keys": keys, "keys2": keys2}))
         self.assertEqual(len(sns_a.get("rels") or []), 2, "2026-11 与 2026-12 两个 Sns 应合并")
         # 虚拟目录（该账号当前没有）也可勾选，设置持久化
         vkey = "wxid_b/cache/*/WeAppIcon"
-        r = self._run("--sublink", "social:wechat-tang:wxid_b|" + vkey + "|1", env=env)
+        r = self._run("--sublink", "social:wechat-alpha:wxid_b|" + vkey + "|1", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(json.loads(r.stdout).get("ok"), r.stdout)
         # 重复加载两次不回落
         for _ in range(2):
             ids2 = {x["id"]: x for x in json.loads(self._run("--identities", env=env).stdout)["identities"]}
-            sub = next(x for x in ids2["social:wechat-tang:wxid_b"]["sub_links"] if x["key"] == vkey)
+            sub = next(x for x in ids2["social:wechat-alpha:wxid_b"]["sub_links"] if x["key"] == vkey)
             self.assertTrue(sub["enabled"], "设置后反复加载不得失效回退")
         cfg = self._cfg()
-        self.assertTrue(cfg["smart_update_manual"].get("social:wechat-tang:wxid_b|" + vkey))
-        self.assertNotIn(vkey, cfg["subfolder_disabled"].get("social:wechat-tang:wxid_b", []) or [])
+        self.assertTrue(cfg["smart_update_manual"].get("social:wechat-alpha:wxid_b|" + vkey))
+        self.assertNotIn(vkey, cfg["subfolder_disabled"].get("social:wechat-alpha:wxid_b", []) or [])
         # 月份滚动：新增 2027-01/Sns 后仍归入同一个 Sns 项，且此前的 Sns 设置继续有效
         os.makedirs(os.path.join(base, "wxid_b/cache/2027-01/Sns"), exist_ok=True)
         s_key = "wxid_b/cache/*/Sns"
-        r = self._run("--sublink", "social:wechat-tang:wxid_b|" + s_key + "|1", env=env)
+        r = self._run("--sublink", "social:wechat-alpha:wxid_b|" + s_key + "|1", env=env)
         self.assertTrue(json.loads(r.stdout).get("ok"), r.stdout)
         ids3 = {x["id"]: x for x in json.loads(self._run("--identities", env=env).stdout)["identities"]}
-        subs3 = {s["key"]: s for s in ids3["social:wechat-tang:wxid_b"]["sub_links"]}
+        subs3 = {s["key"]: s for s in ids3["social:wechat-alpha:wxid_b"]["sub_links"]}
         self.assertTrue(subs3[s_key]["enabled"])
         self.assertEqual(len(subs3[s_key].get("rels") or []), 2, "2026-12 与新月份 2027-01 合并")
         # 取消勾选同样持久化，且不再出现旧的按月重复 chip
-        r = self._run("--sublink", "social:wechat-tang:wxid_b|" + vkey + "|0", env=env)
+        r = self._run("--sublink", "social:wechat-alpha:wxid_b|" + vkey + "|0", env=env)
         self.assertTrue(json.loads(r.stdout).get("ok"), r.stdout)
         ids4 = {x["id"]: x for x in json.loads(self._run("--identities", env=env).stdout)["identities"]}
-        sub4 = next(x for x in ids4["social:wechat-tang:wxid_b"]["sub_links"] if x["key"] == vkey)
+        sub4 = next(x for x in ids4["social:wechat-alpha:wxid_b"]["sub_links"] if x["key"] == vkey)
         self.assertFalse(sub4["enabled"])
         self.assertFalse(any("2026-11/Sns" in s["short"] for s in a["sub_links"]))
 

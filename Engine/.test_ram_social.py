@@ -426,17 +426,17 @@ class TestSocialBehavior(unittest.TestCase):
     def test_b07_right_size_mib_matrix(self):
         m = self.m
         cases = [
-            (0, 192, 64), (5, 192, 64), (12, 192, 64), (20, 192, 64),
-            (58, 192, 96), (100, 192, 160), (160, 192, 192), (672, 896, 896),
+            (0, 192, 32), (5, 192, 32), (12, 192, 32), (20, 192, 64),
+            (58, 192, 96), (100, 192, 128), (160, 192, 192), (672, 896, 864),
             (30, 64, 64), (500, 256, 256),
         ]
         for used, ceiling, want in cases:
             with self.subTest(used=used, ceiling=ceiling):
                 self.assertEqual(m.right_size_mib(used, ceiling), want)
-        # 目标容量必须能容纳当前占用 + 至少 32MiB 余量（未触顶时）
+        # 目标容量必须能容纳当前占用 + 至少 16MiB 余量（未触顶时）
         for used in (0, 10, 50, 100):
             t = m.right_size_mib(used, 1024)
-            self.assertGreaterEqual(t, used + 32 if t < 1024 else t)
+            self.assertGreaterEqual(t, used + 16 if t < 1024 else t)
 
     def test_b08_rebalance_dry_run_reports_reclaim_without_touching(self):
         m, r = self.m, self.root
@@ -450,8 +450,8 @@ class TestSocialBehavior(unittest.TestCase):
         res = m.rebalance(apply=False)
         item = [x for x in res if x["key"] == r["key"]][0]
         self.assertEqual(item["current_mib"], 192)
-        self.assertEqual(item["target_mib"], 64)
-        self.assertEqual(item["reclaim_mib"], 128)
+        self.assertEqual(item["target_mib"], 32)
+        self.assertEqual(item["reclaim_mib"], 160)
         self.assertFalse(item["applied"])
         self.assertEqual(calls, {"umount": 0, "flush": 0}, "试算不得卸载或回写")
         # 应用态：身份运行中必须跳过
@@ -972,21 +972,21 @@ class TestSocialBehavior(unittest.TestCase):
         def fake_run(argv, timeout=30):
             if argv[:2] == ["pgrep", "-fl"]:
                 needle = argv[2]
-                if needle == "com.tencent.xinWeChat.tang":
-                    return 0, "28145 WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang\n", ""
+                if needle == "com.tencent.xinWeChat.alpha":
+                    return 0, "28145 WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.alpha\n", ""
                 return 1, "", ""
             return 0, "", ""
         with mock.patch.object(m, "_run", fake_run):
-            for wid in ("yo", "yoxiao", "zhq"):
+            for wid in ("beta", "bravo", "gamma"):
                 self.assertFalse(m.identity_running({"key": "wechat-" + wid, "app": "WeChat", "kind": "wechat"}))
-            self.assertTrue(m.identity_running({"key": "wechat-tang", "app": "WeChat", "kind": "wechat"}))
+            self.assertTrue(m.identity_running({"key": "wechat-alpha", "app": "WeChat", "kind": "wechat"}))
             with mock.patch.object(m, "app_running", lambda app: True):
                 self.assertTrue(m.identity_running({"key": "qq-main", "app": "QQ", "kind": "qq"}))
 
     def test_c15_reclaim_idle_roots_mtime_and_three_rounds(self):
         """P68：身份退出 + 连续 3 轮低占用 → 回写并卸载释放社交卷。"""
         m, r = self.m, self.root
-        r["key"] = "wechat-yo"
+        r["key"] = "wechat-beta"
         m._SOCIAL_IDLE_ROUNDS.clear()
         m._SOCIAL_SIGNATURES.clear()
         m._SOCIAL_SUSPENDED.clear()
@@ -1008,10 +1008,10 @@ class TestSocialBehavior(unittest.TestCase):
             self.assertTrue(r3[0]["reclaimed"])
             self.assertEqual(r3[0]["freed_mib"], 96)
             self.assertGreaterEqual(r3[0]["idle_sec"], 120)
-            self.assertEqual(detached, ["wechat-yo"])
-            self.assertIn("wechat-yo", m._SOCIAL_SUSPENDED)
+            self.assertEqual(detached, ["wechat-beta"])
+            self.assertIn("wechat-beta", m._SOCIAL_SUSPENDED)
             m.reclaim_idle_roots(apply=True)  # 已释放，不重复卸载
-            self.assertEqual(detached, ["wechat-yo"])
+            self.assertEqual(detached, ["wechat-beta"])
 
     def test_c17_empty_volume_fingerprint_is_idle(self):
         """P70：空卷 mtime 指纹返回极大静默值，避免 0 导致永不释放。"""
@@ -1021,6 +1021,39 @@ class TestSocialBehavior(unittest.TestCase):
         age, sig = m._volume_fingerprint(empty)
         self.assertGreaterEqual(age, 120)
         self.assertEqual(sig, "EMPTY")
+
+    def test_c17b_volume_fingerprint_uses_newest_file(self):
+        """C33：目录同时含旧文件与刚写入文件时，必须返回最新写入年龄，不能被旧文件掩盖。"""
+        m = self.m
+        d = os.path.join(self.tmp.name, "mixed_age_vol")
+        os.makedirs(d)
+        old = os.path.join(d, "old.dat")
+        new = os.path.join(d, "new.dat")
+        open(old, "wb").write(b"old")
+        open(new, "wb").write(b"new")
+        now = time.time()
+        os.utime(old, (now - 3600, now - 3600))
+        os.utime(new, (now - 5, now - 5))
+        age, sig = m._volume_fingerprint(d)
+        self.assertGreaterEqual(age, 4.0)
+        self.assertLess(age, 15.0)
+        self.assertNotEqual(sig, "EMPTY")
+
+    def test_c17c_truncated_fingerprint_is_active(self):
+        """C35：卷扫描上限截断时不得判空闲，未覆盖文件可能正在写入。"""
+        m = self.m
+        d = os.path.join(self.tmp.name, "many_age_vol")
+        os.makedirs(d)
+        old = os.path.join(d, "a_old.dat")
+        new = os.path.join(d, "b_new.dat")
+        with open(old, "wb") as f:
+            f.write(b"old")
+        with open(new, "wb") as f:
+            f.write(b"new")
+        now = time.time()
+        os.utime(old, (now - 3600, now - 3600))
+        age, _ = m._volume_fingerprint(d, max_files=1)
+        self.assertEqual(age, 0.0)
 
     def test_c16_daemon_wiring_suspended_and_restore(self):
         """P69：daemon 接入 P68 释放与恢复，suspended 期间不自动重挂。"""
@@ -1084,14 +1117,14 @@ class TestSocialBehavior(unittest.TestCase):
         m = self.m
         m.SUSPENDED_PATH = os.path.join(self.tmp.name, "suspended.json")
         m._SOCIAL_SUSPENDED.clear()
-        m.suspend_key("wechat-yo")
+        m.suspend_key("wechat-beta")
         m._SOCIAL_SUSPENDED.clear()
         m.load_suspended()
-        self.assertIn("wechat-yo", m._SOCIAL_SUSPENDED)
-        m.resume_key("wechat-yo")
+        self.assertIn("wechat-beta", m._SOCIAL_SUSPENDED)
+        m.resume_key("wechat-beta")
         m._SOCIAL_SUSPENDED.clear()
         m.load_suspended()
-        self.assertNotIn("wechat-yo", m._SOCIAL_SUSPENDED)
+        self.assertNotIn("wechat-beta", m._SOCIAL_SUSPENDED)
 
 
     def test_c22_exact_running_map_single_identity(self):
@@ -1289,6 +1322,35 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(open(os.path.join(mp, "data.bin"), "rb").read(), b"KEEP")
         self.assertIn("/dev/disk99", state["detached"])
         self.assertFalse(os.path.exists(tmp))
+
+    def test_c29b_live_resize_copy_error_keeps_old_volume(self):
+        """C34：复制异常不得被吞掉；旧卷必须保持挂载与数据完整，临时设备清理。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        with open(os.path.join(mp, "small.bin"), "wb") as f:
+            f.write(b"SMALL")
+        detached = []
+        orig_copy = m.shutil.copy2
+        orig_run = m._run
+        def fail_copy(src, dst, *args, **kwargs):
+            raise OSError("injected copy failure")
+        def fake_run(argv, timeout=30):
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                detached.append(argv[2])
+            return orig_run(argv, timeout)
+        try:
+            with mock.patch.object(m.shutil, "copy2", fail_copy), mock.patch.object(m, "_run", fake_run), \
+                 mock.patch.object(m, "live_open_refs", return_value=(0, set())), \
+                 mock.patch.object(m, "_media_backing_complete", return_value=(True, 0)):
+                ok, why = m.live_resize_root(r, 64)
+            self.assertFalse(ok)
+            self.assertIn("copy failure", why)
+            self.assertTrue(m.mounted(mp))
+            self.assertEqual(open(os.path.join(mp, "small.bin"), "rb").read(), b"SMALL")
+            self.assertTrue(detached)
+        finally:
+            m.shutil.copy2 = orig_copy
+            m._run = orig_run
 
     def test_c30_detach_root_running_requires_safe_window_and_cooldown(self):
         """C30：运行中 detach 默认拒绝；0 活跃引用+静默+backing 完整才允许并设冷却。"""

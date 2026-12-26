@@ -28,29 +28,29 @@ class ProcMapTests(unittest.TestCase):
                 "data_root": root, "mount": os.path.join(root, ".wx_ramdisk")}
 
     def _by_bundle(self):
-        return {"com.tencent.xinWeChat.tang": "/Applications/微信-唐.app",
-                "com.tencent.xinWeChat.yo": "/Applications/微信-哟.app",
-                "com.tencent.xinWeChat.yoxiao": "/Applications/微信-哟小.app",
-                "com.tencent.xinWeChat.zhq": "/Applications/微信-zhq.app",
+        return {"com.tencent.xinWeChat.alpha": "/Applications/微信-唐.app",
+                "com.tencent.xinWeChat.beta": "/Applications/微信-Beta.app",
+                "com.tencent.xinWeChat.bravo": "/Applications/微信-Beta小.app",
+                "com.tencent.xinWeChat.gamma": "/Applications/微信-gamma.app",
                 "com.tencent.qq": "/Applications/QQ.app"}
 
     def test_d01_four_wechat_instances_exact(self):
-        """P71：4 微信实例并行，仅 tang 运行，逐身份精确定位不串号。"""
-        ids = [self._identity(w) for w in ("tang", "yo", "yoxiao", "zhq")]
+        """P71：4 微信实例并行，仅 alpha 运行，逐身份精确定位不串号。"""
+        ids = [self._identity(w) for w in ("alpha", "beta", "bravo", "gamma")]
         by = self._by_bundle()
         procs = [
             ("100", "/Applications/微信-唐.app/Contents/MacOS/WeChat"),
-            ("101", "WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang"),
-            ("102", "WeChatAppEx --wechat-files-path=" + ids[0]["data_root"]),
+            ("101", "WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.alpha"),
+            ("102", "WeChatAppEx --wechat-files-path=" + os.path.join(ids[0]["data_root"], "wxid_alpha")),
         ]
         # monkeypatch 动态 bundle 与 exec 表
         orig_b, orig_e = pm.app_bundles, pm.app_bundles
         pm.app_bundles = lambda force=False: (by, {})
         try:
             res = pm.match_all(ids, procs=procs)
-            self.assertEqual(res["wechat-tang"]["pids"], ["100", "101", "102"])
-            self.assertEqual(res["wechat-tang"]["confidence"], "exact")
-            for w in ("yo", "yoxiao", "zhq"):
+            self.assertEqual(res["wechat-alpha"]["pids"], ["100", "101", "102"])
+            self.assertEqual(res["wechat-alpha"]["confidence"], "exact")
+            for w in ("beta", "bravo", "gamma"):
                 self.assertFalse(res["wechat-" + w]["running"])
                 self.assertEqual(res["wechat-" + w]["confidence"], "exact_idle")
         finally:
@@ -58,7 +58,7 @@ class ProcMapTests(unittest.TestCase):
 
     def test_d02_snapshot_failure_conservative(self):
         """P72：进程快照失败时必须保守判运行中，禁止释放。"""
-        ident = self._identity("yo")
+        ident = self._identity("beta")
         res = pm.match_identity(ident, procs=[], all_identities=[ident])
         self.assertFalse(res["conservative"])  # 空进程快照时 yo 未运行
         orig = pm.snapshot
@@ -74,7 +74,7 @@ class ProcMapTests(unittest.TestCase):
 
     def test_d03_unassigned_sibling_process_blocks_all(self):
         """P72：同应用存在无法归属的进程 -> 全组保守判运行中，不误释放。"""
-        ids = [self._identity(w) for w in ("tang", "yo")]
+        ids = [self._identity(w) for w in ("alpha", "beta")]
         by = self._by_bundle()
         orig = pm.app_bundles
         pm.app_bundles = lambda force=False: (by, {})
@@ -89,13 +89,13 @@ class ProcMapTests(unittest.TestCase):
 
     def test_d04_app_process_count_multi_instance(self):
         """P77：按应用统计全部实例进程数，无宽泛子串误伤。"""
-        by = {"com.tencent.xinWeChat.yo": "/Applications/微信-哟.app",
-              "com.tencent.xinWeChat.tang": "/Applications/微信-唐.app",
+        by = {"com.tencent.xinWeChat.beta": "/Applications/微信-Beta.app",
+              "com.tencent.xinWeChat.alpha": "/Applications/微信-唐.app",
               "com.demo.devtool": "/Applications/DevTool.app"}
         orig = pm.app_bundles
-        pm.app_bundles = lambda force=False: (by, {"WeChat": "/Applications/微信-哟.app"})
-        procs = [("1", "/Applications/微信-哟.app/Contents/MacOS/WeChat"),
-                 ("2", "WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang")]
+        pm.app_bundles = lambda force=False: (by, {"WeChat": "/Applications/微信-Beta.app"})
+        procs = [("1", "/Applications/微信-Beta.app/Contents/MacOS/WeChat"),
+                 ("2", "WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.alpha")]
         try:
             self.assertEqual(pm.app_process_count("WeChat", procs=procs), 2)
             self.assertEqual(pm.app_process_count("Dev", procs=procs), 0)
@@ -112,6 +112,60 @@ class ProcMapTests(unittest.TestCase):
         try:
             self.assertEqual(pm.match_identity(ident, procs=procs)["pids"], ["9"])
             self.assertTrue(pm.safe_to_touch(ident, procs=[]))
+        finally:
+            pm.app_bundles = orig
+
+    def test_d06_bundle_suffix_does_not_match_other_identity(self):
+        """D06：身份 alpha 不得命中 alpha2；前缀关系必须按完整 token 判定。"""
+        ids = [self._identity("alpha"), self._identity("alpha2")]
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (self._by_bundle(), {})
+        try:
+            res = pm.match_all(ids, procs=[("300", "WeChatHelper --bundle=com.tencent.xinWeChat.alpha2")])
+            self.assertFalse(res["wechat-alpha"]["running"])
+            self.assertEqual(res["wechat-alpha"]["confidence"], "exact_idle")
+            self.assertEqual(res["wechat-alpha2"]["pids"], ["300"])
+        finally:
+            pm.app_bundles = orig
+
+    def test_d07_shared_data_root_never_proves_specific_identity(self):
+        """D07：多个身份共享 data_root 时，仅共享根线索必须保守阻止全部释放。"""
+        ids = [self._identity("alpha"), self._identity("beta")]
+        shared_root = os.path.join(self.tmp, "shared_xwechat_files")
+        for ident in ids:
+            ident["data_root"] = shared_root
+            ident["mount"] = os.path.join(shared_root, ".wx_ramdisk")
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (self._by_bundle(), {})
+        try:
+            res = pm.match_all(ids, procs=[("301", "WeChatAppEx --root=" + ids[0]["data_root"])])
+            for ident in ids:
+                self.assertTrue(res[ident["key"]]["running"])
+                self.assertEqual(res[ident["key"]]["confidence"], "ambiguous")
+        finally:
+            pm.app_bundles = orig
+
+    def test_d08_single_identity_unknown_process_is_conservative(self):
+        """D08：只有一个身份时，同应用未归属进程仍须阻塞释放。"""
+        ident = self._identity("alpha")
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (self._by_bundle(), {})
+        try:
+            res = pm.match_all([ident], procs=[("302", "WeChatHelper --base-bundle-id=x.com.tencent.xinWeChat.unknown")])
+            self.assertTrue(res[ident["key"]]["running"])
+            self.assertEqual(res[ident["key"]]["confidence"], "ambiguous")
+            self.assertFalse(pm.safe_to_touch(ident, procs=[("302", "WeChatHelper --bundle=com.tencent.xinWeChat.unknown")]))
+        finally:
+            pm.app_bundles = orig
+
+    def test_d09_account_id_in_terminal_command_is_not_process_match(self):
+        """D09：终端/脚本文本中的账号 ID 不得冒充应用进程。"""
+        ident = self._identity("alpha")
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (self._by_bundle(), {})
+        try:
+            res = pm.match_all([ident], procs=[("303", "/bin/zsh -c echo com.tencent.xinWeChat.alpha")])
+            self.assertFalse(res[ident["key"]]["running"])
         finally:
             pm.app_bundles = orig
 

@@ -59,7 +59,7 @@ class TestProjects(unittest.TestCase):
             def roots():
                 return [
                     {"key": "qq", "kind": "qq", "mount": qq_mount},
-                    {"key": "wechat-yo", "kind": "wechat", "mount": wx_mount},
+                    {"key": "wechat-beta", "kind": "wechat", "mount": wx_mount},
                 ]
 
             @staticmethod
@@ -125,9 +125,9 @@ class TestProjects(unittest.TestCase):
         self.assertTrue(by["social:qq:nt_qq_aaaa1111"]["leaf"])
         self.assertAlmostEqual(by["social:qq:_other"]["used_mib"], 8.0 - (3000 + 2000) / 1048576.0,
                                places=1)
-        self.assertIn("social:wechat-yo", by)
-        self.assertTrue(by["social:wechat-yo"]["leaf"])
-        self.assertEqual(by["social:wechat-yo"]["limit_mib"], 5.0)
+        self.assertIn("social:wechat-beta", by)
+        self.assertTrue(by["social:wechat-beta"]["leaf"])
+        self.assertEqual(by["social:wechat-beta"]["limit_mib"], 5.0)
         # 应用目标：非空显示，空目标隐藏；编译缓存；CleanUp
         self.assertIn("app:dev_npm", by)
         self.assertEqual(by["app:dev_npm"]["title"], "npm 缓存")
@@ -627,8 +627,8 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             def roots():
                 return [
                     {"key": "qq", "kind": "qq", "mount": qq_mount},
-                    {"key": "wechat-yo", "kind": "wechat", "mount": wy_mount},
-                    {"key": "wechat-tang", "kind": "wechat", "mount": wt_mount},
+                    {"key": "wechat-beta", "kind": "wechat", "mount": wy_mount},
+                    {"key": "wechat-alpha", "kind": "wechat", "mount": wt_mount},
                 ]
 
             @staticmethod
@@ -745,7 +745,7 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             f.write(b"e" * 512)
         users = {
             "qq": ["nt_qq_aaaa1111", "nt_qq_bbbb2222"],
-            "wechat-yo": ["wxid_x"],
+            "wechat-beta": ["wxid_x"],
         }
 
         class FakeSocial:
@@ -755,7 +755,7 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             def roots():
                 return [
                     {"key": "qq", "kind": "qq", "mount": qq},
-                    {"key": "wechat-yo", "kind": "wechat", "mount": wy},
+                    {"key": "wechat-beta", "kind": "wechat", "mount": wy},
                 ]
 
             @staticmethod
@@ -787,15 +787,15 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             for iid in ("social:qq:nt_qq_aaaa1111/nt_data/Pic",
                         "social:qq:nt_qq_aaaa1111/nt_data/Video",
                         "social:qq:nt_qq_bbbb2222/nt_data/Pic",
-                        "social:wechat-yo:wxid_x/msg/attach",
-                        "social:wechat-yo:wxid_x/msg/video"):
+                        "social:wechat-beta:wxid_x/msg/attach",
+                        "social:wechat-beta:wxid_x/msg/video"):
                 self.assertIn(iid, by)
                 self.assertEqual(by[iid]["kind"], "media")
                 self.assertEqual(by[iid]["group"], "QQ/微信")
             self.assertEqual(by["social:qq:nt_qq_aaaa1111/nt_data/Pic"]["title"],
                              "QQ · aaaa1111 · 聊天图片")
-            self.assertEqual(by["social:wechat-yo:wxid_x/msg/attach"]["title"],
-                             "微信 · yo · 聊天图片")
+            self.assertEqual(by["social:wechat-beta:wxid_x/msg/attach"]["title"],
+                             "微信 · beta · 聊天图片")
             for it in res["items"]:
                 self.assertNotIn("Emoji", it["id"])
                 self.assertNotIn("emoji", it["id"])
@@ -818,7 +818,7 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(qq, "nt_qq_bbbb2222/nt_data/Pic/b.jpg")))
             self.assertTrue(os.path.exists(emoji))
             # 微信视频可清理
-            r2 = h.clean_item("social:wechat-yo:wxid_x/msg/video")
+            r2 = h.clean_item("social:wechat-beta:wxid_x/msg/video")
             self.assertEqual(r2["deleted_files"], 1)
             self.assertFalse(os.path.exists(os.path.join(wy, "wxid_x/msg/video/d.mp4")))
             self.assertTrue(os.path.exists(emoji_wx))
@@ -826,8 +826,8 @@ class TestOrderingAndSocialItems(unittest.TestCase):
             for bad in ("social:qq:nt_qq_aaaa1111/nt_data/Emoji",
                         "social:qq:nt_qq_aaaa1111/nt_db/x",
                         "social:qq:../nt_qq_aaaa1111/nt_data/Pic",
-                        "social:wechat-yo:wxid_x/msg/emoji",
-                        "social:wechat-yo:wxid_x/cache/x",
+                        "social:wechat-beta:wxid_x/msg/emoji",
+                        "social:wechat-beta:wxid_x/cache/x",
                         "social:qq:nt_qq_zzzz/nt_data/Pic",
                         "social:unknown:wxid_x/msg/attach", ""):
                 rb = h.clean_item(bad)
@@ -844,14 +844,14 @@ class TestOrderingAndSocialItems(unittest.TestCase):
                 mk("target:system_helpd", "帮助索引缓存", "系统缓存", "cache"),
                 mk("target:qq_qq_cache", "QQ 缓存", "系统缓存", "cache"),
                 mk("shared:Default/Cache", "Default · 图片/视频缓存", "系统缓存", "media"),
-                mk("social:wechat-yo:wxid_x/msg/attach", "微信 · yo · 聊天图片", "QQ/微信", "media"),
+                mk("social:wechat-beta:wxid_x/msg/attach", "微信 · beta · 聊天图片", "QQ/微信", "media"),
                 mk("social:qq:nt_qq_aaaa1111/nt_data/Pic", "QQ · aaaa1111 · 聊天图片", "QQ/微信", "media"),
                 mk("shared:Default/Code Cache", "Default · 代码缓存", "系统缓存", "cache"),
             ]
             ordered = [x["id"] for x in sorted(mixed, key=h._item_sort_key)]
             self.assertEqual(ordered[0], "social:qq:nt_qq_aaaa1111/nt_data/Pic")
             self.assertEqual(ordered[1], "target:qq_qq_cache", "QQ 应用缓存紧邻 QQ 媒体")
-            self.assertEqual(ordered[2], "social:wechat-yo:wxid_x/msg/attach")
+            self.assertEqual(ordered[2], "social:wechat-beta:wxid_x/msg/attach")
             self.assertEqual(ordered[3:5], ["shared:Default/Cache", "shared:Default/Code Cache"])
             self.assertEqual(ordered[5], "target:system_helpd")
             self.assertEqual(ordered[6], "target:dev_npm")

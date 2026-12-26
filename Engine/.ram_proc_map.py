@@ -16,6 +16,7 @@
 import glob
 import os
 import plistlib
+import re
 import subprocess
 import time
 
@@ -102,8 +103,29 @@ def snapshot(force=False):
     return ok, procs
 
 
-def identity_hints(ident, by_bundle=None):
-    """返回可唯一归属到该身份的精确线索（按优先级，去重）。"""
+def _contains_token(text, token):
+    """完整 token 匹配，避免 profile_a 命中 profile_a2；路径后续 /Contents 仍可匹配。"""
+    if not text or not token:
+        return False
+    return re.search(r"(?<![A-Za-z0-9_-])" + re.escape(token) + r"(?![A-Za-z0-9_.-])", text) is not None
+
+
+def _contains_app_token(text, token):
+    """应用族 token 可位于 bundle 段前，如 xinWeChat 命中 xinWeChat.unknown。"""
+    if not text or not token:
+        return False
+    return re.search(r"(?<![A-Za-z0-9_-])" + re.escape(token) + r"(?![A-Za-z0-9_-])", text) is not None
+
+
+def _is_shell_command(cmd):
+    """shell -c 的脚本文本不是应用进程；真实应用通常另有独立进程条目。"""
+    first = (cmd or "").strip().split(None, 1)[0] if (cmd or "").strip() else ""
+    name = os.path.basename(first)
+    return name in ("sh", "bash", "zsh", "fish", "dash", "ksh") and " -c " in (" " + cmd + " ")
+
+
+def identity_hints(ident, by_bundle=None, all_identities=None):
+    """返回可唯一归属到该身份的精确线索；多身份共享的数据根不是身份证据。"""
     if by_bundle is None:
         by_bundle, _ = app_bundles()
     out = []
@@ -114,10 +136,24 @@ def identity_hints(ident, by_bundle=None):
         if app_path:
             out.append(app_path)
     annex = ident.get("annex") or {}
+    candidates = []
     for key in ("data_root", "mount", "path", "appdata", "bundle"):
         v = ident.get(key) or annex.get(key)
         if v and isinstance(v, str):
-            out.append(v)
+            candidates.append(v)
+    siblings = [i for i in (all_identities or [])
+                if i.get("key") != ident.get("key")
+                and (i.get("app") or i.get("bundle")) == (ident.get("app") or ident.get("bundle"))]
+    shared = []
+    for value in candidates:
+        if value == bundle:
+            continue
+        if any(value == (i.get(key) or (i.get("annex") or {}).get(key)) for i in siblings
+               for key in ("data_root", "mount", "path", "appdata")):
+            shared.append(value)
+            continue
+        out.append(value)
+    ident["_shared_hints"] = shared
     for key in ("wxid", "account_id", "profile"):
         v = ident.get(key)
         if v and isinstance(v, str) and len(v) >= 6:
@@ -147,21 +183,24 @@ def app_tokens(ident, by_bundle=None, execs=None):
     return list(dict.fromkeys(x for x in out if len(x) >= 3))
 
 
-def _match_procs(ident, procs, by_bundle, execs):
+def _match_procs(ident, procs, by_bundle, execs, all_identities=None, include_app_tokens=False):
     """返回 (exact_pids, exact_sources, ambiguous_pids, ambiguous_sources)。"""
-    hints = identity_hints(ident, by_bundle)
+    hints = identity_hints(ident, by_bundle, all_identities)
     tokens = app_tokens(ident, by_bundle, execs)
     exact_pids, exact_sources = [], []
     amb_pids, amb_sources = [], []
     for pid, cmd in procs:
+        if _is_shell_command(cmd):
+            continue
         for h in hints:
-            if h in cmd:
+            if _contains_token(cmd, h):
                 exact_pids.append(pid)
                 exact_sources.append(h)
                 break
         else:
-            for t in tokens:
-                if t.lower() in cmd.lower():
+            match_tokens = (list(tokens) if include_app_tokens else []) + list(ident.get("_shared_hints") or [])
+            for t in match_tokens:
+                if _contains_app_token(cmd.lower(), t.lower()):
                     amb_pids.append(pid)
                     amb_sources.append(t)
                     break
@@ -183,11 +222,15 @@ def match_identity(ident, procs=None, all_identities=None):
     if all_identities and len(all_identities) > 1:
         return match_all(all_identities, procs=snap)[ident["key"]]
     by_bundle, execs = app_bundles()
-    pids, sources, _amb, _asrc = _match_procs(ident, snap, by_bundle, execs)
+    pids, sources, amb, _asrc = _match_procs(ident, snap, by_bundle, execs, include_app_tokens=True)
     if pids:
         return {"running": True, "pids": sorted(set(pids)), "confidence": "exact",
                 "conservative": True, "sources": list(dict.fromkeys(sources)),
                 "ambiguous_pids": []}
+    if amb:
+        return {"running": True, "pids": [], "confidence": "ambiguous",
+                "conservative": True, "sources": ["unassigned_process"],
+                "ambiguous_pids": sorted(set(amb))}
     return {"running": False, "pids": [], "confidence": "exact_idle",
             "conservative": False, "sources": [], "ambiguous_pids": []}
 
@@ -202,11 +245,15 @@ def match_all(identities, procs=None):
                            "ambiguous_pids": []} for i in identities}
     out = {}
     for ident in identities:
-        pids, sources, amb_pids, amb_sources = _match_procs(ident, snap, by_bundle, execs)
+        pids, sources, amb_pids, amb_sources = _match_procs(ident, snap, by_bundle, execs, identities)
         if pids:
             out[ident["key"]] = {"running": True, "pids": sorted(set(pids)),
                                  "confidence": "exact", "conservative": True,
                                  "sources": list(dict.fromkeys(sources)), "ambiguous_pids": []}
+        elif amb_pids:
+            out[ident["key"]] = {"running": True, "pids": [], "confidence": "ambiguous",
+                                 "conservative": True, "sources": ["unassigned_process"],
+                                 "ambiguous_pids": sorted(set(amb_pids))}
         else:
             out[ident["key"]] = {"running": False, "pids": [], "confidence": "exact_idle",
                                  "conservative": False, "sources": [], "ambiguous_pids": []}
@@ -215,8 +262,6 @@ def match_all(identities, procs=None):
     for ident in identities:
         groups.setdefault(ident.get("app") or ident.get("bundle") or ident["key"], []).append(ident)
     for app, items in groups.items():
-        if len(items) < 2:
-            continue
         unassigned = []
         seen = set()
         for ident in items:
@@ -224,9 +269,9 @@ def match_all(identities, procs=None):
         for ident in items:
             tokens = app_tokens(ident, by_bundle, execs)
             for pid, cmd in snap:
-                if pid in seen:
+                if pid in seen or _is_shell_command(cmd):
                     continue
-                if any(t.lower() in cmd.lower() for t in tokens):
+                if any(_contains_app_token(cmd.lower(), t.lower()) for t in tokens):
                     seen.add(pid)
                     unassigned.append((pid, cmd))
         if not unassigned:
@@ -262,7 +307,7 @@ def app_process_count(app, procs=None, by_bundle=None, execs=None):
     needle = app.lower()
     for bid, path in by_bundle.items():
         parts = [p.lower() for p in bid.split(".") if p]
-        if needle in parts or needle in os.path.basename(path).lower():
+        if any(needle in part for part in parts) or needle in os.path.basename(path).lower():
             tokens.append(bid)
             tokens.append(path)
     for exe, path in execs.items():
@@ -272,7 +317,8 @@ def app_process_count(app, procs=None, by_bundle=None, execs=None):
     tokens = [t for t in dict.fromkeys(tokens) if len(t) >= 3]
     if not tokens:
         return 0
-    return len([p for p, cmd in snap if any(t.lower() in cmd.lower() for t in tokens)])
+    return len([p for p, cmd in snap if not _is_shell_command(cmd)
+                and any(_contains_token(cmd.lower(), t.lower()) for t in tokens)])
 
 
 def main():

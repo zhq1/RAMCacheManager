@@ -25,6 +25,7 @@ class PartitionTests(unittest.TestCase):
         self.mounts = {}
         self.dev_seq = [0]
         self.fail_first = [0]
+        self.fail_mount_once = [False]
         self.orig_run = self.m.RUN
         self.m.RUN = self._run
         self.m._RESIZE_FAIL_AT = {}
@@ -68,6 +69,9 @@ class PartitionTests(unittest.TestCase):
             return 0, "\n".join("%s on %s (hfs, local)" % (d, mnt)
                                 for d, mnt in self.mounts.items() if mnt) + "\n", ""
         if argv[:1] == ["/sbin/mount"] and "-u" not in argv and len(argv) >= 4:
+            if self.fail_mount_once[0] and argv[-1].endswith(os.sep + "qq"):
+                self.fail_mount_once[0] = False
+                return 1, "", "injected remount failure"
             self.mounts[argv[-2]] = argv[-1]
             return 0, "", ""
         if argv[:1] == ["/sbin/mount"] and "-u" in argv:
@@ -1062,6 +1066,53 @@ class PartitionTests(unittest.TestCase):
         finally:
             self.m.detach_volume = orig_detach
 
+    def test_p82_resize_copy_failure_never_detaches_old(self):
+        """P82：复制失败必须中止换卷，旧卷、软链与索引保持原状。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        old_dev = self.m.load_index()["volumes"]["qq"]["dev"]
+        orig_copy = self.m.shutil.copy2
+        def fail_copy(*args, **kwargs):
+            raise OSError("injected copy failure")
+        try:
+            self.m.shutil.copy2 = fail_copy
+            r = self.m.resize_volume("qq", 128)
+            self.assertFalse(r["ok"])
+            self.assertIn("copy failed", r["error"])
+            self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
+            self.assertIn(old_dev, self.mounts)
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "SAFE"})
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+            self.assertNotIn("qq__resize", self.m.load_index()["volumes"])
+        finally:
+            self.m.shutil.copy2 = orig_copy
+
+    def test_p83_resize_remount_failure_restores_old_volume(self):
+        """P83：新卷重挂失败必须回挂旧卷，不能留下 active 索引却无可用挂载点。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        old_dev = self.m.load_index()["volumes"]["qq"]["dev"]
+        orig_detach = self.m.detach_volume
+        def detach_and_clear(key, idx=None, force=False):
+            result = orig_detach(key, idx, force)
+            if result.get("ok") and key == "qq":
+                shutil.rmtree(self.m.mount_path("qq"), ignore_errors=True)
+                os.makedirs(self.m.mount_path("qq"), exist_ok=True)
+            return result
+        self.m.detach_volume = detach_and_clear
+        self.fail_mount_once[0] = True
+        try:
+            r = self.m.resize_volume("qq", 128)
+        finally:
+            self.m.detach_volume = orig_detach
+        self.assertFalse(r["ok"])
+        self.assertIn("remount failed", r["error"])
+        self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
+        idx = self.m.load_index()
+        self.assertEqual(idx["volumes"]["qq"]["dev"], old_dev)
+        self.assertEqual(idx["volumes"]["qq"]["status"], "active")
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "SAFE"})
+
     def test_p70_scale_cooldown_after_busy_detach(self):
         """P70：卷忙扩容失败后冷却，避免每周期反复建删临时卷浪费真实内存。"""
         self._make_vol("qq", 64)
@@ -1092,6 +1143,64 @@ class PartitionTests(unittest.TestCase):
         for dp, _, names in os.walk(path):
             for n in names:
                 os.utime(os.path.join(dp, n), (old, old))
+
+    def test_p84_pool_moves_each_target_at_most_once(self):
+        """P84：分流后刷新卷内索引，第二阶段的合并不得再次搬运同一目标或串数据。"""
+        self._make_vol("dev", 64)
+        self._make_vol("system", 256)
+        t1 = self._backing_target("dev_c1", "A" * 20)
+        t2 = self._backing_target("dev_c2", "B" * 20)
+        self.assertTrue(self.m.switch_app_volume("Dev", [t1, t2])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("dev"), "dev_c1"))
+        self._set_idle(os.path.join(self.m.mount_path("dev"), "dev_c2"))
+        orig_free, orig_tree = self.m.free_mib, self.m._tree_mib
+        self.m.free_mib = lambda mnt: (4.0 if self.m.mount_path("dev") == mnt else orig_free(mnt))
+        self.m._tree_mib = lambda p, cap_mib=None: (20.0 if str(p).endswith(("dev_c1", "dev_c2"))
+                                                     else orig_tree(p, cap_mib))
+        try:
+            r = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+            keys = [x["key"] for x in r["moved"]]
+            self.assertEqual(keys, ["dev_c1"])
+            idx = self.m.load_index()
+            for t, expected in ((t1, "A" * 20), (t2, "B" * 20)):
+                self.assertEqual(self._tree(os.path.realpath(t["src"])), {"a.txt": expected})
+            self.assertEqual(idx["targets"]["dev_c1"]["vol_key"], "system")
+            self.assertNotEqual(os.path.realpath(t1["src"]), os.path.realpath(t2["src"]))
+        finally:
+            self.m.free_mib, self.m._tree_mib = orig_free, orig_tree
+
+    def test_p85_stale_swap_used_does_not_block_grow(self):
+        """P85：Swap 存量高但当前无活跃换页时，不得永久禁止扩容。"""
+        self._make_vol("qq", 64)
+        orig_free, orig_resize, orig_pressure = self.m.free_mib, self.m.resize_volume, self.m._swap_pressure
+        calls = []
+        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.resize_volume = lambda key, size, idx=None: calls.append((key, size)) or {"ok": True}
+        self.m._swap_pressure = lambda: (2400.0, False)
+        try:
+            r = self.m.auto_scale_volumes()
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 128}])
+            self.assertEqual(calls, [("qq", 128)])
+            self.m._swap_pressure = lambda: (100.0, True)
+            self.assertEqual(self.m.auto_scale_volumes()["events"], [])
+        finally:
+            self.m.free_mib, self.m.resize_volume, self.m._swap_pressure = orig_free, orig_resize, orig_pressure
+
+    def test_p86_truncated_scan_is_conservative_active(self):
+        """P86：达到扫描上限时未覆盖文件可能更新，必须判活跃而非静默。"""
+        d = os.path.join(self.tmp, "many_files")
+        os.makedirs(d)
+        old = os.path.join(d, "a_old.txt")
+        new = os.path.join(d, "b_new.txt")
+        with open(old, "w") as f:
+            f.write("old")
+        with open(new, "w") as f:
+            f.write("new")
+        t0 = time.time() - 3600
+        os.utime(old, (t0, t0))
+        self.assertEqual(self.m.path_max_age(d, max_files=1), 0.0)
+        self.assertEqual(self.m.volume_activity({"targets": {"x": {"vol_key": "v", "dest": d}}},
+                                                "v", max_files=1)["max_age_sec"], 0.0)
 
     def test_p71_path_max_age_uses_newest_mtime(self):
         """P71：混合旧文件+新写入目录必须判为活跃，禁止被旧 mtime 掩盖。"""

@@ -84,6 +84,33 @@ class DailyStatsTests(unittest.TestCase):
         self.assertNotIn("note", row)
         self.assertNotIn("ok", row)
 
+    def test_s07_short_write_is_retried(self):
+        """S07：os.write 短写必须循环补齐，不能留下半行 JSON。"""
+        real_write = self.m.os.write
+        calls = [0]
+        def short_write(fd, data):
+            calls[0] += 1
+            return real_write(fd, data[:max(1, len(data) // 3)])
+        try:
+            self.m.os.write = short_write
+            r = self.m.record("vram", {"writes": 7})
+            self.assertTrue(r["ok"])
+            self.assertGreater(calls[0], 1)
+            self.assertEqual(self.m.snapshot()["vram"]["writes"], 7)
+        finally:
+            self.m.os.write = real_write
+
+    def test_s08_wal_compaction_keeps_latest_per_source(self):
+        """S08：WAL 超过阈值后压缩为每来源最新一行，恢复值不丢失。"""
+        for i in range(50):
+            self.m.record("vram", {"writes": i})
+            self.m.record("ram_kernel", {"today_r": i * 10})
+        self.m.WAL_COMPACT_BYTES = 1024
+        self.m.record("vram", {"writes": 50})
+        self.assertLess(os.path.getsize(self.m.WAL), 4096)
+        self.assertEqual(self.m.snapshot()["vram"]["writes"], 50)
+        self.assertEqual(self.m.snapshot()["ram_kernel"]["today_r"], 490)
+
     def test_s06_multiple_sources_isolated(self):
         """S06：显存/内存盘/物理盘三类来源互不覆盖。"""
         day = self.m.day_stamp()

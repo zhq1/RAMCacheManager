@@ -87,9 +87,9 @@ class TestLearnContracts(unittest.TestCase):
         m = self.m
         backoff = {"level": "NORMAL"}
         st = {"samples": 1, "write_ewma": 0.0, "read_ewma": 100.0, "bytes_ewma": 0}
-        self.assertEqual(m.decide(st, "wechat-yo:read_static", backoff), "warming")
+        self.assertEqual(m.decide(st, "wechat-beta:read_static", backoff), "warming")
         st["samples"] = 3
-        self.assertEqual(m.decide(st, "wechat-yo:read_static", backoff), "demote")
+        self.assertEqual(m.decide(st, "wechat-beta:read_static", backoff), "demote")
         st2 = {"samples": 5, "write_ewma": 4.0, "read_ewma": 0.0, "bytes_ewma": 600000}
         self.assertEqual(m.decide(st2, "qq:write_media", backoff), "grow")
         self.assertEqual(m.decide(st2, "shared:write_cache", backoff), "grow+evict")
@@ -542,14 +542,21 @@ class TestLearnBehavior(unittest.TestCase):
         m = self.m
         social = m._social_module()
         self.assertIsNotNone(social)
-        roots = social.roots()
-        used = {"wechat-yo": 58, "wechat-tang": 20, "wechat-yoxiao": 12,
-                "wechat-zhq": 4, "qq": 672}
+        used = {"wechat-beta": 58, "wechat-alpha": 20, "wechat-bravo": 12,
+                "wechat-gamma": 4, "qq": 672}
+        roots = [{"key": k, "mount": "/synthetic/" + k,
+                  "mib": 896 if k == "qq" else 192} for k in used]
         vols = [{"path": m.MNT, "size_mib": 384, "used_mib": 203, "shared": True}]
         for r in roots:
             vols.append({"path": r["mount"], "size_mib": r["mib"],
                          "used_mib": used[r["key"]], "shared": False})
-        plan = m.rebalance_plan(vols)
+        orig_social = m._social_module
+        social.roots = lambda: roots
+        m._social_module = lambda: social
+        try:
+            plan = m.rebalance_plan(vols)
+        finally:
+            m._social_module = orig_social
         self.assertEqual(plan["reclaim_mib"], 480)
         by = {os.path.normpath(v["path"]): v for v in plan["volumes"]}
         self.assertEqual(by[os.path.normpath(m.MNT)]["reclaim_mib"], 0)
@@ -666,7 +673,7 @@ class TestQuotaLearning(unittest.TestCase):
 
     def test_q01_volume_quota_shrink_streak_grow_backoff(self):
         m = self.m
-        sp = {"key": "wechat-zhq", "kind": "social", "path": "/x", "current_mib": 192,
+        sp = {"key": "wechat-gamma", "kind": "social", "path": "/x", "current_mib": 192,
               "used_mib": 4, "step": 32, "floor": 64, "ceiling": 192}
         entry = self._stable(5)
         r1 = m.quota_for_space(sp, entry, {"level": "NORMAL"})
@@ -681,7 +688,7 @@ class TestQuotaLearning(unittest.TestCase):
         self.assertEqual(r3["reclaim_mib"], 128)
         # 波动大不缩减
         vol = {"recent": [[1000000 + i * 60, 4 if i % 2 else 150] for i in range(8)]}
-        sp2 = {"key": "wechat-yo", "kind": "social", "path": "/y", "current_mib": 192,
+        sp2 = {"key": "wechat-beta", "kind": "social", "path": "/y", "current_mib": 192,
                "used_mib": 4, "step": 32, "floor": 64, "ceiling": 192}
         rv = m.quota_for_space(sp2, vol, {"level": "NORMAL"})
         self.assertEqual(rv["action"], "keep")

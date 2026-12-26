@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Metal
+import Darwin
 
 // MARK: - 显存加速（阶段 0 能力探测 + 阶段 1 有界热缓存原型）
 //
@@ -632,6 +633,17 @@ final class VramAccelerator: ObservableObject {
         let path = walPath
         let dir = (path as NSString).deletingLastPathComponent
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let lockPath = path + ".lock"
+        let lockFD = open(lockPath, O_WRONLY | O_CREAT, 0o644)
+        if lockFD >= 0 {
+            _ = flock(lockFD, LOCK_EX)
+        }
+        defer {
+            if lockFD >= 0 {
+                _ = flock(lockFD, LOCK_UN)
+                close(lockFD)
+            }
+        }
         if let data = fm.contents(atPath: path), let text = String(data: data, encoding: .utf8),
            let first = text.split(separator: "\n").first,
            let obj = try? JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any],
@@ -651,7 +663,14 @@ final class VramAccelerator: ObservableObject {
         let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
         guard fd >= 0 else { return }
         let bytes = Array((line + "\n").utf8)
-        _ = bytes.withUnsafeBufferPointer { buf in write(fd, buf.baseAddress, buf.count) }
+        bytes.withUnsafeBufferPointer { buf in
+            var offset = 0
+            while offset < buf.count {
+                let n = write(fd, buf.baseAddress?.advanced(by: offset), buf.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
+        }
         fsync(fd)
         close(fd)
     }

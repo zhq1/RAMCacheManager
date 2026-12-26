@@ -10,6 +10,7 @@
 import argparse
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -242,11 +243,8 @@ def _merge_move(src_path, dst_path):
 
 
 def _merge_copy(src_path, dst_path):
-    """RAM→RAM 复制（不删除源）；权限受限的系统隐藏目录保守跳过，不中断上层调度。"""
-    try:
-        _merge_copy_inner(src_path, dst_path)
-    except (PermissionError, OSError):
-        return
+    """RAM→RAM 严格复制；任何文件失败都必须抛出，调用方不得卸载唯一完整副本。"""
+    _merge_copy_inner(src_path, dst_path)
 
 
 def _merge_copy_inner(src_path, dst_path):
@@ -259,17 +257,11 @@ def _merge_copy_inner(src_path, dst_path):
         # HFS 系统隐藏目录（.TemporaryItems 等）对普通用户不可读，显式跳过；
         # 不依赖 shutil.copytree 的 ignore 回调，避免递归进入时 PermissionError 中断整个切换。
         os.makedirs(dst_path, exist_ok=True)
-        try:
-            names = os.listdir(src_path)
-        except OSError:
-            return
+        names = os.listdir(src_path)
         for name in names:
             if name in _FS_NOISE:
                 continue
-            try:
-                _merge_copy(os.path.join(src_path, name), os.path.join(dst_path, name))
-            except (PermissionError, OSError):
-                continue
+            _merge_copy(os.path.join(src_path, name), os.path.join(dst_path, name))
         return
     shutil.copy2(src_path, dst_path)
 
@@ -522,45 +514,101 @@ def reclaim_orphan_ram_images(idx=None, dry_run=False):
     return {"ok": True, "ejected": ejected, "freed_mib": round(sum(x["mib"] for x in ejected), 1)}
 
 
+def _discard_resize_volume(rec, idx, tmp_key):
+    """清理未接管原挂载点的临时卷；不删除索引中的原卷。"""
+    if not rec:
+        return
+    mnt, dev = rec.get("mount") or "", rec.get("dev") or ""
+    if mnt and is_mounted(mnt):
+        _run(["/sbin/umount", mnt], timeout=15)
+    if dev:
+        _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
+    idx["volumes"].pop(tmp_key, None)
+    save_index(idx)
+    if mnt:
+        _cleanup_resize_tmp(mnt)
+
+
+def _restore_old_mount(old, idx):
+    """旧卷已 detach 后重新挂回原路径；失败时保留旧记录供下轮自愈。"""
+    mnt = old.get("mount") or ""
+    try:
+        os.makedirs(mnt, exist_ok=True)
+    except OSError:
+        return False
+    rc, _, _ = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", old.get("dev") or "", mnt], timeout=15)
+    if rc == 0 or is_mounted(mnt):
+        old["status"] = "active"
+        idx["volumes"][old["key"]] = old
+        save_index(idx)
+        return True
+    return False
+
+
 def resize_volume(key, new_size_mib, idx=None):
-    """独立卷在线扩容：新建大卷 → 全量迁移 → 切软链 → 卸载旧卷 → 归还原 key。"""
+    """独立卷在线换卷：严格复制→切换挂载点；任一步失败都优先恢复旧卷。"""
     idx = idx if idx is not None else load_index()
     old = idx["volumes"].get(key)
     if not old or old.get("status") != "active" or not is_mounted(old["mount"]):
         return {"ok": False, "error": "volume not active", "key": key}
+    new_size = int(new_size_mib)
+    old_size = int(old.get("size_mib") or 0)
+    used_mib = max(0.0, old_size - free_mib(old["mount"]))
+    if new_size < used_mib + FREE_RESERVE_MIB:
+        return {"ok": False, "error": "new size below used data plus reserve", "key": key,
+                "used_mib": round(used_mib, 2), "requested_mib": new_size}
     tmp_key = safe_key(key) + "__resize"
+    stale = idx["volumes"].get(tmp_key)
+    if stale:
+        _discard_resize_volume(stale, idx, tmp_key)
     _cleanup_resize_tmp(mount_path(tmp_key))
-    r = create_volume(tmp_key, new_size_mib, idx)
+    r = create_volume(tmp_key, new_size, idx)
     if not r.get("ok"):
         return r
-    new = idx["volumes"].pop(tmp_key)
+    new = idx["volumes"][tmp_key]
+    new.update({"status": "staging", "resize_of": key, "app": old.get("app") or key})
+    save_index(idx)
     old_mnt, new_mnt = old["mount"], new["mount"]
-    for entry in os.listdir(old_mnt):
-        if entry in (".DS_Store", ".Trashes", ".fseventsd"):
-            continue
-        # 先复制不删除源：旧卷卸载失败时，已有软链与原卷数据保持完整
-        _merge_copy(os.path.join(old_mnt, entry), os.path.join(new_mnt, entry))
-    # 卸载旧卷并让新卷接管原挂载点：已有软链无需改写，原路径即指向新容量
+    try:
+        for entry in os.listdir(old_mnt):
+            if entry in _FS_NOISE:
+                continue
+            _merge_copy(os.path.join(old_mnt, entry), os.path.join(new_mnt, entry))
+    except OSError as e:
+        _discard_resize_volume(new, idx, tmp_key)
+        return {"ok": False, "error": "copy failed: %s" % e, "key": key}
+
     d = detach_volume(key, idx, force=True)
     if not d.get("ok"):
-        _run(["/sbin/umount", new_mnt], timeout=15)
-        _run(["/usr/bin/hdiutil", "detach", new["dev"]], timeout=20)
-        idx["volumes"].pop(tmp_key, None)
-        save_index(idx)
-        _cleanup_resize_tmp(new_mnt)
+        _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "old detach failed: %s" % d.get("error")}
-    _run(["/sbin/umount", new_mnt], timeout=15)
+    rc, _, err = _run(["/sbin/umount", new_mnt], timeout=15)
+    if rc != 0:
+        if not _restore_old_mount(old, idx):
+            return {"ok": False, "error": "tmp umount failed and old rollback failed: %s" % err}
+        _discard_resize_volume(new, idx, tmp_key)
+        return {"ok": False, "error": "tmp umount failed: %s" % err}
     try:
         os.rmdir(old_mnt)
         os.rename(new_mnt, old_mnt)
     except OSError as e:
+        if not _restore_old_mount(old, idx):
+            return {"ok": False, "error": "mount point swap failed and old rollback failed: %s" % e}
+        _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "mount point swap failed: %s" % e}
     rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", new["dev"], old_mnt], timeout=15)
     if rc != 0 and not is_mounted(old_mnt):
+        if not _restore_old_mount(old, idx):
+            return {"ok": False, "error": "remount failed and old rollback failed: %s" % err,
+                    "recovery_required": True}
+        _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "remount failed: %s" % err}
     idx["volumes"].pop(key, None)
+    idx["volumes"].pop(tmp_key, None)
     new["key"] = key
     new["mount"] = old_mnt
+    new["status"] = "active"
+    new.pop("resize_of", None)
     new["app"] = old.get("app") or key
     idx["volumes"][key] = new
     save_index(idx)
@@ -1249,6 +1297,21 @@ def _swap_used_mib():
         return 0.0
 
 
+def _swap_pressure():
+    """返回 (swap_used_mib, active_pressure)；高压只认活跃换页速率/低可用内存，不认历史存量。"""
+    p = os.path.join(HERE, ".ram_memguard.py")
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_partition_memguard", p)
+        mg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mg)
+        s = mg.sample()
+        b = mg.growth_budget(s)
+        active = bool(b.get("swap_active")) or b.get("level") in ("PRESSURE", "CRITICAL")
+        return float(s.get("swap_used_mib", 0) or 0), active
+    except Exception:
+        return _swap_used_mib(), False
+
+
 def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                    swap_mib=None, max_moves=16):
     """全卷池化智能调度：所有分区统一视作可借用/承接的内存池。
@@ -1259,8 +1322,11 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
     4. Swap 压力 >= ANTI_SWAP_THRESHOLD_MIB 时缩短静默门限并加速回收。
     """
     idx = idx if idx is not None else load_index()
-    swap_mib = _swap_used_mib() if swap_mib is None else float(swap_mib)
-    anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
+    if swap_mib is None:
+        swap_mib, anti_swap = _swap_pressure()
+    else:
+        swap_mib = float(swap_mib)
+        anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
     idle = min(float(idle_sec), 30.0) if anti_swap else float(idle_sec)
     vols = {}
     for k, rec in idx["volumes"].items():
@@ -1288,6 +1354,7 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                              "size_mib": max(0.01, round(_tree_mib(dest), 2)),
                              "age": path_max_age(dest)})
     moved, released = [], []
+    touched_dest = set()
 
     def pick_donor(need, exclude):
         cands = [(v["free"] - need - reserve_mib, -v["free"], k)
@@ -1308,6 +1375,10 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
             return False
         vols[to_key]["free"] = max(0.0, vols[to_key]["free"] - item["size_mib"])
         vols[from_key]["free"] = min(vols[from_key]["size"], vols[from_key]["free"] + item["size_mib"])
+        t_by_vol[from_key] = [x for x in t_by_vol[from_key] if x["key"] != item["key"]]
+        item["dest"] = dest
+        t_by_vol[to_key].append(item)
+        touched_dest.add(to_key)
         moved.append({"key": item["key"], "from": from_key, "to": to_key,
                       "size_mib": item["size_mib"]})
         return True
@@ -1319,7 +1390,7 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         if vols[vk]["free"] >= reserve_mib + 8:
             continue
         for item in sorted(t_by_vol[vk], key=lambda x: -x["size_mib"]):
-            if len(moved) >= max_moves:
+            if len(moved) >= max_moves or vols[vk]["free"] >= reserve_mib + 8:
                 break
             if item["age"] < idle:
                 continue
@@ -1332,8 +1403,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                      key=lambda k: (vols[k]["size"] - vols[k]["free"]) / max(1.0, vols[k]["size"])):
         if len(moved) >= max_moves or vk not in vols:
             break
-        if vols[vk]["kind"] == "shared":
-            continue
+        if vols[vk]["kind"] == "shared" or vk in touched_dest:
+            continue  # 本轮接收过分流数据的卷不立即合并，避免同一目录被搬回原卷振荡
         util = (vols[vk]["size"] - vols[vk]["free"]) / max(1.0, vols[vk]["size"])
         if util >= (0.55 if anti_swap else CONSOLIDATE_UTIL_RATIO):
             continue
@@ -1341,7 +1412,11 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         if any(i["age"] < idle for i in items):
             continue
         ok_all = True
+        moved_keys = {x["key"] for x in moved}
         for item in items:
+            if item["key"] in moved_keys:
+                ok_all = False
+                break
             dk = pick_donor(item["size_mib"], {vk})
             if not dk or not move_one(item, vk, dk):
                 ok_all = False
@@ -1363,8 +1438,11 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
 def auto_scale_volumes(idx=None, swap_mib=None):
     """周期自扩容与低负载缩容：先池化调度，Swap 高压时禁止新增真实内存占用。"""
     idx = idx if idx is not None else load_index()
-    swap_mib = _swap_used_mib() if swap_mib is None else float(swap_mib)
-    anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
+    if swap_mib is None:
+        swap_mib, anti_swap = _swap_pressure()
+    else:
+        swap_mib = float(swap_mib)
+        anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
     events = []
     now = time.time()
     for key, rec in list(idx["volumes"].items()):
@@ -1475,6 +1553,8 @@ def path_max_age(path, max_files=300):
                 break
         if count >= max_files:
             break
+    if count >= max_files:
+        return 0.0  # 扫描截断：未覆盖文件可能正在写入，保守判活跃
     if latest <= 0:
         return 1e9  # 空目录视为静默
     return round(max(0.0, time.time() - latest), 1)
@@ -1508,9 +1588,11 @@ def volume_activity(idx, key, max_files=300):
                     break
             if count >= max_files:
                 break
+    truncated = len(items) >= max_files
     sig = hashlib.sha1(repr(sorted(items)).encode("utf-8")).hexdigest()[:16]
-    return {"max_age_sec": round(max(0.0, now - latest), 1), "signature": sig,
-            "files": len(items), "roots": len(roots)}
+    age = 0.0 if truncated else round(max(0.0, now - latest), 1)
+    return {"max_age_sec": age, "signature": sig,
+            "files": len(items), "roots": len(roots), "truncated": truncated}
 
 
 def reconcile_links(idx=None, targets=None):

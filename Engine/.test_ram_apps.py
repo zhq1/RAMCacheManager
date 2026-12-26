@@ -92,7 +92,7 @@ class TestRamAppsContracts(unittest.TestCase):
 
     def test_c04_wechat_excluded_after_sigbus_regression(self):
         names = [x["name"] for x in self.mod.TARGETS]
-        for wid in ("yo", "tang", "yoxiao", "zhq"):
+        for wid in ("beta", "alpha", "bravo", "gamma"):
             for sub in ("logs", "net", "caches", "http", "cookies"):
                 self.assertNotIn("wechat-%s/%s" % (wid, sub), names)
         self.assertIn("SIGBUS", read("Engine/.ram_apps.py"))
@@ -159,7 +159,7 @@ class TestRamAppsContracts(unittest.TestCase):
 
     def test_c09_wx_deep_filter_whitelist_blacklist_dedup(self):
         m = self.mod
-        base = "/Containers/com.tencent.xinWeChat.yo/Data/Documents/xwechat_files/wxid_a"
+        base = "/Containers/com.tencent.xinWeChat.beta/Data/Documents/xwechat_files/wxid_a"
         paths = [
             base + "/msg/video",
             base + "/msg/video/cache",          # 父子去重：被 /msg/video 覆盖

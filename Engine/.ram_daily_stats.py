@@ -12,12 +12,69 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - 本项目运行于 macOS
+    fcntl = None
 
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 LOG_DIR = os.environ.get("WB_RAM_DAILY_LOG_DIR", os.path.join(RAM_HOME, "日志"))
 WAL = os.environ.get("WB_RAM_DAILY_WAL", os.path.join(LOG_DIR, "daily_stats.jsonl"))
 KEEP_DAYS = 2
+WAL_COMPACT_BYTES = 1024 * 1024
+
+
+@contextmanager
+def _wal_lock():
+    """Python 与 Swift 写入端共用文件锁，避免轮转/压缩时丢行。"""
+    if fcntl is None:
+        yield
+        return
+    os.makedirs(os.path.dirname(WAL), exist_ok=True)
+    f = open(WAL + ".lock", "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        finally:
+            f.close()
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
+
+
+def _compact_current():
+    """原子压缩当天 WAL，仅保留每个来源最新快照。"""
+    latest = {}
+    for ln in _read_lines(WAL):
+        try:
+            obj = json.loads(ln)
+            src = str(obj.get("source") or "")
+            if not src:
+                continue
+            prev = latest.get(src)
+            if prev is None or float(obj.get("ts") or 0) >= float(prev.get("ts") or 0):
+                latest[src] = obj
+        except Exception:
+            continue
+    tmp = WAL + ".compact.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        for obj in latest.values():
+            f.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, WAL)
 
 
 def day_stamp(ts=None):
@@ -93,16 +150,19 @@ def record(source, metrics, day=None, ts=None):
         return {"ok": False, "error": "empty metrics"}
     clean.update({"day": day, "source": str(source), "ts": round(float(ts), 3)})
     line = (json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    path = _rotate_if_needed(day)
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, line)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        prune(day)
+        with _wal_lock():
+            path = _rotate_if_needed(day)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                _write_all(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if path == WAL and os.path.getsize(path) >= WAL_COMPACT_BYTES:
+                _compact_current()
+            prune(day)
         return {"ok": True, "path": path, "bytes": len(line)}
     except OSError as e:
         return {"ok": False, "error": repr(e)}

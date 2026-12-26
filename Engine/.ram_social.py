@@ -62,10 +62,10 @@ CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CLEAN_INTERVAL", "300"))
 MOUNT_NAME = ".wx_ramdisk"
 # 右调：ram:// 挂载即预占全部物理内存（实测 128MiB 卷挂载即消耗 ~135MiB），
 # 因此按实际占用 + 余量计算目标容量，避免 192MiB 卷只用 5MiB 也占满 192MiB。
-SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "64"))
+SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "32"))
 SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "32"))
-SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "35"))
-SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "32"))
+SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "25"))
+SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "16"))
 # 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
 LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
 LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
@@ -136,6 +136,7 @@ _SMART_MOD = None
 _SMART_APP_PREV = {}
 _SMART_EXIT_TS = {}
 _SMART_TRY = {}
+_FLUSH_ERRORS = {}
 # 每日自动清理：真实磁盘残留的兜底TTL（正常都已迁入内存盘；未迁移的残留每天清理）
 DISK_CACHE_TTL_DAYS = int(os.environ.get("WB_SOCIAL_DISK_CACHE_TTL_DAYS", "1"))
 # media（聊天图片/视频）迁移前若真实磁盘总量超容量上限，按最旧删掉超出的部分（近期 1h 保留）
@@ -398,7 +399,7 @@ def mounted_stats(mount_path):
 
 
 def right_size_mib(used_mib, ceiling_mib):
-    """实际占用 + 余量（35%，至少 32MiB）向上取整到 32MiB，夹在 [64, ceiling]。"""
+    """实际占用 + 余量（25%，至少 16MiB）向上取整到 32MiB，夹在 [32, ceiling]。"""
     used = max(0, int(used_mib))
     want = used + max(SIZE_HEADROOM_MIN_MIB, used * SIZE_HEADROOM_PCT // 100)
     step = max(1, SIZE_STEP_MIB)
@@ -1220,6 +1221,8 @@ def flush_root(r, force=False, smart=False, projects=None):
     flushed = 0
     written_bytes = 0
     restored_bytes = 0
+    errors = []
+    _FLUSH_ERRORS[r["key"]] = errors
     for rel, kind in plan_targets(r):
         if kind != "media":
             continue  # cache/log 永不回写 SSD（空盘起步 + 用完即删）
@@ -1235,6 +1238,7 @@ def flush_root(r, force=False, smart=False, projects=None):
             sz = _tree_bytes(back)
             rc, _, err = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
             if rc != 0:
+                errors.append(rel)
                 log("RECOVER_ERR %s/%s %s" % (r["key"], rel, err))
             else:
                 restored_bytes += sz
@@ -1248,6 +1252,7 @@ def flush_root(r, force=False, smart=False, projects=None):
             continue
         rc, _, err = _run(["/usr/bin/rsync", "-a", "--delete", ram + "/", back + "/"])
         if rc != 0:
+            errors.append(rel)
             log("RSYNC_ERR %s/%s %s" % (r["key"], rel, err))
             continue
         flushed += 1
@@ -1914,23 +1919,22 @@ def live_open_refs(mp):
 
 
 def _copy_ram_tree(src, dst):
-    """RAM→RAM 复制整卷内容（跳过 HFS 系统噪声），返回复制字节数。"""
+    """RAM→RAM 严格复制整卷内容；任何失败直接抛出，禁止带不完整副本切换。"""
     total = 0
     os.makedirs(dst, exist_ok=True)
     for name in os.listdir(src):
         if name in _FS_NOISE:
             continue
         sp, dp = os.path.join(src, name), os.path.join(dst, name)
-        try:
-            if os.path.isdir(sp) and not os.path.islink(sp):
-                total += _copy_ram_tree(sp, dp)
-            elif os.path.islink(sp):
-                os.symlink(os.readlink(sp), dp)
-            else:
-                shutil.copy2(sp, dp)
-                total += os.path.getsize(dp)
-        except OSError:
-            continue
+        if os.path.isdir(sp) and not os.path.islink(sp):
+            total += _copy_ram_tree(sp, dp)
+        elif os.path.islink(sp):
+            if os.path.lexists(dp):
+                os.unlink(dp)
+            os.symlink(os.readlink(sp), dp)
+        else:
+            shutil.copy2(sp, dp)
+            total += os.path.getsize(dp)
     return total
 
 
@@ -1965,12 +1969,19 @@ def _attach_ram_at(r, size_mib, mp):
 
 
 def _media_backing_complete(r):
-    """回写并校验 media backing 完整，供 detach / 在线缩容共用。"""
+    """回写并逐目标校验 media backing；任一 rsync 失败或目标缺量都禁止 detach。"""
     flush_root(r, force=True)
+    if _FLUSH_ERRORS.get(r["key"]):
+        return False, 0
     media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
-    back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
-    ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
-    return back_bytes + 1048576 >= ram_media, back_bytes
+    back_bytes = 0
+    for rel in media_rels:
+        rb = dir_size(ram_of(r, rel))
+        bb = dir_size(backing_of(r, rel))
+        back_bytes += bb
+        if bb + 1048576 < rb:
+            return False, back_bytes
+    return True, back_bytes
 
 
 def live_resize_root(r, want_mib):
@@ -2000,7 +2011,7 @@ def live_resize_root(r, want_mib):
     if not complete:
         return False, "backing incomplete"
     refs2, _ = live_open_refs(mp)
-    if refs2:
+    if refs2 is None or refs2:
         return False, "live refs appeared during flush"
     old_dev = _ram_device_for(mp)
     tmp_mp = mp + "__live_resize"
@@ -2016,7 +2027,7 @@ def live_resize_root(r, want_mib):
         if copied + 1048576 < src_bytes:
             raise RuntimeError("copy incomplete %d < %d" % (copied, src_bytes))
         refs3, _ = live_open_refs(mp)
-        if refs3:
+        if refs3 is None or refs3:
             raise RuntimeError("live refs appeared during copy")
         rc, _, err = _run(["/sbin/umount", mp], timeout=30)
         if rc != 0:
@@ -2203,7 +2214,7 @@ load_suspended()
 def _volume_fingerprint(path, max_files=300):
     """返回 (最近写入距今秒数, 路径/大小/mtime 摘要)，用于静默判定。"""
     now = time.time()
-    latest = now
+    latest = 0.0
     items = []
     count = 0
     for dp, _, names in os.walk(path, followlinks=False):
@@ -2213,7 +2224,7 @@ def _volume_fingerprint(path, max_files=300):
                 st = os.lstat(p)
             except OSError:
                 continue
-            latest = min(latest, st.st_mtime)
+            latest = max(latest, st.st_mtime)
             items.append((os.path.relpath(p, path), int(st.st_size), int(st.st_mtime_ns)))
             count += 1
             if count >= max_files:
@@ -2223,6 +2234,8 @@ def _volume_fingerprint(path, max_files=300):
     if not items:
         return 1e9, "EMPTY"  # 空卷视为完全静默，不得返回 0 导致永远无法释放
     sig = hashlib.sha1(repr(sorted(items)).encode("utf-8")).hexdigest()[:16]
+    if count >= max_files:
+        return 0.0, sig  # 截断时未扫描文件可能活跃，保守判热
     return round(max(0.0, now - latest), 1), sig
 
 

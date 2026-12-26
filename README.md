@@ -24,12 +24,12 @@
 - 共享卷（`/Volumes/ChromeRAMCache`）已登记进 `partition_index.json`（`kind=shared`），与程序卷同一套索引调度；动态右调/缩容由卷内实际数据量与文件 mtime 静默度决定（连续低占用 + 120s 无写入即内部复制降档），**不绑定 Chrome 或其它程序退出**。扩容即时执行，缩容迟滞防抖。
 - 程序卷（QQ / WorkBuddy / Safari / System / Dev 等）各自独立 `ram://` 小卷，不足自动 +64 MiB、低载 64 MiB 对齐缩容、退出或持续空闲则落 backing 后卸载整卷释放真实内存；`System`/`Dev` 等无可靠进程判据的应用改用文件 mtime 活跃度 + 签名稳定判定，不依赖任何其它程序。`reconcile_links()` 以真实软链为准回写索引，防止外部重建造成索引漂移。
 - 高频可变日志**独立卷** `WBVolatileLogs`（挂载到 `$RAM_HOME/WBVolatileLogs`，无需 `/Volumes` 写权限或 sudo）：`user_auto_*` 日志从共享卷迁出并原子切换软链，不纳入程序卷索引。
-- 社交独立卷（微信多账户 / QQ）按设备号 `nobrowse`，按实际挂载容量计算高水位；按身份精确判定进程（一个微信在运行不阻塞其它已退出身份），已退出身份连续 3 轮低占用则回写 media 到 backing 并卸载整卷释放真实内存，再次运行自动恢复挂载。
+- 社交独立卷（微信多账户 / QQ）按设备号 `nobrowse`，按实际挂载容量计算高水位；按身份精确判定进程（一个微信在运行不阻塞其它已退出身份），已退出身份连续 3 轮低占用则回写 media 到 backing 并卸载整卷释放真实内存，再次运行自动恢复挂载。新挂载卷采用紧凑分配：`实际占用 + max(16 MiB, 25%)`，按 32 MiB 向上取整，下限 32 MiB（原为 64 MiB / 35% / 最小余量 32 MiB）；旧的大标称卷只在 0 活跃引用或身份退出后右调，绝不为省内存强行换运行中卷。
 - 块分区智能调度（`Engine/.ram_blocks.py`）：`hdiutil` 设备号动态解析，不硬编码 `disk1`。
 
 ### 2. 显存加速与独显冷日志分层（默认开启）
 - **默认开启**「启用显存加速」与「显存优先」；双显卡 Mac 优先选择独立 GPU（非统一内存、非低功耗）缓冲；Metal 不可用时跳过分配且**不清空用户偏好**。
-- 有界 Metal 热缓存（`VramAccelerator.swift`）：上限 `min(显存工作集 25%, 512 MiB)`，单条默认 4 MiB，FNV-1a 校验，按需扩容、关闭即释放；零真实硬盘读写。今日累计 2s 节流落盘并 `synchronize`，异常强杀最多损失 2s。
+- 有界 Metal 热缓存（`VramAccelerator.swift`）：上限 `min(显存工作集 25%, 512 MiB)`，单条默认 4 MiB，FNV-1a 校验，按需扩容、关闭即释放；零真实硬盘读写。今日累计 0.5s 节流落盘并 `synchronize`，异常强杀最多损失 0.5s；Swift/Python 共用文件锁，WAL 超过 1 MiB 原子压缩为每来源最新快照，避免全天追加到数十 MB。
 - 缓存本程序可再生热索引（链接清单、项目分区、读写仪表、智能目录），并在 helper 短暂失效时从显存读回；每日累计读写按当天统计，跨重启与同开机内存盘重建均从 SSD 留档续接（单调保护，不因 runtime 丢失覆盖成小值）、跨天归零，可「重置今日仪表」。
 - **用户历史数据保护**：CleanUp 的 `records`/`Menu`/`HTTPStorages` 含年度读写热力图与历史统计，属不可再生用户数据，**留在物理盘**；只有可再生的 `Caches` 软链到内存盘。Chrome 缓存空卷挂载时自动预建 `Default/Default` 并在 Chrome 退出边沿切回内存盘；`hdiutil attach` 偶发失败自动重试一次。主 App 启动时的 `ensure` 异步执行，不阻塞主线程与状态栏。
 - **显存冷日志分层（`VramLogTier.swift`）**：把本程序管理的、30 分钟以上未改动的低重要性 `.log/.old.log` 用 LZFSE 压缩迁入独显显存，从内存盘删除原文件以释放系统内存；上限 32 MiB，本次开机内可一键回读，重启随显存缓存自动丢弃；会话/凭据/数据库/活跃日志永不归档。
@@ -82,13 +82,14 @@ RAMCacheManager/
 
 ## 回归验证
 
-- `Engine/.test_ram_ui.py`：187 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约、虚拟内存横排大字与真实内核数据展示 V01–V07）。
-- 其余套件全量通过：`.test_ram_apps.py`(29)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(38，按身份释放 P67–P70、0 悬空不变量与回退/切回 P73–P76)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(37，统一内存盘逻辑视图、重启自愈、P58 显式静默/3 轮回收、共享卷统一调度、跨卷搬运防振荡与 resize 数据安全 P01–P66)、`.test_ram_discover.py`(6，通用识别与保护语义 D01–D08)、`.test_ram_proc_map.py`(5，多进程/多身份占用识别 P71/P72/P77)。
+- `Engine/.test_ram_ui.py`：189 个用例（含 Swift 编译自检、真实 Metal 往返、显存冷日志归档/回读、版本/编译日期、单位升级、显存统计主线程合并发布防死锁、GPU 开关、分软件实时口径下拉与精确窗口可读应用名、共享采样去重、调试采集、隐私搜索、可移植性契约、虚拟内存横排大字与真实内核数据展示 V01–V09）。
+- 其余套件全量通过：`.test_ram_apps.py`(30)、`.test_ram_hud.py`(37)、`.test_ram_learn.py`(34)、`.test_ram_projects.py`(27)、`.test_ram_social.py`(52，按身份释放、0 悬空、在线换卷、复制失败保护与扫描截断保守判活跃)、`.test_ram_writeback.py`(15)、`.test_ram_smart.py`(10)、`.test_ram_blocks.py`(8)、`.test_ram_new_features.py`(7)、`.test_ram_write_scan.py`(4)、`.test_ram_partitions.py`(56，统一索引调度、池化单次搬运防回迁振荡、活跃换页压力口径、重启自愈、借用归还、resize 复制/重挂失败回滚 P01–P86)、`.test_ram_discover.py`(6)、`.test_ram_proc_map.py`(9，完整 token、共享根、单身份未知进程与脚本误匹配 D01–D09；夹具统一使用 alpha/beta/bravo/gamma 占位身份)、`.test_ram_daily_stats.py`(8，WAL 短写、并发锁与有界压缩 S01–S08)。
 - **统一多进程/多身份占用识别与 0 悬空不变量（`Engine/.ram_proc_map.py`）**：所有动态内存操作（分配、清理、回收、真实内存释放、跨卷调度）前按「身份/实例」精确判定进程归属。线索来自 `CFBundleIdentifier`、身份数据根、`.app` 可执行路径与账号 ID，动态扫描本机 `.app` 的 `Info.plist`，零硬编码本机别名；快照失败或存在未归属的同应用进程一律保守判运行中，禁止释放/卸载/切链。社交卷卸载/恢复严格执行 0 悬空不变量：卸载后托管软链回退物理 backing（无 backing 的 cache/log 建真实空目录），再次运行精确识别后重新挂载并切回内存盘；`suspended` 状态跨进程持久化，避免 CLI 与守护相互打架。
 - **虚拟内存真实数据（横排大字三分组 + Swap 排行）**：内存盘卡片与左侧同规格横排展示三组——内存盘（已用/剩余/总计）、虚拟内存（Swap 已用、实时读/写速率、总量与压缩器占用）、真实物理内存（真实占用 `phys-avail`、内存盘占用、剩余可用）；底部横排为进程级 Swap 排行。Swap 速率来自 `host_statistics64(HOST_VM_INFO64)` 的 `Swapins/Swapouts` 累计页数 × 页大小 Δt 差分；排行来自 `proc_listpids`/`proc_pidinfo` 取 RSS Top 10 后逐个 `vmmap --summary` 解析 `TOTAL` 行 `SWAPPED` 实测（60s 低频后台采样），全部为真实内核值，非估算。
 - 统一内存盘（程序只见固定路径，物理分块透明）：`Engine/.ram_partitions.py` 以 `partition_index.json` 为索引管理多块 `ram://` 分块，提供创建/卸载/在线扩容与缩容（`resize_volume` 新建→迁移→接管原挂载点）、RAM→RAM 复制迁移、跨卷借用与 `reconcile` 自动归还、自扩容（剩余 <16 MiB +64 MiB）与低负载缩容（使用率 <40% 且 ≥128 MiB，64 MiB 对齐）、`auto_balance` 跨区文件索引调度。所有 `.ram_apps.py` 托管应用分组（QQ / WorkBuddy / Safari / System / Dev）均自动生成独立卷策略；运行中绝不触碰活目录，退出边沿自动切至程序卷并刷新 Finder 逻辑入口，任何程序卷独立伸缩、不依赖其它程序退出。独立可变日志卷（如 `~/.workbuddy/logs`）自带轮转，不参与程序卷切换。
 - **重启自愈与空闲彻底回收**：`heal_missing_volumes` + `ensure_target_dirs` 在开机后自动按索引重建所有 active 卷并补建卷内目录，消除悬空软链（writeback 目标从 backing 回灌）；`auto_reclaim` 在应用退出且连续 3 轮（90s）使用率 <5% 时把目标落回 backing 并卸载整卷，真正释放真实内存，下次该应用运行并退出时自动扩回（防振荡）。
 - Finder 统一入口 `~/内存盘分卷`：按程序聚合（Chrome / CleanUp / Dev / QQ / Safari / System / WorkBuddy 等）并递归展开发现到的多身份（如 `wxid_*` / `nt_qq_*` / Chrome profile），每个程序目录内逐项软链指向当前真实落点；物理块变化对用户透明，状态页「内存盘 · 程序卷」同步展示逻辑入口、身份数与内部物理分块诊断。
 - **通用识别判断引擎（`Engine/.ram_discover.py`）**：不绑定本机、不硬编码应用清单。扫描 `~/Library/Containers` / `Application Support` / `Caches` / `HTTPStorages` / `Documents` / `~/.config` 等标准根，递归识别任意层级账号目录与 profile 索引（`Local State` / `profiles.json`），0/1/N 个安装与多身份自动适配；`classify_path()` 以通用保护语义（凭据/会话/数据库/历史）优先 + 缓存/日志语义判定可纳管目录，语义不明一律保守留物理盘。CLI：`python3 -B Engine/.ram_discover.py --scan|--plan|--classify <path>`。
+- **身份匹配与换卷安全加固**：进程线索按完整 token 匹配，`tang` 不命中 `tang2`；多身份共享数据根只作为保守阻塞证据，不冒充身份归属；单身份遇到未归属同应用进程同样禁止释放；`shell -c` 脚本文本不冒充应用进程。分区与社交卷换卷均严格传播复制错误，任何文件复制失败都不得卸载旧卷；新卷重挂失败优先回挂旧卷，社交 media 回写逐目标校验，禁止用总字节相等掩盖单目录缺失。
 - `swiftc -typecheck -framework Cocoa -framework SwiftUI Sources/App/*.swift Sources/Views/*.swift` 与 `bash -n Scripts/chrome_ram_disk.sh` 通过。
 - 未覆盖：第二台 Mac 与英文系统实机安装、真实整夜跨午夜运行、真实系统重启交割（按新设计不自动重启，需用户自行触发后查看当天调试报告）、DMG 公证签名。

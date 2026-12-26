@@ -63,15 +63,15 @@ class TestBlockPool(unittest.TestCase):
         self.assertEqual(len(p.blocks()), 1, "小块可容纳时不新开大块")
         self.assertEqual(p.status()["blocks"][0]["reserved_mib"], 60.0)
         # 第 4 个目录放不下 -> 自动开下一档 128MiB 大块
-        p.place_dir("wechat-yo", 20 * mib)
+        p.place_dir("wechat-beta", 20 * mib)
         self.assertEqual([b["size_mib"] for b in p.blocks()], [64, 128],
                          "小块不够才开大块（64→128）")
-        self.assertEqual(p.state["index"]["wechat-yo"]["block"], "b1")
+        self.assertEqual(p.state["index"]["wechat-beta"]["block"], "b1")
         self.assertEqual(self.backend.mounts, ["b0", "b1"])
         # 读隔离：每个目录通过索引落到各自块的物理目录
-        phys = {name: p.resolve(name) for name in ("qq-pic", "wechat-yo")}
+        phys = {name: p.resolve(name) for name in ("qq-pic", "wechat-beta")}
         self.assertTrue(phys["qq-pic"].startswith(p.block_by_id("b0")["mount"]))
-        self.assertTrue(phys["wechat-yo"].startswith(p.block_by_id("b1")["mount"]))
+        self.assertTrue(phys["wechat-beta"].startswith(p.block_by_id("b1")["mount"]))
         for name in phys:
             self.assertTrue(os.path.islink(p.logical_path(name)))
             self.assertEqual(os.readlink(p.logical_path(name)),
@@ -81,12 +81,12 @@ class TestBlockPool(unittest.TestCase):
             with open(os.path.join(phys[name], "data.bin"), "rb") as f:
                 self.assertEqual(f.read().decode(), "hello-" + name)
         # 清空 b1 目录 -> 收缩卸载/detach 并释放块；基础块保留
-        self.assertTrue(p.remove_dir("wechat-yo"))
+        self.assertTrue(p.remove_dir("wechat-beta"))
         released = p.shrink()
         self.assertEqual(released, ["b1"])
         self.assertEqual([b["id"] for b in p.blocks()], ["b0"])
         self.assertIn("b1", self.backend.unmounts)
-        self.assertFalse(os.path.lexists(p.logical_path("wechat-yo")))
+        self.assertFalse(os.path.lexists(p.logical_path("wechat-beta")))
 
     def test_k02_shrink_migrates_entries_and_keeps_index_consistent(self):
         p = self.pool
