@@ -6513,6 +6513,16 @@ print("SHARED_METRICS_DEDUP_OK")
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_u179_volatile_volume_mounted_on_first_ram_attach(self):
+        """开机首次挂载共享卷时同步建立独立可变卷，避免重启后长期缺失。"""
+        sh = read("Scripts/chrome_ram_disk.sh")
+        blk = sh.split('if mount_ram "$want"; then')[1].split('emit_cache "$want"')[0]
+        self.assertIn("ensure_volatile_volume || true", blk)
+        self.assertIn("开机首次挂载共享卷时同步建立独立可变卷", blk)
+        self.assertIn("ensure_profile_cache_links", blk)
+        self.assertIn("writeback ensure", blk)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

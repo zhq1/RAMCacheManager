@@ -1098,6 +1098,8 @@ ensure() {
     write_state
     ensure_profile_cache_links
     writeback ensure
+    # 开机首次挂载共享卷时同步建立独立可变卷，避免重启后长期缺失需手动 volatile-switch
+    ensure_volatile_volume || true
     emit_cache "$want"
     return 0
   fi
