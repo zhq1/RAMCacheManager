@@ -2369,6 +2369,8 @@ def partition_tick():
 _CHROME_EXIT_SWITCH_LAST = 0.0
 _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
+_PARTITION_SWITCH_FAIL_AT = {}
+_PARTITION_SWITCH_FAIL_COOLDOWN = 300.0
 _RECLAIM_IDLE_ROUNDS = {}
 _RECLAIM_WAIT_RUNNING = set()
 _MTIME_IDLE_SEC = RECLAIM_MTIME_IDLE_SEC
@@ -2413,6 +2415,9 @@ def partition_switch_tick(now=None):
         if app in _RECLAIM_WAIT_RUNNING:
             out["skipped"].append({"app": app, "reason": "reclaimed_idle"})
             continue
+        if now - _PARTITION_SWITCH_FAIL_AT.get(app, 0.0) < _PARTITION_SWITCH_FAIL_COOLDOWN:
+            out["skipped"].append({"app": app, "reason": "fail_cooldown"})
+            continue
         # 独立可变日志卷（如 ~/.workbuddy/logs）已自带隔离容量与轮转，不参与程序卷切换
         tgs = [t for t in TARGETS if t.get("app") == app and not t.get("volatile_volume")]
         if prev is not True and prev is not None and not _partition_needs_switch(app, tgs, idx, pm):
@@ -2422,12 +2427,14 @@ def partition_switch_tick(now=None):
         _PARTITION_SWITCH_LAST[app] = now
         res = pm.switch_app_volume(app, tgs, idx=idx)
         if not res.get("ok"):
+            _PARTITION_SWITCH_FAIL_AT[app] = now
             detail = res.get("error") or json.dumps(
                 [r for r in (res.get("results") or []) if r.get("status") == "error"],
                 ensure_ascii=False)
             out["failed"].append({"app": app, "error": detail,
                                   "failed_targets": res.get("failed") or []})
-            log("PARTITION_SWITCH_FAIL %s %s" % (app, detail))
+            log_throttled("switch_fail_" + app, "PARTITION_SWITCH_FAIL %s %s" % (app, detail),
+                          interval=_PARTITION_SWITCH_FAIL_COOLDOWN)
             continue
         if res.get("switched"):
             out["switched"].append({"app": app, "vol_key": res["vol_key"],

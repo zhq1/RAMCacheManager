@@ -673,5 +673,34 @@ class TestVolatileLogRotation(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestPartitionSwitchCooldown(unittest.TestCase):
+    def test_c09_partition_switch_fail_cooldown(self):
+        """P80：分区切换失败后 300s 冷却，禁止每轮反复建删临时卷与刷错误日志。"""
+        m = load_apps()
+        src = read("Engine/.ram_apps.py")
+        self.assertIn("_PARTITION_SWITCH_FAIL_AT", src)
+        self.assertIn("_PARTITION_SWITCH_FAIL_COOLDOWN = 300.0", src)
+        m._PARTITION_SWITCH_FAIL_AT.clear()
+        m._PARTITION_SWITCH_LAST.clear()
+        m._partition_mod = lambda: type("PM", (), {
+            "policies": lambda self, idx=None: {"Dev": {"vol_key": "dev"}},
+            "load_index": lambda self: {},
+        })()
+        m.app_running = lambda app: False
+        m._partition_needs_switch = lambda app, tgs, idx, pm: True
+        orig = m.TARGETS
+        m.TARGETS = [{"key": "dev_npm", "app": "Dev", "src": "/nonexistent/src"}]
+        try:
+            now = time.time()
+            m._PARTITION_SWITCH_LAST["Dev"] = now - 40
+            m._PARTITION_SWITCH_FAIL_AT["Dev"] = now - 10
+            r = m.partition_switch_tick(now=now)
+            self.assertEqual(r["failed"], [])
+            self.assertIn({"app": "Dev", "reason": "fail_cooldown"}, r["skipped"])
+        finally:
+            m.TARGETS = orig
+            m._PARTITION_SWITCH_FAIL_AT.clear()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
