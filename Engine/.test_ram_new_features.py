@@ -120,6 +120,8 @@ class TestActiveSwapAndMemoryGuard(unittest.TestCase):
 import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("apps_cap", os.path.join(sys.argv[1], "Engine", ".ram_apps.py"))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+# 固定物理内存口径，避免 CI 7GB runner 的 40% 上限小于本用例申请的 4GiB 而误判
+m._physical_mib = lambda: 16384
 t = {"key": "user_auto_t1", "name": "user/auto_t1", "src": sys.argv[2],
      "ram": os.path.join(os.environ["WB_RAM_APPS_ROOT"], "user_auto_t1"),
      "backing": os.path.join(os.environ["WB_RAM_APPS_BACKING"], "user_auto_t1")}
