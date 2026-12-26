@@ -6605,8 +6605,11 @@ class TestVirtualMemoryCards(unittest.TestCase):
     def test_v02_metrics_fields_assigned(self):
         src = read(SRC)
         for f in ("swapUsedMiB", "swapTotalMiB", "swapFreeMiB", "compressorMiB",
-                  "compressedMiB", "pageins", "pageouts", "swapins", "swapouts"):
+                  "compressedMiB", "pageins", "pageouts", "swapins", "swapouts",
+                  "physUsedMiB", "swapReadRateMiBps", "swapWriteRateMiBps"):
             self.assertIn("var " + f + ":", src)
+        for f in ("swapUsedMiB", "swapTotalMiB", "swapFreeMiB", "compressorMiB",
+                  "compressedMiB", "pageins", "pageouts", "swapins", "swapouts", "physUsedMiB"):
             self.assertIn("m." + f + " = mem." + f, src)
         self.assertIn("var vmOK: Bool", src)
         self.assertIn("m.vmOK = mem.ok", src)
@@ -6614,13 +6617,50 @@ class TestVirtualMemoryCards(unittest.TestCase):
     def test_v03_hero_card_display(self):
         src = read(SRC)
         card = src.split("private func heroCard(")[1].split("private func ")[0]
-        self.assertIn("虚拟内存", card)
-        self.assertIn("Swap ", card)
+        # 横排三组同规格大字：内存盘 / 虚拟内存 / 真实物理内存
+        self.assertIn("已用", card)
+        self.assertIn("剩余", card)
+        self.assertIn("总计 ", card)
+        self.assertIn("Swap", card)
+        self.assertIn('"读 " + fmtRate(m.swapReadRateMiBps)', card)
+        self.assertIn('"写 " + fmtRate(m.swapWriteRateMiBps)', card)
         self.assertIn("压缩 ", card)
-        self.assertIn("fmtCompact(m.swapUsedMiB)", card)
-        self.assertIn("fmtCompact(m.compressorMiB)", card)
-        self.assertIn("fmtCompact(m.memAvailMiB)", card)
+        self.assertIn("占用", card)
+        self.assertIn("内存盘", card)
+        self.assertIn('"剩余 " + fmtMiB(m.memAvailMiB)', card)
+        self.assertIn("Swap 排行", card)
+        self.assertIn("metricsState.swapTop.prefix(4)", card)
         self.assertIn("host_statistics64(HOST_VM_INFO64)", card)
+
+    def test_v05_swap_rate_diff(self):
+        """V06：Swap 实时速率来自内核 Swapins/Swapouts 累计页数 Δt 差分。"""
+        src = read(SRC)
+        self.assertIn("Double(mem.swapins - prev.ins) * mibPerPage / dt", src)
+        self.assertIn("Double(mem.swapouts - prev.outs) * mibPerPage / dt", src)
+        self.assertIn("lastSwapSample = (now, mem.swapins, mem.swapouts, mem.pageSizeBytes)", src)
+
+    def test_v06_swap_top_real_source(self):
+        """V07：进程排行来自 proc_pidinfo RSS Top + vmmap TOTAL SWAPPED 实测。"""
+        src = read(SRC)
+        self.assertIn("@_silgen_name(\"proc_listpids\")", src)
+        self.assertIn("@_silgen_name(\"proc_pidinfo\")", src)
+        self.assertIn("wb_proc_pidinfo(p, Int32(PROC_PIDTASKINFO)", src)
+        self.assertIn("pti_resident_size", src)
+        self.assertIn("task.launchPath = \"/usr/bin/vmmap\"", src)
+        self.assertIn("task.arguments = [\"--summary\", String(item.pid)]", src)
+        self.assertIn("split(separator: \" \").map(String.init)", src)
+        self.assertIn("out.sorted { $0.swappedMiB > $1.swappedMiB }", src)
+        self.assertIn("@Published var swapTop: [SwapProc] = []", src)
+
+    def test_v07_real_vmmap_swapped_parse(self):
+        """真机 vmmap TOTAL SWAPPED 列可解析为真实 MiB。"""
+        out = subprocess.check_output(["vmmap", "--summary", str(os.getpid())],
+                                      text=True, stderr=subprocess.DEVNULL)
+        total = next(l for l in out.splitlines() if l.startswith("TOTAL "))
+        cols = total.split()
+        self.assertGreaterEqual(len(cols), 5)
+        self.assertIn(cols[4][-1], "KMGT")
+        self.assertGreaterEqual(float(cols[4][:-1]), 0)
 
     def test_v04_real_kernel_consistent(self):
         """真机内核输出与展示口径一致（不估算、不倒置）。"""

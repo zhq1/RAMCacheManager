@@ -155,10 +155,13 @@ struct Metrics {
     var backingFromDiskRateMiBps: Double = 0
     var diskOK: Bool = false
     var physMiB: Double = 0
+    var physUsedMiB: Double = 0
     var memAvailMiB: Double = 0
     var swapUsedMiB: Double = 0
     var swapTotalMiB: Double = 0
     var swapFreeMiB: Double = 0
+    var swapReadRateMiBps: Double = 0
+    var swapWriteRateMiBps: Double = 0
     var compressorMiB: Double = 0
     var compressedMiB: Double = 0
     var pageins: UInt64 = 0
@@ -232,6 +235,7 @@ final class CacheState: ObservableObject {
 /// 指标独立发布源：仅状态页与桌面面板订阅，避免 I/O 刷新重建缓存页/设置页
 final class MetricsState: ObservableObject {
     @Published var metrics = Metrics()
+    @Published var swapTop: [SwapProc] = []
     @Published var message: String = ""
 }
 
@@ -371,6 +375,8 @@ final class MonitorModel: ObservableObject {
     }
 
     private var lastSnapshotAt: Double = 0
+    private var lastSwapSample: (t: Double, ins: UInt64, outs: UInt64, pageSize: UInt64)? = nil
+    private var lastSwapTopAt: Double = 0
 
     func refresh(forceGroups: Bool = false) {
         let now = Date().timeIntervalSince1970
@@ -386,6 +392,7 @@ final class MonitorModel: ObservableObject {
         m.freeMiB = max(0, m.totalMiB - m.usedMiB)
         let mem = collectMemory()
         m.physMiB = mem.physMiB
+        m.physUsedMiB = mem.physUsedMiB
         m.memAvailMiB = mem.availMiB
         m.swapUsedMiB = mem.swapUsedMiB
         m.swapTotalMiB = mem.swapTotalMiB
@@ -397,6 +404,23 @@ final class MonitorModel: ObservableObject {
         m.swapins = mem.swapins
         m.swapouts = mem.swapouts
         m.vmOK = mem.ok
+        // Swap 实时速率：内核 Swapins/Swapouts 累计页数 × 页大小 的 Δt 差分（非估算）
+        if let prev = lastSwapSample, now > prev.t,
+           mem.swapins >= prev.ins, mem.swapouts >= prev.outs {
+            let dt = now - prev.t
+            let mibPerPage = Double(prev.pageSize) / 1048576.0
+            m.swapReadRateMiBps = Double(mem.swapins - prev.ins) * mibPerPage / dt
+            m.swapWriteRateMiBps = Double(mem.swapouts - prev.outs) * mibPerPage / dt
+        }
+        lastSwapSample = (now, mem.swapins, mem.swapouts, mem.pageSizeBytes)
+        // 进程级 Swap 排行：低频后台采样，避免阻塞 UI 刷新
+        if now - lastSwapTopAt >= 60 {
+            lastSwapTopAt = now
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let top = collectSwapTop()
+                DispatchQueue.main.async { self?.metricsState.swapTop = top }
+            }
+        }
         let st = readLearnState()
         m.level = st.level
         m.budgetMiB = st.budget
@@ -2382,7 +2406,9 @@ func collectVolumes() -> [VolumeStat] {
 /// hw.memsize / vm.swapusage(xsw_usage) / host_statistics64(HOST_VM_INFO64)
 struct VmMemory {
     var physMiB: Double = 0
+    var physUsedMiB: Double = 0
     var availMiB: Double = 0
+    var pageSizeBytes: UInt64 = 4096
     var swapUsedMiB: Double = 0
     var swapTotalMiB: Double = 0
     var swapFreeMiB: Double = 0
@@ -2411,6 +2437,7 @@ func collectMemory() -> VmMemory {
     }
     var pageSize: vm_size_t = 0
     host_page_size(mach_host_self(), &pageSize)
+    res.pageSizeBytes = UInt64(pageSize)
     let perPage = Double(pageSize) / 1048576.0
     if kr == KERN_SUCCESS {
         let pages = UInt64(vm.free_count) + UInt64(vm.inactive_count)
@@ -2429,7 +2456,91 @@ func collectMemory() -> VmMemory {
         res.swapTotalMiB = Double(xsw.xsu_total) / 1048576.0
         res.swapFreeMiB = Double(xsw.xsu_avail) / 1048576.0
     }
+    res.physUsedMiB = max(0, res.physMiB - res.availMiB)
     return res
+}
+
+// libproc C 符号（Darwin Swift overlay 未直接导出，显式桥接）
+@_silgen_name("proc_listpids")
+func wb_proc_listpids(_ type: UInt32, _ typeinfo: UInt32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
+@_silgen_name("proc_pidinfo")
+func wb_proc_pidinfo(_ pid: Int32, _ flavor: Int32, _ arg: UInt64, _ buffer: UnsafeMutableRawPointer, _ buffersize: Int32) -> Int32
+@_silgen_name("proc_pidpath")
+func wb_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+
+/// 进程级 Swap 真实占用排行：proc_pidinfo 取 RSS Top N，再对每个 PID 调 vmmap --summary
+/// 解析 TOTAL 行 SWAPPED 列（内核真实 swap 字节），按 SWAPPED 降序排列。
+struct SwapProc: Identifiable {
+    var id: Int32 { pid }
+    let pid: Int32
+    let name: String
+    let swappedMiB: Double
+    let rssMiB: Double
+}
+
+func parseVmmapSwappedMiB(_ text: String) -> Double? {
+    for line in text.split(separator: "\n") {
+        let s = String(line)
+        guard s.hasPrefix("TOTAL") else { continue }
+        let cols = s.split(separator: " ").map(String.init)
+        // TOTAL VIRTUAL RESIDENT DIRTY SWAPPED VOLATILE NONVOL EMPTY REGION
+        guard cols.count >= 5 else { continue }
+        let raw = cols[4]
+        let mult: Double
+        switch raw.last {
+        case "K": mult = 1.0 / 1024.0
+        case "M": mult = 1.0
+        case "G": mult = 1024.0
+        case "T": mult = 1024.0 * 1024.0
+        default: continue
+        }
+        if let v = Double(raw.dropLast()) { return v * mult }
+    }
+    return nil
+}
+
+func collectSwapTop(limit: Int = 4, candidates: Int = 10) -> [SwapProc] {
+    var pids: [pid_t] = []
+    let n = wb_proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+    guard n > 0 else { return [] }
+    pids = [pid_t](repeating: 0, count: Int(n) / MemoryLayout<pid_t>.size + 4)
+    let got = wb_proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    guard got > 0 else { return [] }
+    var ranked: [(pid: Int32, rss: Double, name: String)] = []
+    for p in pids.prefix(Int(got) / MemoryLayout<pid_t>.size) where p > 0 {
+        var info = proc_taskinfo()
+        let sz = wb_proc_pidinfo(p, Int32(PROC_PIDTASKINFO), 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
+        guard sz == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
+        let rss = Double(info.pti_resident_size) / 1048576.0
+        if rss < 8 { continue }
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let len = wb_proc_pidpath(p, &buf, UInt32(buf.count))
+        let path = len > 0 ? String(cString: buf) : ""
+        let name = (path as NSString).lastPathComponent
+        ranked.append((p, rss, name.isEmpty ? "PID \(p)" : name))
+    }
+    ranked.sort { $0.rss > $1.rss }
+    var out: [SwapProc] = []
+    for item in ranked.prefix(candidates) {
+        let task = Process()
+        task.launchPath = "/usr/bin/vmmap"
+        task.arguments = ["--summary", String(item.pid)]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0,
+                  let text = String(data: data, encoding: .utf8),
+                  let swapped = parseVmmapSwappedMiB(text), swapped >= 0.1 else { continue }
+            out.append(SwapProc(pid: item.pid, name: item.name, swappedMiB: swapped, rssMiB: item.rss))
+        } catch {
+            continue
+        }
+    }
+    return Array(out.sorted { $0.swappedMiB > $1.swappedMiB }.prefix(limit))
 }
 
 struct LearnState {
@@ -3002,66 +3113,103 @@ struct WidgetView: View {
     private func heroCard(_ m: Metrics) -> some View {
         let ratio = m.totalMiB > 0 ? m.usedMiB / m.totalMiB : 0
         let freeRatio = m.totalMiB > 0 ? m.freeMiB / m.totalMiB : 0
+        let vmRatio = m.swapTotalMiB > 0 ? m.swapUsedMiB / m.swapTotalMiB : 0
+        let physRatio = m.physMiB > 0 ? m.physUsedMiB / m.physMiB : 0
         return SectionCard(title: "内存盘", subtitle: String(format: "%.0f 卷", Double(m.volumes.count)),
                            icon: "gauge", tint: cBlue) {
-            HStack(spacing: 12) {
-                RingGauge(ratio: ratio, color: usageColor(ratio),
-                          title: m.totalMiB > 0 ? String(format: "%d%%", Int((ratio * 100).rounded())) : "--",
-                          subtitle: "已用")
-                    .frame(width: 64, height: 64)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text("已用")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(cSub)
-                        Text(fmtMiB(m.usedMiB))
-                            .font(.system(size: 21, weight: .heavy, design: .rounded))
-                            .foregroundColor(cText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.72)
+            VStack(spacing: 5) {
+                HStack(alignment: .center, spacing: 12) {
+                    RingGauge(ratio: ratio, color: usageColor(ratio),
+                              title: m.totalMiB > 0 ? String(format: "%d%%", Int((ratio * 100).rounded())) : "--",
+                              subtitle: "已用")
+                        .frame(width: 64, height: 64)
+                    // 组 1：内存盘（左侧既有样式）
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text("已用").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
+                            Text(fmtMiB(m.usedMiB))
+                                .font(.system(size: 21, weight: .heavy, design: .rounded))
+                                .foregroundColor(cText).lineLimit(1).minimumScaleFactor(0.72)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text("剩余").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
+                            Text(fmtMiB(m.freeMiB))
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(freeColor(freeRatio)).lineLimit(1).minimumScaleFactor(0.78)
+                        }
+                        Text("总计 " + fmtMiB(m.totalMiB))
+                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                            .lineLimit(1).minimumScaleFactor(0.75)
                     }
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text("剩余")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(cSub)
-                        Text(fmtMiB(m.freeMiB))
-                            .font(.system(size: 13, weight: .bold, design: .rounded))
-                            .foregroundColor(freeColor(freeRatio))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
+                    Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 54)
+                    // 组 2：虚拟内存（同规格大字，含真实 Swap 实时读/写速率）
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text("Swap").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
+                            Text(m.vmOK ? fmtMiB(m.swapUsedMiB) : "--")
+                                .font(.system(size: 21, weight: .heavy, design: .rounded))
+                                .foregroundColor(vmRatio > 0.5 ? cAmber : cText)
+                                .lineLimit(1).minimumScaleFactor(0.72)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("读 " + fmtRate(m.swapReadRateMiBps))
+                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                .foregroundColor(m.swapReadRateMiBps > 0.01 ? cAmber : freeColor(0.5))
+                            Text("写 " + fmtRate(m.swapWriteRateMiBps))
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(cSub)
+                        }
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        Text("总 " + fmtMiB(m.swapTotalMiB) + " · 压缩 " + fmtCompact(m.compressorMiB))
+                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                            .lineLimit(1).minimumScaleFactor(0.72)
                     }
-                    Text("总计 " + fmtMiB(m.totalMiB))
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(cSub)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                    Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 54)
+                    // 组 3：真实物理内存（真实占用 / 内存盘占用 / 剩余）
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text("占用").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
+                            Text(fmtMiB(m.physUsedMiB))
+                                .font(.system(size: 21, weight: .heavy, design: .rounded))
+                                .foregroundColor(physRatio > 0.85 ? cAmber : cText)
+                                .lineLimit(1).minimumScaleFactor(0.72)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text("内存盘").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
+                            Text(fmtMiB(m.totalMiB))
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(cBlue).lineLimit(1).minimumScaleFactor(0.78)
+                        }
+                        Text("剩余 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))
+                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                            .lineLimit(1).minimumScaleFactor(0.72)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("虚拟内存")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(cSub)
-                    if m.vmOK {
-                        Text("Swap " + fmtCompact(m.swapUsedMiB) + "/" + fmtCompact(m.swapTotalMiB))
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundColor(m.swapUsedMiB > 0 ? cAmber : cText)
-                        Text("压缩 " + fmtCompact(m.compressorMiB))
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundColor(cSub)
+                Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
+                HStack(spacing: 10) {
+                    Text("Swap 排行")
+                        .font(.system(size: 9, weight: .bold)).foregroundColor(cSub).lineLimit(1)
+                    if metricsState.swapTop.isEmpty {
+                        Text(m.vmOK ? ("采样中 / 暂无显著 Swap 进程 · Swap 已用 " + fmtMiB(m.swapUsedMiB))
+                                    : "内核数据不可用")
+                            .font(.system(size: 9)).foregroundColor(cSub).lineLimit(1)
                     } else {
-                        Text("Swap --")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundColor(cSub)
+                        ForEach(metricsState.swapTop.prefix(4)) { p in
+                            HStack(spacing: 3) {
+                                Text(p.name)
+                                    .font(.system(size: 9, weight: .medium)).foregroundColor(cText).lineLimit(1)
+                                Text(fmtCompact(p.swappedMiB))
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(cAmber).lineLimit(1)
+                            }
+                        }
                     }
-                    Text("物理 " + fmtCompact(m.memAvailMiB))
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundColor(cSub)
+                    Spacer(minLength: 0)
                 }
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
             }
         }
-        .help("内存盘总览：\(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。\n虚拟内存（真实内核数据，非估算）：Swap 已用 \(fmtCompact(m.swapUsedMiB)) / 总量 \(fmtCompact(m.swapTotalMiB))，空闲 \(fmtCompact(m.swapFreeMiB))；压缩器占用 \(fmtCompact(m.compressorMiB))，未压缩数据 \(fmtCompact(m.compressedMiB))；换入 \(m.swapins) 页 / 换出 \(m.swapouts) 页，页入 \(m.pageins) / 页出 \(m.pageouts)。来源：sysctl vm.swapusage + host_statistics64(HOST_VM_INFO64)。物理可用 \(fmtCompact(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))；右上角退避级别：正常/注意/紧张/临界。")
+        .help("内存盘 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64)；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {
