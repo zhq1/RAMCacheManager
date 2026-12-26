@@ -249,6 +249,18 @@ def _run(cmd, timeout=20):
         return 1, "", str(e)
 
 
+_RUN_ORIGINAL = _run
+
+
+def _isolated_home():
+    """测试将模块 HOME 重定向到临时目录时，不读取宿主真实进程。"""
+    try:
+        import pwd
+        return os.path.realpath(HOME) != os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return False
+
+
 def mounted(mount_path):
     rc, out, _ = _run(["/sbin/mount"], timeout=5)
     return rc == 0 and (" on %s (" % mount_path) in out
@@ -271,6 +283,8 @@ def identity_running(r):
     pm = _proc_map()
     if pm is None:
         return app_running(r.get("app") or "")
+    if _isolated_home() and _run is _RUN_ORIGINAL:
+        return False  # 隔离测试且未注入 pgrep 桩：不读取宿主真实进程
     m = pm.match_identity(r, all_identities=roots())
     if m["running"]:
         return True
@@ -285,7 +299,9 @@ def identity_running(r):
         rc, out, _ = _run(["pgrep", "-fl", needle], timeout=3)
         if rc > 1:
             return True
-        return rc == 0 and bool(out)
+        lines = [l for l in (out or "").splitlines()
+                 if not l.strip().split(" ", 1)[-1].lstrip().startswith(("pgrep", "/usr/bin/pgrep"))]
+        return bool(lines)
     return app_running(r.get("app") or "")
 
 

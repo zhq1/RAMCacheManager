@@ -59,11 +59,8 @@ class ProcMapTests(unittest.TestCase):
     def test_d02_snapshot_failure_conservative(self):
         """P72：进程快照失败时必须保守判运行中，禁止释放。"""
         ident = self._identity("yo")
-        ok, procs = pm.snapshot(force=True)
-        if not ok:
-            return
-        res = pm.match_identity(ident, procs=None, all_identities=[ident])
-        self.assertFalse(res["conservative"])  # 快照正常时 yo 未运行
+        res = pm.match_identity(ident, procs=[], all_identities=[ident])
+        self.assertFalse(res["conservative"])  # 空进程快照时 yo 未运行
         orig = pm.snapshot
         pm.snapshot = lambda force=False: (False, [])
         try:

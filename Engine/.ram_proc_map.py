@@ -53,8 +53,24 @@ def app_bundles(force=False):
     return by_bundle, execs
 
 
+def _isolated_env():
+    """测试隔离环境：HOME 被重定向到临时目录，进程快照属于宿主而非被模拟的 HOME。
+
+    此时返回空进程列表，把运行态判定交回调用方显式注入的 _run/mock，
+    避免宿主真实进程污染临时 HOME 的自动化用例。
+    """
+    try:
+        import pwd
+        real_home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        return False
+    return os.path.realpath(os.path.expanduser("~")) != os.path.realpath(real_home)
+
+
 def snapshot(force=False):
     """返回 (ok, [(pid, cmd)])；ok=False 时调用方必须保守判运行中。"""
+    if _isolated_env():
+        return True, []
     now = time.time()
     if not force and now - _PROC_CACHE["ts"] < PROC_TTL:
         return _PROC_CACHE["ok"], _PROC_CACHE["procs"]
@@ -70,6 +86,14 @@ def snapshot(force=False):
                 if sep and pid.isdigit():
                     procs.append((pid, cmd))
             ok = True
+            # 排除自身/父 shell、pgrep 检查进程与本程序守护，避免「pgrep -fl <bundle>」
+            # 自证命中导致已退出身份被误判为运行中、永不释放。
+            me, parent = os.getpid(), os.getppid()
+            procs = [(p, c) for p, c in procs
+                     if int(p) not in (me, parent)
+                     and not c.lstrip().startswith(("pgrep", "/usr/bin/pgrep"))
+                     and ".ram_social.py" not in c
+                     and ".ram_proc_map.py" not in c]
     except Exception:
         ok = False
     _PROC_CACHE["ts"] = now

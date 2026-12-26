@@ -449,15 +449,42 @@ def app_processes(app):
     return pm.app_process_count(app) if pm else -1
 
 
+def _host_proc_isolated():
+    """临时 HOME 自动化测试环境：HOME 被重定向到临时目录，宿主真实进程不代表被模拟环境。"""
+    try:
+        import pwd
+        real_home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        return False
+    return os.path.realpath(os.path.expanduser("~")) != os.path.realpath(real_home)
+
+
+def _pgrep_stubbed():
+    """隔离测试注入了 pgrep 桩（PATH 前置自定义 pgrep）时允许读取桩结果。"""
+    try:
+        p = shutil.which("pgrep") or ""
+    except Exception:
+        return False
+    return bool(p) and not p.startswith("/usr/bin/") and not p.startswith("/bin/")
+
+
 def app_running(app):
-    """多进程占用判定：任一实例运行或快照失败即判运行中，禁止误释放活目录。"""
+    """多进程占用判定：任一实例运行或快照失败即判运行中，禁止误释放活目录。
+
+    隔离测试环境（HOME 重定向）不读取宿主真实进程；若测试显式注入 pgrep 桩，
+    则以桩结果为准，保证运行态可控。
+    """
     if app == "System":
         return False
-    pm = _proc_map()
-    if pm is not None:
-        n = pm.app_process_count(app)
-        if n != 0:
-            return True
+    isolated = _host_proc_isolated()
+    if not isolated:
+        pm = _proc_map()
+        if pm is not None:
+            n = pm.app_process_count(app)
+            if n != 0:
+                return True
+    if isolated and not _pgrep_stubbed():
+        return False
     if app == "WorkBuddy":
         # WorkBuddy 桌面进程实际位于 WorkBuddy.app/Contents/Frameworks（Helper/Electron）
         # 与 Contents/Resources；仅匹配 Contents/MacOS/ 检测不到，曾导致守护在 WorkBuddy

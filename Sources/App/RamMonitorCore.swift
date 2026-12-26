@@ -3209,7 +3209,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("内存盘 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64)；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
+        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64)；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {
