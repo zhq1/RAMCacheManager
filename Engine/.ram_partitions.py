@@ -359,7 +359,11 @@ def borrow_target(t, donor_key, idx=None, src_override=None):
         return r
     e = idx["targets"][tkey]
     e["borrowed_from"] = donor_key
-    e["owner_key"] = existing.get("owner_key") or existing.get("vol_key") or safe_key(t.get("app") or donor_key)
+    owner = existing.get("owner_key") or existing.get("vol_key")
+    if not owner:
+        app_name = t.get("app") or ""
+        owner = (policies(idx).get(app_name) or {}).get("vol_key") or safe_key(app_name or donor_key)
+    e["owner_key"] = owner
     save_index(idx)
     return {"ok": True, "src": e["src"], "dest": dest, "borrowed_from": donor_key,
             "size_mib": e["size_mib"]}
@@ -386,8 +390,18 @@ def return_borrowed(tkey, idx=None):
     os.makedirs(dest, exist_ok=True)
     for entry in os.listdir(e["dest"]):
         _merge_move(os.path.join(e["dest"], entry), os.path.join(dest, entry))
+    # 归还后清理空壳：仅删除空目录，绝不 rmtree 同一应用其它借用目标
     try:
-        shutil.rmtree(os.path.dirname(e["dest"]))  # 清理 _borrow/<app> 空壳
+        old_dest = e["dest"]
+        if old_dest and os.path.isdir(old_dest) and not os.listdir(old_dest):
+            os.rmdir(old_dest)
+        parent = os.path.dirname(old_dest)
+        if parent and os.path.isdir(parent) and not os.listdir(parent):
+            os.rmdir(parent)
+        grand = os.path.dirname(parent)
+        if grand and os.path.basename(grand) == "_borrow" and os.path.isdir(grand) \
+                and not os.listdir(grand):
+            os.rmdir(grand)
     except OSError:
         pass
     _relink(e["src"], dest)
@@ -702,11 +716,92 @@ def _under(path, roots):
                for r in roots if r)
 
 
+def _round_up_mib(value, step=32):
+    """向上取整到 step MiB，用于按需紧凑定容与扩容档位对齐。"""
+    step = max(1, int(step))
+    return int((max(0.0, float(value)) + step - 1.0) // step) * step
+
+
+def _donor_candidates(idx, own_key, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
+                      exclude=None):
+    """创建阶段可借用的静默卷 [(key, free_mib)]：已挂载、非共享/临时、自身目标静默。"""
+    excluded = set(exclude or ())
+    out = []
+    for k, rec in idx["volumes"].items():
+        if k == own_key or k in excluded or "__resize" in k:
+            continue
+        if rec.get("status") != "active" or rec.get("kind") == "shared":
+            continue
+        mnt = rec.get("mount") or ""
+        if not is_mounted(mnt):
+            continue
+        free = free_mib(mnt)
+        if free <= reserve_mib:
+            continue
+        root = os.path.realpath(mnt)
+        busy = False
+        for e in idx["targets"].values():
+            if e.get("vol_key") != k:
+                continue
+            dest = e.get("dest") or ""
+            if not dest:
+                continue
+            rp = os.path.realpath(dest)
+            if not (rp == root or rp.startswith(root + os.sep)):
+                continue
+            if os.path.exists(dest) and path_max_age(dest) < idle_sec:
+                busy = True
+                break
+        if busy:
+            continue
+        out.append((k, free))
+    out.sort(key=lambda x: (-x[1], x[0]))
+    return out
+
+
+def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
+                            idle_sec=120):
+    """创建/扩容阶段多区分配：先填本卷余量，再借静默卷空闲区，放不下才建/扩自有卷。
+
+    sizes: {target_key: size_mib}，仅包含需要新放置的目标。
+    返回 {target_key: vol_key}；值为非 own_key 时表示借调（borrowed_from）。
+    """
+    own = idx["volumes"].get(own_key)
+    own_free = 0.0
+    if own and own.get("status") == "active" and is_mounted(own.get("mount") or ""):
+        own_free = max(0.0, free_mib(own["mount"]) - reserve_mib)
+    donors = [[k, float(v)] for k, v in _donor_candidates(idx, own_key, reserve_mib, idle_sec)]
+    plan = {}
+    for tkey, raw_sz in sorted(sizes.items(), key=lambda x: -float(x[1])):
+        need = max(0.0, float(raw_sz))
+        if own_free >= need:
+            own_free -= need
+            plan[tkey] = own_key
+            continue
+        picked = None
+        for d in donors:
+            if d[1] >= need + reserve_mib:
+                picked = d
+                break
+        if picked is not None:
+            picked[1] -= need
+            plan[tkey] = picked[0]
+        else:
+            # 没有单卷能容纳：交由自有卷创建/扩容（后续可再分拆到多卷）
+            own_free = max(0.0, own_free - need)
+            plan[tkey] = own_key
+    return plan
+
+
 def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
     reserve = FREE_RESERVE_MIB + 8
-    want = max(int(policy.get("size_mib") or 128),
-               min(MAX_VOL_MIB, int(need_mib + reserve + TIER_STEP_MIB - 1) // TIER_STEP_MIB * TIER_STEP_MIB))
+    if float(need_mib) > 0:
+        # 动态定容：按「待迁移真实体积 + 预留」向上 32MiB 对齐，不再预占 policy 标称上限
+        want = max(MIN_VOL_MIB, min(MAX_VOL_MIB,
+                   _round_up_mib(float(need_mib) + reserve, 32)))
+    else:
+        want = max(MIN_VOL_MIB, min(int(policy.get("size_mib") or MIN_VOL_MIB), MAX_VOL_MIB))
     rec = idx["volumes"].get(key)
     if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
         if auto_grow:
@@ -717,7 +812,7 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
                 need_total = max(0.0, int(rec["size_mib"]) - free) + target_free
                 want_mib = min(MAX_VOL_MIB,
                                max(int(rec["size_mib"]) + TIER_STEP_MIB,
-                                   int(need_total + TIER_STEP_MIB - 1) // TIER_STEP_MIB * TIER_STEP_MIB))
+                                   _round_up_mib(need_total, 32)))
                 grow = resize_volume(key, want_mib, idx)
                 if not grow.get("ok"):
                     return None, grow.get("error")
@@ -846,6 +941,8 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     cap_mib = float(MAX_VOL_MIB - FREE_RESERVE_MIB - 8)
     need_mib = 0.0
     oversize = set()
+    sizes = {}
+    part_real = os.path.realpath(part_root())
     for t in targets:
         if t.get("volatile_volume"):
             continue
@@ -855,17 +952,39 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             continue
         if os.path.islink(src) and not _under(rp, _managed_roots(t)):
             continue
+        # 已在任一独立小卷上的目标由下方 already/already_other 处理，不重复计入新分配
+        if os.path.islink(src) and (rp == part_real or rp.startswith(part_real + os.sep)):
+            continue
         sz = _tree_mib(rp, cap_mib=cap_mib + 1)
         if sz > cap_mib:
             oversize.add(str(t["key"]))
         else:
+            sizes[str(t["key"])] = sz
             need_mib += sz
-    rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow, need_mib=need_mib)
-    if not rec:
-        return {"ok": False, "error": "volume prepare failed: %s" % err, "app": app,
-                "vol_key": pol["vol_key"]}
     vol_key = pol["vol_key"]
+    # 创建阶段多区借调：先填自有卷余量 → 借静默卷空闲区 → 放不下才建/扩自有卷
+    placement = plan_creation_placement(idx, vol_key, sizes) if sizes else {}
+    own_need = sum(sizes[tk] for tk, vk in placement.items() if vk == vol_key)
+    all_borrowed = bool(placement) and own_need <= 0 and all(
+        vk != vol_key for vk in placement.values())
+    any_linked_part = False
+    for t in targets:
+        src = t.get("src") or ""
+        if os.path.islink(src):
+            rp = os.path.realpath(src)
+            if rp == part_real or rp.startswith(part_real + os.sep):
+                any_linked_part = True
+                break
+    rec = idx["volumes"].get(vol_key)
+    # 全部已在独立小卷（含借用卷）时幂等返回，不再空建一个自有卷
+    if not all_borrowed and (placement or not any_linked_part):
+        rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow,
+                                      need_mib=own_need if sizes else need_mib)
+        if not rec:
+            return {"ok": False, "error": "volume prepare failed: %s" % err, "app": app,
+                    "vol_key": vol_key}
     results, switched, already, skipped, failed = [], [], [], [], []
+    borrowed = []
     for t in targets:
         tkey = str(t["key"])
         if t.get("volatile_volume"):
@@ -877,8 +996,27 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             results.append({"key": tkey, "status": "oversize", "size_mib": cap_mib})
             continue
         src = t["src"]
-        dest = os.path.join(rec["mount"], tkey)
         e = idx["targets"].get(tkey) or {}
+        target_vol = placement.get(tkey)
+        if target_vol and target_vol != vol_key:
+            rb = borrow_target(t, target_vol, idx)
+            if rb.get("ok"):
+                switched.append(tkey)
+                borrowed.append({"key": tkey, "donor": target_vol})
+                results.append({"key": tkey, "status": "borrowed", "vol_key": target_vol,
+                                "donor": target_vol, "size_mib": rb.get("size_mib", 0)})
+                continue
+            # 借用失败回退自有卷（必要时即时创建紧凑自有卷，保证不丢目标）
+            if not (rec and rec.get("status") == "active" and is_mounted(rec["mount"])):
+                rec, err = _ensure_app_volume(app, pol, idx, auto_grow=False,
+                                              need_mib=max(need_mib, sizes.get(tkey, 0)))
+                if not rec:
+                    failed.append(tkey)
+                    results.append({"key": tkey, "status": "error",
+                                    "error": "volume prepare failed: %s" % err})
+                    continue
+            target_vol = vol_key
+        dest = os.path.join(rec["mount"], tkey) if rec and rec.get("mount") else ""
         if os.path.islink(src):
             rp = os.path.realpath(src)
             if rp == os.path.realpath(dest):
@@ -927,7 +1065,10 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     sync_finder_root(idx)
     return {"ok": not failed, "app": app, "vol_key": vol_key, "results": results,
             "switched": switched, "already": already, "skipped": skipped, "failed": failed,
-            "size_mib": rec["size_mib"], "free_mib": round(free_mib(rec["mount"]), 2)}
+            "borrowed": borrowed,
+            "size_mib": rec["size_mib"] if rec else 0,
+            "free_mib": (round(free_mib(rec["mount"]), 2)
+                         if rec and is_mounted(rec.get("mount") or "") else 0.0)}
 
 
 def reconcile(idx=None, reserve_mib=16):
@@ -945,6 +1086,41 @@ def reconcile(idx=None, reserve_mib=16):
             continue
         if return_borrowed(tkey, idx).get("ok"):
             returned.append(tkey)
+    # donor 余量吃紧时，为借用方按需建紧凑自有卷并归还，
+    # 避免「借用长期占满 donor → donor 无法扩容/回收」的僵局与振荡
+    by_group = {}
+    for tkey, e in list(idx["targets"].items()):
+        if not e.get("borrowed_from"):
+            continue
+        owner = safe_key(e.get("owner_key") or e.get("app_key") or "")
+        if owner:
+            by_group.setdefault((owner, e["borrowed_from"]), []).append((tkey, e))
+    for (owner, donor_key), items in by_group.items():
+        donor = idx["volumes"].get(donor_key)
+        if not donor or donor.get("status") != "active" or not is_mounted(donor.get("mount") or ""):
+            continue
+        donor_free = free_mib(donor["mount"])
+        donor_size = float(donor.get("size_mib") or 0)
+        total = sum(float(e.get("size_mib") or 0) for _, e in items)
+        under_pressure = ((donor_size > 0 and donor_free / donor_size < 0.15)
+                          or (donor_free - total < reserve_mib + 8))
+        if not under_pressure:
+            continue
+        rec = idx["volumes"].get(owner)
+        if not (rec and rec.get("status") == "active" and is_mounted(rec.get("mount") or "")):
+            want = max(MIN_VOL_MIB, min(MAX_VOL_MIB,
+                       _round_up_mib(total + 32 * len(items) + reserve_mib, 32)))
+            r = create_volume(owner, want, idx)
+            if not r.get("ok"):
+                continue
+            idx["volumes"][owner]["app"] = items[0][1].get("app_key") or owner
+            save_index(idx)
+            rec = idx["volumes"][owner]
+        for tkey, e in items:
+            if free_mib(rec["mount"]) < float(e.get("size_mib") or 0) + 32:
+                break
+            if return_borrowed(tkey, idx).get("ok"):
+                returned.append(tkey)
     return {"ok": True, "returned": returned,
             "borrowed": [k for k, t in idx["targets"].items() if t.get("borrowed_from")]}
 

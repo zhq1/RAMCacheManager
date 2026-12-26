@@ -10,15 +10,39 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    runs-on: macos-14
-
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Python syntax and shell contract (Linux)
+        run: |
+          set -euo pipefail
+          python3 -m py_compile Engine/.ram_*.py
+          for f in Scripts/*.sh Scripts/*.command; do
+            bash -n "$f"
+          done
+          test -f Sources/App/Info.plist
+          test -f .github/workflows/build.yml
+          echo "CONTRACT_OK"
+
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Run Python regression suite
         run: |
+          set -euo pipefail
           cd Engine
           for f in .test_*.py; do
             echo "== $f =="
@@ -60,6 +84,19 @@ jobs:
         with:
           name: RAMCacheManager-dmg
           path: "*.dmg"
+
+      - name: Upload build metadata
+        run: |
+          mkdir -p build-meta
+          plutil -extract WBBuildDate raw build/Release/RAMCacheManager.app/Contents/Info.plist > build-meta/build_date.txt
+          lipo -info build/Release/RAMCacheManager.app/Contents/MacOS/RAMCacheManager > build-meta/lipo.txt
+          printf 'commit=%s\n' "$GITHUB_SHA" >> build-meta/lipo.txt
+
+      - name: Upload build metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAMCacheManager-build-meta
+          path: build-meta/*
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')

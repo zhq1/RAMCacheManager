@@ -433,8 +433,9 @@ struct VramSettingsCard: View {
                     DispatchQueue.global(qos: .utility).async {
                         var n = 0
                         var freed = 0
+                        let cap = VramLogTier.shared.adaptiveCapBytes()
                         for r in model.vramLogRoots() {
-                            let res = VramLogTier.shared.archiveColdLogs(in: r)
+                            let res = VramLogTier.shared.archiveColdLogs(in: r, capBytes: cap)
                             n += (res["archived"] as? Int) ?? 0
                             freed += (res["freed_bytes"] as? Int) ?? 0
                         }

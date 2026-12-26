@@ -19,8 +19,11 @@ struct VramDeviceInfo: Equatable {
     let isLowPower: Bool
 }
 
-/// 有界显存热缓存：单块 MTLBuffer 内紧凑布局，按 64 KiB 步进懒扩容。
-/// 每次写入/读回均做 FNV-1a 校验；独立显存使用 managed 缓冲并 didModifyRange，统一内存使用 shared。
+/// 分页显存热缓存（参考大模型分页 KV Cache + Redis 淘汰策略）：
+/// - 固定 4 KiB 页 + 页表：每条目由若干页组成，按需从空闲页表 / 新页分配，删除/变长不整段搬移；
+/// - 缓冲区仍按 64 KiB 步进懒扩容（几何增长，受总上限与 maxEntry 约束）；
+/// - 写满时仅对非保护条目按 LRU 淘汰并回收页，受保护热索引永不被日志淘汰；
+/// - 每条目 FNV-1a 校验，可选 TTL 过期自动失效。
 final class VramHotCache {
     struct Stats: Equatable {
         var capacityBytes = 0
@@ -32,15 +35,25 @@ final class VramHotCache {
         var rejected = 0
         var bytesWritten = 0
         var bytesRead = 0
+        var evictions = 0
+        var expired = 0
+        var pageAllocs = 0
+        var pageReuses = 0
+        var pagesUsed = 0
+        var pageCapacity = 0
     }
 
     private struct Slot {
-        var offset: Int
+        var pages: [Int]
         var length: Int
         var hash: UInt64
+        var lastUse: UInt64
+        var protected: Bool
+        var expiresAt: TimeInterval
     }
 
     static let unitBytes = 64 * 1024
+    static let pageBytes = 4 * 1024
     let limitBytes: Int
     let maxEntryBytes: Int
     let storageMode: MTLResourceOptions
@@ -48,14 +61,21 @@ final class VramHotCache {
     private let lock = NSLock()
     private var buffer: MTLBuffer?
     private var slots: [String: Slot] = [:]
+    private var freePages: [Int] = []
+    private var nextPage = 0
     private var capacityBytes = 0
     private var usedBytes = 0
+    private var clock: UInt64 = 0
     private var writes = 0
     private var reads = 0
     private var verifyFailures = 0
     private var rejected = 0
     private var bytesWritten = 0
     private var bytesRead = 0
+    private var evictions = 0
+    private var expired = 0
+    private var pageAllocs = 0
+    private var pageReuses = 0
 
     init(device: MTLDevice, limitBytes: Int, maxEntryBytes: Int) {
         self.device = device
@@ -91,26 +111,147 @@ final class VramHotCache {
     /// 当前有效数据占用
     var used: Int { lock.lock(); defer { lock.unlock() }; return usedBytes }
 
-    private func ensureCapacityLocked(_ need: Int) -> Bool {
-        guard need > 0, need <= limitBytes else { return false }
-        if buffer != nil && need <= capacityBytes { return true }
+    private var maxPages: Int { max(0, limitBytes / Self.pageBytes) }
+    private var bufferPages: Int { capacityBytes / Self.pageBytes }
+
+    private func touchLocked() -> UInt64 {
+        clock &+= 1
+        return clock
+    }
+
+    private func ensureCapacityLocked(_ needPages: Int) -> Bool {
+        guard needPages > 0, needPages <= maxPages else { return false }
+        if needPages <= bufferPages { return true }
         var target = max(Self.unitBytes, capacityBytes)
-        while target < need { target *= 2 }
-        target = min(target, limitBytes)
-        guard target >= need,
+        while target < needPages * Self.pageBytes { target *= 2 }
+        target = min(target, maxPages * Self.pageBytes)
+        guard target >= needPages * Self.pageBytes,
               let nb = device.makeBuffer(length: target, options: storageMode) else { return false }
         nb.label = "wb.ram.vram.hot"
-        if let ob = buffer, usedBytes > 0 {
-            memcpy(nb.contents(), ob.contents(), usedBytes)
-            if storageMode == .storageModeManaged { nb.didModifyRange(0..<usedBytes) }
+        let oldCapacity = capacityBytes
+        if let ob = buffer, oldCapacity > 0 {
+            memcpy(nb.contents(), ob.contents(), oldCapacity)
+            if storageMode == .storageModeManaged { nb.didModifyRange(0..<oldCapacity) }
         }
         buffer = nb
         capacityBytes = target
         return true
     }
 
+    private func freeSlotLocked(_ slot: Slot) {
+        freePages.append(contentsOf: slot.pages)
+        usedBytes = max(0, usedBytes - slot.length)
+    }
+
+    private func purgeExpiredLocked(_ now: TimeInterval) {
+        for (k, s) in slots where s.expiresAt > 0 && s.expiresAt <= now {
+            freeSlotLocked(s)
+            slots.removeValue(forKey: k)
+            expired += 1
+        }
+    }
+
+    /// 确保有 count 个可用页；不足时先清过期，再按 LRU 淘汰非保护条目（仅 evict=true）。
+    private func ensurePagesLocked(_ count: Int, evict: Bool, excluding: String) -> Bool {
+        guard count > 0, count <= maxPages else { return false }
+        let now = Date().timeIntervalSince1970
+        purgeExpiredLocked(now)
+        var avail = freePages.count + max(0, bufferPages - nextPage)
+        if avail < count {
+            let needSlots = nextPage + (count - freePages.count)
+            _ = ensureCapacityLocked(max(needSlots, 1))
+            avail = freePages.count + max(0, bufferPages - nextPage)
+        }
+        if avail >= count { return true }
+        guard evict else { return false }
+        while freePages.count + max(0, bufferPages - nextPage) < count {
+            var victimKey: String?
+            var victimUse: UInt64 = UInt64.max
+            for (k, s) in slots where k != excluding && !s.protected {
+                if s.lastUse < victimUse {
+                    victimUse = s.lastUse
+                    victimKey = k
+                }
+            }
+            guard let vk = victimKey, let vs = slots.removeValue(forKey: vk) else { break }
+            freePages.append(contentsOf: vs.pages)
+            usedBytes = max(0, usedBytes - vs.length)
+            evictions += 1
+        }
+        return freePages.count + max(0, bufferPages - nextPage) >= count
+    }
+
+    private func allocatePagesLocked(_ count: Int) -> [Int] {
+        var out: [Int] = []
+        out.reserveCapacity(count)
+        while out.count < count, let p = freePages.popLast() {
+            out.append(p)
+            pageReuses += 1
+        }
+        while out.count < count, nextPage < bufferPages {
+            out.append(nextPage)
+            nextPage += 1
+            pageAllocs += 1
+        }
+        return out
+    }
+
+    private func writePagesLocked(_ buf: MTLBuffer, pages: [Int], data: Data) {
+        let total = data.count
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: UInt8.self)
+            var off = 0
+            for p in pages {
+                let chunk = min(Self.pageBytes, total - off)
+                if chunk <= 0 { break }
+                let dst = buf.contents().advanced(by: p * Self.pageBytes)
+                memcpy(dst, src.advanced(by: off), chunk)
+                if storageMode == .storageModeManaged {
+                    buf.didModifyRange((p * Self.pageBytes)..<(p * Self.pageBytes + chunk))
+                }
+                off += chunk
+            }
+        }
+    }
+
+    private func hashPagesLocked(_ buf: MTLBuffer, pages: [Int], length: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        let base = buf.contents()
+        var off = 0
+        for p in pages {
+            let chunk = min(Self.pageBytes, length - off)
+            if chunk <= 0 { break }
+            let ptr = base.advanced(by: p * Self.pageBytes).assumingMemoryBound(to: UInt8.self)
+            for i in 0..<chunk {
+                h ^= UInt64(ptr[i])
+                h = h &* 0x100000001b3
+            }
+            off += chunk
+        }
+        return h
+    }
+
+    private func readPagesLocked(_ buf: MTLBuffer, pages: [Int], length: Int) -> Data {
+        var data = Data(count: length)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: UInt8.self)
+            var off = 0
+            for p in pages {
+                let chunk = min(Self.pageBytes, length - off)
+                if chunk <= 0 { break }
+                let src = buf.contents().advanced(by: p * Self.pageBytes)
+                memcpy(dst.advanced(by: off), src, chunk)
+                off += chunk
+            }
+        }
+        return data
+    }
+
     @discardableResult
-    func put(key: String, data: Data) -> Bool {
+    func put(key: String, data: Data, protected: Bool = false, evict: Bool = false,
+             ttl: TimeInterval? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let len = data.count
@@ -118,58 +259,73 @@ final class VramHotCache {
             rejected += 1
             return false
         }
-        let existing = slots[key]
-        let baseUsed = usedBytes - (existing?.length ?? 0)
-        let newUsed = baseUsed + len
-        guard newUsed <= limitBytes,
-              ensureCapacityLocked(newUsed), let buf = buffer else {
+        let pagesNeeded = (len + Self.pageBytes - 1) / Self.pageBytes
+        guard pagesNeeded <= maxPages else {
             rejected += 1
             return false
         }
-        // 同键同长度：原地覆盖
-        if let ex = existing, ex.length == len {
-            (data as NSData).getBytes(buf.contents().advanced(by: ex.offset), length: len)
-            if storageMode == .storageModeManaged {
-                buf.didModifyRange(ex.offset..<(ex.offset + len))
+        let existing = slots[key]
+        let now = Date().timeIntervalSince1970
+        let expiry: TimeInterval = ttl.map { now + max(0, $0) } ?? 0
+        // 严格模式（默认）：保留“逻辑总量超限即拒绝”语义；淘汰模式允许先回收再写入
+        if !evict {
+            let baseUsed = usedBytes - (existing?.length ?? 0)
+            guard baseUsed + len <= limitBytes,
+                  ensurePagesLocked(pagesNeeded, evict: false, excluding: key),
+                  let buf = buffer else {
+                rejected += 1
+                return false
             }
+            return writeSlotLocked(key: key, data: data, existing: existing, pagesNeeded: pagesNeeded,
+                                   protected: protected, expiresAt: expiry, buf: buf)
+        }
+        guard ensurePagesLocked(pagesNeeded, evict: true, excluding: key), let buf = buffer else {
+            rejected += 1
+            return false
+        }
+        return writeSlotLocked(key: key, data: data, existing: existing, pagesNeeded: pagesNeeded,
+                               protected: protected, expiresAt: expiry, buf: buf)
+    }
+
+    private func writeSlotLocked(key: String, data: Data, existing: Slot?, pagesNeeded: Int,
+                                 protected: Bool, expiresAt: TimeInterval, buf: MTLBuffer) -> Bool {
+        let len = data.count
+        // 同键同长：原地覆盖现有页，不分配/不搬移
+        if let ex = existing, ex.length == len {
+            writePagesLocked(buf, pages: ex.pages, data: data)
             let h = Self.fnv1a(data)
-            let back = Self.fnv1a(buf.contents().advanced(by: ex.offset), len)
+            let back = hashPagesLocked(buf, pages: ex.pages, length: len)
             guard back == h else {
                 verifyFailures += 1
                 return false
             }
+            slots[key] = Slot(pages: ex.pages, length: len, hash: h, lastUse: touchLocked(),
+                              protected: protected || ex.protected, expiresAt: expiresAt)
             writes += 1
             bytesWritten += len
             return true
         }
-        // 删除旧槽并前移其后槽位（紧凑布局）
-        var adjusted = slots
-        if let ex = existing {
-            adjusted.removeValue(forKey: key)
-            let movers = adjusted.filter { $0.value.offset > ex.offset }
-                .sorted { $0.value.offset < $1.value.offset }
-            for (k, s) in movers {
-                let ns = Slot(offset: s.offset - ex.length, length: s.length, hash: s.hash)
-                memmove(buf.contents().advanced(by: ns.offset),
-                        buf.contents().advanced(by: s.offset), s.length)
-                adjusted[k] = ns
-            }
+        // 先写新页并校验，成功后才释放旧页，避免变长/失败时破坏旧数据
+        let newPages = allocatePagesLocked(pagesNeeded)
+        guard newPages.count == pagesNeeded else {
+            freePages.append(contentsOf: newPages)
+            rejected += 1
+            return false
         }
-        slots = adjusted
-        usedBytes = baseUsed
-        let dst = buf.contents().advanced(by: baseUsed)
-        (data as NSData).getBytes(dst, length: len)
-        if storageMode == .storageModeManaged {
-            buf.didModifyRange(0..<newUsed)
-        }
-        let hash = Self.fnv1a(data)
-        let back = Self.fnv1a(dst, len)
-        guard back == hash else {
+        writePagesLocked(buf, pages: newPages, data: data)
+        let h = Self.fnv1a(data)
+        guard hashPagesLocked(buf, pages: newPages, length: len) == h else {
+            freePages.append(contentsOf: newPages)
             verifyFailures += 1
             return false
         }
-        slots[key] = Slot(offset: baseUsed, length: len, hash: hash)
-        usedBytes = newUsed
+        if let ex = existing {
+            freePages.append(contentsOf: ex.pages)
+            usedBytes = max(0, usedBytes - ex.length)
+        }
+        slots[key] = Slot(pages: newPages, length: len, hash: h, lastUse: touchLocked(),
+                          protected: protected, expiresAt: expiresAt)
+        usedBytes += len
         writes += 1
         bytesWritten += len
         return true
@@ -178,36 +334,33 @@ final class VramHotCache {
     func load(key: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        guard let s = slots[key], let buf = buffer, s.offset + s.length <= capacityBytes else {
+        guard let s = slots[key] else { return nil }
+        if s.expiresAt > 0 && s.expiresAt <= Date().timeIntervalSince1970 {
+            freeSlotLocked(s)
+            slots.removeValue(forKey: key)
+            expired += 1
             return nil
         }
-        let ptr = buf.contents().advanced(by: s.offset)
-        guard Self.fnv1a(ptr, s.length) == s.hash else {
+        guard let buf = buffer, !s.pages.isEmpty, s.pages.count * Self.pageBytes >= s.length else {
+            return nil
+        }
+        guard hashPagesLocked(buf, pages: s.pages, length: s.length) == s.hash else {
             verifyFailures += 1
             return nil
         }
         reads += 1
         bytesRead += s.length
-        return Data(bytes: ptr, count: s.length)
+        slots[key]?.lastUse = touchLocked()
+        return readPagesLocked(buf, pages: s.pages, length: s.length)
     }
 
     @discardableResult
     func remove(key: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let s = slots.removeValue(forKey: key), let buf = buffer else { return false }
-        let movers = slots.filter { $0.value.offset > s.offset }
-            .sorted { $0.value.offset < $1.value.offset }
-        for (k, m) in movers {
-            let ns = Slot(offset: m.offset - s.length, length: m.length, hash: m.hash)
-            memmove(buf.contents().advanced(by: ns.offset),
-                    buf.contents().advanced(by: m.offset), m.length)
-            slots[k] = ns
-        }
+        guard let s = slots.removeValue(forKey: key) else { return false }
+        freePages.append(contentsOf: s.pages)
         usedBytes = max(0, usedBytes - s.length)
-        if storageMode == .storageModeManaged && usedBytes > 0 {
-            buf.didModifyRange(0..<usedBytes)
-        }
         return true
     }
 
@@ -216,6 +369,9 @@ final class VramHotCache {
         defer { lock.unlock() }
         buffer = nil
         slots.removeAll()
+        freePages.removeAll()
+        nextPage = 0
+        clock = 0
         capacityBytes = 0
         usedBytes = 0
         writes = 0
@@ -224,15 +380,23 @@ final class VramHotCache {
         rejected = 0
         bytesWritten = 0
         bytesRead = 0
+        evictions = 0
+        expired = 0
+        pageAllocs = 0
+        pageReuses = 0
     }
 
     func snapshot() -> Stats {
         lock.lock()
         defer { lock.unlock() }
+        let pagesUsed = slots.values.reduce(0) { $0 + $1.pages.count }
         return Stats(capacityBytes: capacityBytes, usedBytes: usedBytes,
                      entryCount: slots.count, writes: writes, reads: reads,
                      verifyFailures: verifyFailures, rejected: rejected,
-                     bytesWritten: bytesWritten, bytesRead: bytesRead)
+                     bytesWritten: bytesWritten, bytesRead: bytesRead,
+                     evictions: evictions, expired: expired,
+                     pageAllocs: pageAllocs, pageReuses: pageReuses,
+                     pagesUsed: pagesUsed, pageCapacity: bufferPages)
     }
 }
 
@@ -278,6 +442,9 @@ final class VramAccelerator: ObservableObject {
     @Published private(set) var rejected: Int = 0
     @Published private(set) var bytesWritten: Int = 0
     @Published private(set) var bytesRead: Int = 0
+    @Published private(set) var evictions: Int = 0
+    @Published private(set) var expired: Int = 0
+    @Published private(set) var pageReuses: Int = 0
     @Published private(set) var mirrorWrites: Int = 0
     @Published private(set) var mirrorBytes: Int = 0
     @Published private(set) var lastMirrorKey: String = ""
@@ -439,7 +606,7 @@ final class VramAccelerator: ObservableObject {
     }
 
     var cacheSummary: String {
-        "显存缓存：已用 \(Self.mibText(usedBytes)) / 已分配 \(Self.mibText(capacityBytes)) / 上限 \(Self.mibText(limitBytes)) · \(entryCount) 项 · 写入 \(writes) 次 · 读取 \(reads) 次 · 校验失败 \(verifyFailures) 次 · 拒绝 \(rejected) 次"
+        "显存分页缓存：已用 \(Self.mibText(usedBytes)) / 已分配 \(Self.mibText(capacityBytes)) / 上限 \(Self.mibText(limitBytes)) · \(entryCount) 项 · 写入 \(writes) 次 · 读取 \(reads) 次 · 页复用 \(pageReuses) · LRU淘汰 \(evictions) · 过期 \(expired) · 校验失败 \(verifyFailures) 次 · 拒绝 \(rejected) 次"
     }
 
     var statusText: String {
@@ -531,6 +698,9 @@ final class VramAccelerator: ObservableObject {
         rejected = 0
         bytesWritten = 0
         bytesRead = 0
+        evictions = 0
+        expired = 0
+        pageReuses = 0
         mirrorWrites = 0
         mirrorBytes = 0
         lastMirrorKey = ""
@@ -549,6 +719,9 @@ final class VramAccelerator: ObservableObject {
         rejected = 0
         bytesWritten = 0
         bytesRead = 0
+        evictions = 0
+        expired = 0
+        pageReuses = 0
         mirrorWrites = 0
         mirrorBytes = 0
         lastMirrorKey = ""
@@ -735,6 +908,9 @@ final class VramAccelerator: ObservableObject {
         rejected = st.rejected
         bytesWritten = st.bytesWritten
         bytesRead = st.bytesRead
+        evictions = st.evictions
+        expired = st.expired
+        pageReuses = st.pageReuses
         limitBytes = lim
         accumulateTotals(writes: st.writes, reads: st.reads, bw: st.bytesWritten,
                          br: st.bytesRead, vf: st.verifyFailures, rj: st.rejected)
@@ -808,7 +984,7 @@ final class VramAccelerator: ObservableObject {
             lastMessage = "显存镜像失败：无法序列化 \(key)"
             return false
         }
-        let ok = c.put(key: key, data: data)
+        let ok = c.put(key: key, data: data, protected: true, evict: true)
         refreshStats()
         if ok {
             mirrorWrites += 1
@@ -834,10 +1010,11 @@ final class VramAccelerator: ObservableObject {
     }
 
     /// 原始字节写入显存热缓存（供显存冷日志分层使用，带 FNV-1a 校验与容量上限）。
+    /// 日志层使用 LRU 可淘汰模式：写满时回收最久未用日志页，不挤占受保护热索引。
     @discardableResult
-    func putRaw(key: String, data: Data) -> Bool {
+    func putRaw(key: String, data: Data, ttl: TimeInterval? = nil) -> Bool {
         guard enabled, let c = cache else { return false }
-        let ok = c.put(key: key, data: data)
+        let ok = c.put(key: key, data: data, protected: false, evict: true, ttl: ttl)
         refreshStats()
         return ok
     }

@@ -507,8 +507,9 @@ final class MonitorModel: ObservableObject {
             let roots = self.vramLogRoots()
             var archived = 0
             var freed = 0
+            let cap = VramLogTier.shared.adaptiveCapBytes()
             for r in roots {
-                let res = VramLogTier.shared.archiveColdLogs(in: r)
+                let res = VramLogTier.shared.archiveColdLogs(in: r, capBytes: cap)
                 archived += (res["archived"] as? Int) ?? 0
                 freed += (res["freed_bytes"] as? Int) ?? 0
             }
@@ -3913,6 +3914,31 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
     let zero = VramHotCache(device: rawDev, limitBytes: 0, maxEntryBytes: 0)
     guard zero.put(key: "x", data: Data([1])) == false,
           zero.allocatedBytes == 0 else { vfail("零上限应拒绝且不分配") }
+    // 3b) 分页页表 + 空闲页复用 + LRU 淘汰 + TTL（参考分页 KV Cache / Redis 淘汰）
+    let paged = VramHotCache(device: rawDev, limitBytes: 128 * 1024, maxEntryBytes: 96 * 1024)
+    let pbig = vramPattern(70 * 1024, 5, 11)
+    let p1 = vramPattern(40 * 1024, 3, 2)
+    let p2 = vramPattern(40 * 1024, 9, 4)
+    guard paged.put(key: "big", data: pbig, protected: true, evict: true),
+          paged.put(key: "s1", data: p1, evict: true),
+          paged.load(key: "big") == pbig, paged.load(key: "s1") == p1 else {
+        vfail("分页写入/多页读回失败")
+    }
+    guard paged.put(key: "s2", data: p2, evict: true),
+          paged.load(key: "s1") == nil, paged.load(key: "big") == pbig,
+          paged.load(key: "s2") == p2 else {
+        vfail("LRU 淘汰应回收最久未用条目并保留受保护大条目")
+    }
+    let ps = paged.snapshot()
+    guard ps.evictions == 1, ps.pageReuses >= 1, ps.usedBytes == 110 * 1024,
+          ps.pagesUsed == 28, ps.pageCapacity == 32 else { vfail("分页统计 \(ps)") }
+    guard paged.put(key: "ttl", data: Data([1, 2, 3]), evict: true, ttl: 0.05),
+          paged.load(key: "ttl") == Data([1, 2, 3]) else { vfail("TTL 未过期读取失败") }
+    usleep(80_000)
+    guard paged.load(key: "ttl") == nil, paged.snapshot().expired == 1 else { vfail("TTL 过期未失效") }
+    paged.releaseAll()
+    guard paged.used == 0, paged.allocatedBytes == 0, paged.snapshot().pagesUsed == 0,
+          paged.snapshot().evictions == 0 else { vfail("分页释放清零失败") }
     // 4) 真实热数据镜像 + 显存优先 + Metal 往返自检
     let linksObj: [String: Any] = ["links": [["key": "k1", "name": "演示"]], "hidden_count": 0]
     guard v.mirrorJSON(key: "links", object: linksObj),
@@ -4035,7 +4061,7 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
     else { vfail("重置今日累计失败") }
     let wsMiB = Int(info.recommendedWorkingSetBytes / 1048576)
     try? FileManager.default.removeItem(atPath: testWal)
-    print("SELFTEST_OK_VRAM available=1 ws_mib=\(wsMiB) cap_mib=\(cap / 1048576) base_cap_mib=4 managed=\(rawDev.hasUnifiedMemory ? 0 : 1) big_prefer=\(bigOK ? 1 : 0) metal_selftest=1 telemetry=1")
+    print("SELFTEST_OK_VRAM available=1 ws_mib=\(wsMiB) cap_mib=\(cap / 1048576) base_cap_mib=4 managed=\(rawDev.hasUnifiedMemory ? 0 : 1) big_prefer=\(bigOK ? 1 : 0) metal_selftest=1 telemetry=1 paged=1 lru=1")
     exit(0)
 }
 if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_FMT"] == "1" {

@@ -5297,22 +5297,25 @@ class TestVramAcceleration(RamUiTestBase):
                        "return min(prefer ? Self.preferMaxEntryBytes : Self.baseMaxEntryBytes, cap)",
                        "guard enabled, let c = cache else { return false }"):
             self.assertIn(needle, vp, needle)
-        # 缓冲策略与有界布局：统一内存 shared / 独立显存 managed + didModifyRange；64 KiB 步进、FNV 校验、按需懒分配
+        # 分页缓存与有界布局：统一内存 shared / 独立显存 managed + didModifyRange；4 KiB 页表、64 KiB 步进扩容、FNV 校验、无整段搬移
         for needle in ("device.hasUnifiedMemory ? .storageModeShared : .storageModeManaged",
                        "if storageMode == .storageModeManaged {",
-                       "nb.didModifyRange(0..<usedBytes)",
-                       "buf.didModifyRange(ex.offset..<(ex.offset + len))",
-                       "buf.didModifyRange(0..<newUsed)",
+                       "nb.didModifyRange(0..<oldCapacity)",
+                       "buf.didModifyRange((p * Self.pageBytes)..<(p * Self.pageBytes + chunk))",
                        "static let unitBytes = 64 * 1024",
+                       "static let pageBytes = 4 * 1024",
+                       "freePages.append(contentsOf: ex.pages)",
+                       "slots[key]?.lastUse = touchLocked()",
+                       "evictions += 1",
+                       "expired += 1",
                        "static func fnv1a(_ data: Data) -> UInt64",
                        "0xcbf29ce484222325", "0x100000001b3",
-                       "guard back == h else {\n                verifyFailures += 1\n                return false\n            }",
-                       "let movers = adjusted.filter { $0.value.offset > ex.offset }",
-                       "memmove(buf.contents().advanced(by: ns.offset),",
+                       "guard hashPagesLocked(buf, pages: newPages, length: len) == h else {",
                        "guard !key.isEmpty, len > 0, len <= maxEntryBytes, len <= limitBytes else {",
-                       "guard newUsed <= limitBytes,",
+                       "guard pagesNeeded <= maxPages else {",
                        "func releaseAll() {", "func snapshot() -> Stats"):
             self.assertIn(needle, vp, needle)
+        self.assertNotIn("memmove(buf.contents()", vp, "分页缓存禁止整段搬移")
         # 显存热缓存不写真实磁盘；仅当日累计崩溃安全 WAL 使用受控文件 API（用户要求跨崩溃/重启不丢）
         for forbidden in ("Data(contentsOf:", "write(to:", "FileHandle", "NSOpenPanel", "URL(fileURLWithPath"):
             self.assertNotIn(forbidden, vp, forbidden)
@@ -5380,6 +5383,11 @@ class TestVramAcceleration(RamUiTestBase):
                        "c.put(key: \"d\", data: pd) == false",
                        "c.put(key: \"big\", data: Data(count: 64 * 1024 + 1)) == false",
                        "zero.put(key: \"x\", data: Data([1])) == false",
+                       "let paged = VramHotCache(device: rawDev, limitBytes: 128 * 1024, maxEntryBytes: 96 * 1024)",
+                       "paged.put(key: \"big\", data: pbig, protected: true, evict: true)",
+                       "LRU 淘汰应回收最久未用条目并保留受保护大条目",
+                       "TTL 过期未失效",
+                       "paged=1 lru=1",
                        "无设备不应清除已开启偏好",
                        "String(repeating: \"a\", count: 600 * 1024)",
                        "SELFTEST_OK_VRAM available=1 ws_mib=",

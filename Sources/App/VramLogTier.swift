@@ -15,6 +15,7 @@ final class VramLogTier: ObservableObject {
     static let manifestKey = "vlog_manifest"
     static let keyPrefix = "vlog:"
     static let defaultCapBytes = 32 * 1024 * 1024
+    static let maxAdaptiveCapBytes = 128 * 1024 * 1024
     static let defaultMinAgeSec: TimeInterval = 1800
     static let protectParts: Set<String> = [
         "conversations", "sessions", "projects", "workspace", "file-history",
@@ -57,11 +58,20 @@ final class VramLogTier: ObservableObject {
         _ = accelerator.putRaw(key: Self.manifestKey, data: data)
     }
 
+    /// 显存宽裕时自适应上限：取工作集上限的 1/4，夹在 [32 MiB, 128 MiB]，
+    /// 让更多冷日志离开内存盘进入显存；不可用时回退默认 32 MiB。
+    func adaptiveCapBytes() -> Int {
+        let active = accelerator.enabled ? accelerator.activeLimitBytes : 0
+        guard active > 1024 * 1024 else { return Self.defaultCapBytes }
+        let want = min(Self.maxAdaptiveCapBytes, max(Self.defaultCapBytes, active / 4))
+        return min(want, max(Self.defaultCapBytes, active - 1024 * 1024))
+    }
+
     var summary: String {
         let arr = readManifest()
         let orig = arr.reduce(0) { $0 + (($1["orig"] as? NSNumber)?.intValue ?? 0) }
         let comp = arr.reduce(0) { $0 + (($1["comp"] as? NSNumber)?.intValue ?? 0) }
-        return "显存冷日志：已归档 \(arr.count) 个 · 释放系统内存 \(VramAccelerator.byteText(orig)) · 占显存 \(VramAccelerator.byteText(comp))（上限 \(VramAccelerator.mibText(Self.defaultCapBytes))，本次开机内可回读）"
+        return "显存冷日志：已归档 \(arr.count) 个 · 释放系统内存 \(VramAccelerator.byteText(orig)) · 占显存 \(VramAccelerator.byteText(comp))（上限 \(VramAccelerator.mibText(adaptiveCapBytes())) 随显存自适应，本次开机内可回读）"
     }
 
     /// 扫描并归档低重要性冷日志；返回归档数量、释放系统内存字节与显存占用字节。

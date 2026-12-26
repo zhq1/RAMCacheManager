@@ -1411,5 +1411,118 @@ class PartitionTests(unittest.TestCase):
             self.m.RUN = orig_run
 
 
+    def _bulk_target(self, key, app="QQ", size_kib=8, content="BULK"):
+        """构造带真实文件体积的目标（物理目录或 backing 软链由调用方选择）。"""
+        src = os.path.join(self.tmp, "src", key)
+        back = os.path.join(self.tmp, "backing", key)
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "a.bin"), "wb") as f:
+            b = content.encode("utf-8")
+            reps = (size_kib * 1024) // max(1, len(b)) + 1
+            f.write((b * reps)[:size_kib * 1024])
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(back, src)
+        return {"key": key, "src": src, "backing": back,
+                "ram": os.path.join(self.m.SHARED_MNT, "Apps", key),
+                "app": app, "name": app.lower() + "/" + key, "policy": "writeback"}
+
+    def test_p87_creation_stage_borrows_from_idle_donor_idempotent(self):
+        """P87：新建应用卷前优先借调静默卷空闲区；全借时不创建自有卷，重复调用幂等。"""
+        self._make_vol("wechat", 128)
+        t = self._bulk_target("qq_caches", "QQ", 8, "BORROW")
+        r = self.m.switch_app_volume("QQ", [t])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["borrowed"], [{"key": "qq_caches", "donor": "wechat"}])
+        self.assertEqual(r["switched"], ["qq_caches"])
+        idx = self.m.load_index()
+        self.assertNotIn("qq", idx["volumes"])
+        e = idx["targets"]["qq_caches"]
+        self.assertEqual(e["borrowed_from"], "wechat")
+        self.assertEqual(e["owner_key"], "qq")
+        self.assertIn("_borrow/QQ/qq_caches", os.readlink(t["src"]))
+        self.assertEqual(self._tree(os.readlink(t["src"]))["a.bin"][:6], "BORROW")
+        self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 8 * 1024)
+        # 重复切换：目标已在独立卷（借用卷）上，不得再空建 qq 自有卷
+        r2 = self.m.switch_app_volume("QQ", [t])
+        self.assertTrue(r2["ok"], r2)
+        self.assertNotIn("qq", self.m.load_index()["volumes"])
+        self.assertEqual(os.readlink(t["src"]), os.path.join(
+            self.m.mount_path("wechat"), "_borrow", "QQ", "qq_caches"))
+
+    def test_p88_donor_pressure_creates_compact_owner_and_returns(self):
+        """P88：donor 余量紧张时为借用方按需建紧凑自有卷并归还借用数据，0 丢数据。"""
+        self._make_vol("wechat", 128)
+        t = self._bulk_target("qq_caches", "QQ", 16, "RET")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: (
+            5.0 if os.path.realpath(mnt) == os.path.realpath(self.m.mount_path("wechat"))
+            else orig_free(mnt))
+        try:
+            rec = self.m.reconcile()
+        finally:
+            self.m.free_mib = orig_free
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(rec["returned"], ["qq_caches"])
+        idx = self.m.load_index()
+        self.assertIn("qq", idx["volumes"])
+        self.assertGreaterEqual(idx["volumes"]["qq"]["size_mib"], 64)
+        self.assertIsNone(idx["targets"]["qq_caches"]["borrowed_from"])
+        self.assertEqual(os.readlink(t["src"]),
+                         os.path.join(self.m.mount_path("qq"), "qq_caches"))
+        self.assertEqual(self._tree(os.readlink(t["src"]))["a.bin"][:3], "RET")
+        self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 16 * 1024)
+        self.assertFalse(os.path.exists(os.path.join(self.m.mount_path("wechat"), "_borrow")))
+
+    def test_p89_return_one_borrowed_keeps_sibling_targets(self):
+        """P89：同应用同一 donor 多个借用目标，归还其一不得删除其它借用目标数据。"""
+        self._make_vol("wechat", 128)
+        t1 = self._bulk_target("qq_caches", "QQ", 4, "ONE")
+        t2 = self._bulk_target("qq_logs", "QQ", 4, "TWO")
+        r = self.m.switch_app_volume("QQ", [t1, t2])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(sorted(x["key"] for x in r["borrowed"]), ["qq_caches", "qq_logs"])
+        self._make_vol("qq", 128)
+        ok = self.m.return_borrowed("qq_caches")
+        self.assertTrue(ok["ok"], ok)
+        idx = self.m.load_index()
+        self.assertIsNone(idx["targets"]["qq_caches"]["borrowed_from"])
+        self.assertEqual(idx["targets"]["qq_logs"]["borrowed_from"], "wechat")
+        self.assertTrue(os.path.exists(os.path.join(self.m.mount_path("wechat"), "_borrow", "QQ", "qq_logs", "a.bin")))
+        self.assertTrue(os.path.exists(t2["src"]))
+        self.assertEqual(self._tree(os.readlink(t2["src"]))["a.bin"][:3], "TWO")
+        self.assertEqual(os.path.getsize(os.path.join(os.readlink(t2["src"]), "a.bin")), 4 * 1024)
+        ok2 = self.m.return_borrowed("qq_logs")
+        self.assertTrue(ok2["ok"], ok2)
+        self.assertEqual(self._tree(os.readlink(t2["src"]))["a.bin"][:3], "TWO")
+        self.assertEqual(os.path.getsize(os.path.join(os.readlink(t2["src"]), "a.bin")), 4 * 1024)
+        self.assertFalse(os.path.exists(os.path.join(self.m.mount_path("wechat"), "_borrow")))
+
+    def test_p90_active_donor_not_borrowed_new_volume_created(self):
+        """P90：自身目标近期活跃的卷不得作为创建阶段 donor；仍走自有卷创建。"""
+        self._make_vol("wechat", 128)
+        active = self._bulk_target("wechat_media", "WeChat", 4, "HOT")
+        idx = self.m.load_index()
+        # 直接在 donor 上登记活跃目标，模拟近期写入（mtime=now）
+        dest = os.path.join(self.m.mount_path("wechat"), "wechat_media")
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "x.bin"), "wb") as f:
+            f.write(b"ACTIVE")
+        idx["targets"]["wechat_media"] = {
+            "src": active["src"], "dest": dest, "vol_key": "wechat", "app_key": "WeChat",
+            "name": "wechat/media", "size_mib": 0.01, "borrowed_from": None, "ts": int(time.time()),
+        }
+        idx["volumes"]["wechat"]["size_mib"] = 128
+        self.m.save_index(idx)
+        # 自产月报目录内容（另一应用）
+        t = self._bulk_target("qq_caches", "QQ", 4, "OWN")
+        r = self.m.switch_app_volume("QQ", [t])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["borrowed"], [])
+        self.assertIn("qq", self.m.load_index()["volumes"])
+        self.assertEqual(self._tree(os.readlink(t["src"]))["a.bin"][:3], "OWN")
+        self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 4 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
