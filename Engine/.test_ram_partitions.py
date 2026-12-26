@@ -27,6 +27,7 @@ class PartitionTests(unittest.TestCase):
         self.fail_first = [0]
         self.orig_run = self.m.RUN
         self.m.RUN = self._run
+        self.m._RESIZE_FAIL_AT = {}
         self.m.PART_ROOT = os.path.join(self.tmp, "Partitions")
         self.m.RAM_HOME = self.tmp
         self.m.BACK_ROOT = os.path.join(self.tmp, "backing")
@@ -974,6 +975,116 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
         finally:
             self.m.detach_volume = orig_detach
+
+    def test_p67_resize_cleans_stale_tmp_dir(self):
+        """P67：残留 __resize 临时副本目录不阻塞后续扩容。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        tmp_dir = self.m.mount_path("qq__resize")
+        os.makedirs(os.path.join(tmp_dir, "qq_caches"), exist_ok=True)
+        with open(os.path.join(tmp_dir, "qq_caches", "a.txt"), "w") as f:
+            f.write("STALE")
+        orig_create = self.m.create_volume
+        orig_detach = self.m.detach_volume
+        seen = []
+        self.m.create_volume = lambda key, size, idx=None: (
+            seen.append(key) or orig_create(key, size, idx))
+
+        def fake_detach(key, idx=None, force=False):
+            # 真实卸载后原挂载点为空目录；桩环境需模拟该行为
+            if key == "qq":
+                mnt = self.m.mount_path("qq")
+                shutil.rmtree(mnt, ignore_errors=True)
+                os.makedirs(mnt, exist_ok=True)
+                return {"ok": True}
+            return orig_detach(key, idx, force)
+
+        self.m.detach_volume = fake_detach
+        try:
+            r = self.m.resize_volume("qq", 128)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(seen, ["qq__resize"])
+            self.assertFalse(os.path.exists(tmp_dir))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+                             {"a.txt": "SAFE"})
+        finally:
+            self.m.create_volume = orig_create
+            self.m.detach_volume = orig_detach
+
+    def test_p68_resize_failure_removes_tmp_dir(self):
+        """P68：resize 卸载旧卷失败时同步清理临时副本目录，避免永久阻塞扩容。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        orig_detach = self.m.detach_volume
+        self.m.detach_volume = lambda key, idx=None, force=False: (
+            {"ok": False, "error": "Resource busy"} if key == "qq" and force
+            else orig_detach(key, idx, force))
+        try:
+            r = self.m.resize_volume("qq", 128)
+            self.assertFalse(r["ok"])
+            self.assertFalse(os.path.exists(self.m.mount_path("qq__resize")))
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+                             {"a.txt": "SAFE"})
+        finally:
+            self.m.detach_volume = orig_detach
+
+    def test_p69_resize_cleans_leaked_mounted_tmp_volume(self):
+        """P69：扩容失败遗留的已挂载 __resize 临时卷可被安全回收并继续扩容。"""
+        t = self._backing_target("qq_caches", "SAFE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        leaked = self._make_vol("qq__resize", 128)
+        leaked_mnt = leaked["mount"]
+        with open(os.path.join(leaked_mnt, "leaked.txt"), "w") as f:
+            f.write("STALE")
+        idx = self.m.load_index()
+        idx["volumes"].pop("qq__resize", None)
+        self.m.save_index(idx)
+
+        orig_detach = self.m.detach_volume
+
+        def fake_detach(key, idx=None, force=False):
+            if key == "qq":
+                mnt = self.m.mount_path("qq")
+                shutil.rmtree(mnt, ignore_errors=True)
+                os.makedirs(mnt, exist_ok=True)
+                return {"ok": True}
+            return orig_detach(key, idx, force)
+
+        self.m.detach_volume = fake_detach
+        try:
+            r = self.m.resize_volume("qq", 128)
+            self.assertTrue(r["ok"], r)
+            self.assertFalse(os.path.exists(leaked_mnt))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+                             {"a.txt": "SAFE"})
+        finally:
+            self.m.detach_volume = orig_detach
+
+    def test_p70_scale_cooldown_after_busy_detach(self):
+        """P70：卷忙扩容失败后冷却，避免每周期反复建删临时卷浪费真实内存。"""
+        self._make_vol("qq", 64)
+        orig_free = self.m.free_mib
+        orig_resize = self.m.resize_volume
+        calls = []
+        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.resize_volume = lambda key, size, idx=None: (
+            calls.append((key, size)) or {"ok": False, "error": "Resource busy"})
+        try:
+            self.assertEqual(self.m.auto_scale_volumes()["events"], [])
+            self.assertEqual(self.m.auto_scale_volumes()["events"], [])
+            self.assertEqual(calls, [("qq", 128)])
+            self.m._RESIZE_FAIL_AT.clear()
+            self.m.resize_volume = lambda key, size, idx=None: (
+                calls.append((key, size)) or orig_resize(key, size, idx))
+            r = self.m.auto_scale_volumes()
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 128}])
+            self.assertEqual(calls[-1], ("qq", 128))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+        finally:
+            self.m.free_mib = orig_free
+            self.m.resize_volume = orig_resize
 
 
 if __name__ == "__main__":

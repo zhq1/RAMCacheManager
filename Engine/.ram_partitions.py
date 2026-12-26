@@ -395,6 +395,35 @@ def allocate_plan(items, volumes, reserve_mib=16):
     return out
 
 
+def _cleanup_resize_tmp(mnt):
+    """清理 __resize 临时卷与目录残留（仅位于 part_root 下、未登记索引的临时副本）。"""
+    try:
+        root = os.path.realpath(part_root())
+        target = os.path.realpath(mnt)
+        if not (target != root and target.startswith(root + os.sep)
+                and os.path.basename(target).endswith("__resize")):
+            return False
+        if is_mounted(mnt):
+            rc, out, _ = _run(["/sbin/mount"], timeout=5)
+            dev = ""
+            if rc == 0:
+                for line in (out or "").splitlines():
+                    parts = line.split(" on ", 1)
+                    if len(parts) == 2 and os.path.realpath(parts[1]) == target:
+                        dev = parts[0]
+                        break
+            _run(["/sbin/umount", mnt], timeout=15)
+            if dev:
+                _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
+        if is_mounted(mnt):
+            return False
+        if os.path.isdir(mnt):
+            shutil.rmtree(mnt)
+        return True
+    except OSError:
+        return False
+
+
 def resize_volume(key, new_size_mib, idx=None):
     """独立卷在线扩容：新建大卷 → 全量迁移 → 切软链 → 卸载旧卷 → 归还原 key。"""
     idx = idx if idx is not None else load_index()
@@ -402,6 +431,7 @@ def resize_volume(key, new_size_mib, idx=None):
     if not old or old.get("status") != "active" or not is_mounted(old["mount"]):
         return {"ok": False, "error": "volume not active", "key": key}
     tmp_key = safe_key(key) + "__resize"
+    _cleanup_resize_tmp(mount_path(tmp_key))
     r = create_volume(tmp_key, new_size_mib, idx)
     if not r.get("ok"):
         return r
@@ -415,9 +445,11 @@ def resize_volume(key, new_size_mib, idx=None):
     # 卸载旧卷并让新卷接管原挂载点：已有软链无需改写，原路径即指向新容量
     d = detach_volume(key, idx, force=True)
     if not d.get("ok"):
+        _run(["/sbin/umount", new_mnt], timeout=15)
         _run(["/usr/bin/hdiutil", "detach", new["dev"]], timeout=20)
         idx["volumes"].pop(tmp_key, None)
         save_index(idx)
+        _cleanup_resize_tmp(new_mnt)
         return {"ok": False, "error": "old detach failed: %s" % d.get("error")}
     _run(["/sbin/umount", new_mnt], timeout=15)
     try:
@@ -1008,13 +1040,20 @@ def sync_finder_root(idx=None, targets=None, include_identities=True):
             "entries": sorted(entries), "removed": removed}
 
 
+_RESIZE_FAIL_AT = {}
+_RESIZE_COOLDOWN_SEC = 300
+
+
 def auto_scale_volumes(idx=None):
     """周期自扩容与低负载缩容：仅依据本卷使用率，不依赖其它程序退出。"""
     idx = idx if idx is not None else load_index()
     events = []
+    now = time.time()
     for key, rec in list(idx["volumes"].items()):
         if rec.get("status") != "active" or rec.get("kind") == "shared" or not is_mounted(rec["mount"]):
             continue
+        if now - _RESIZE_FAIL_AT.get(key, 0) < _RESIZE_COOLDOWN_SEC:
+            continue  # 卷忙导致 detach 失败时冷却，避免每周期反复建/删临时卷
         size = int(rec["size_mib"])
         free = free_mib(rec["mount"])
         used = max(0.0, size - free)
@@ -1022,7 +1061,10 @@ def auto_scale_volumes(idx=None):
             nxt = min(MAX_VOL_MIB, size + TIER_STEP_MIB)
             r = resize_volume(key, nxt, idx)
             if r.get("ok"):
+                _RESIZE_FAIL_AT.pop(key, None)
                 events.append({"key": key, "action": "grow", "from": size, "to": nxt})
+            else:
+                _RESIZE_FAIL_AT[key] = now
             continue
         if size >= MIN_VOL_MIB * 2 and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO:
             target = max(MIN_VOL_MIB, int((used + SHRINK_HEADROOM_MIB + TIER_STEP_MIB - 1)
@@ -1030,7 +1072,10 @@ def auto_scale_volumes(idx=None):
             if target < size:
                 r = resize_volume(key, target, idx)
                 if r.get("ok"):
+                    _RESIZE_FAIL_AT.pop(key, None)
                     events.append({"key": key, "action": "shrink", "from": size, "to": target})
+                else:
+                    _RESIZE_FAIL_AT[key] = now
     if events:
         sync_finder_root(idx)
     return {"ok": True, "events": events}
