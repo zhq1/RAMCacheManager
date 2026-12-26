@@ -8,6 +8,7 @@
 卷挂载点：$RAM_HOME/Partitions/<safe_key>，避免 /Volumes 目录 root 权限问题。
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -529,6 +530,7 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True):
 
 
 def policies(idx=None):
+    """所有托管应用均拥有独立卷策略；未显式配置者按默认 64 MiB 起步并自动扩缩。"""
     idx = idx if idx is not None else load_index()
     custom = idx.get("app_policies") or {}
     out = {}
@@ -536,7 +538,87 @@ def policies(idx=None):
         p = dict(base)
         p.update(custom.get(app) or {})
         out[app] = p
+    for t in _app_targets():
+        app = t.get("app") or ""
+        if app and app not in out and not t.get("volatile_volume"):
+            p = {"vol_key": safe_key(app).lower(), "size_mib": 64}
+            p.update(custom.get(app) or {})
+            out[app] = p
     return out
+
+
+def heal_missing_volumes(idx=None):
+    """重启自愈：索引标记为 active 但重启后未挂载的卷按原 key/容量重建，软链原路径不变。"""
+    idx = idx if idx is not None else load_index()
+    healed = []
+    failed = []
+    for key, rec in list(idx["volumes"].items()):
+        if rec.get("status") != "active" or is_mounted(rec["mount"]):
+            continue
+        r = create_volume(key, int(rec.get("size_mib") or 64), idx)
+        if r.get("ok"):
+            idx["volumes"][key]["app"] = rec.get("app") or key
+            # 重建卷内目标目录，恢复原有软链；writeback 目标从 backing 回灌
+            for tkey, e in idx["targets"].items():
+                if e.get("vol_key") != key:
+                    continue
+                dest = e.get("dest") or ""
+                if not dest.startswith(rec["mount"].rstrip("/") + "/"):
+                    continue
+                os.makedirs(dest, exist_ok=True)
+                back = e.get("backing") or os.path.join(BACK_ROOT, tkey)
+                if os.path.isdir(back) and not os.listdir(dest):
+                    for entry in os.listdir(back):
+                        _merge_move(os.path.join(back, entry), os.path.join(dest, entry))
+            save_index(idx)
+            healed.append(key)
+        else:
+            failed.append({"key": key, "error": r.get("error")})
+    if healed:
+        sync_finder_root(idx)
+    fixed = ensure_target_dirs(idx)["fixed"]
+    return {"ok": not failed, "healed": healed, "failed": failed, "fixed_links": fixed}
+
+
+def reclaim_idle_volume(key, idx=None, flush=None):
+    """空闲彻底释放真实内存：低使用率卷的目标落回 backing 并卸载整卷。
+
+    仅由调用方在「应用已退出 + 连续低负载」后触发；下次该应用运行并退出时自动扩回。
+    """
+    idx = idx if idx is not None else load_index()
+    rec = idx["volumes"].get(key)
+    if not rec or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+        return {"ok": False, "error": "volume not active", "key": key}
+    size = float(rec["size_mib"])
+    used = max(0.0, size - free_mib(rec["mount"]))
+    if used / max(1.0, size) >= 0.05:
+        return {"ok": False, "error": "volume not idle", "used_mib": round(used, 2)}
+    moved = []
+    for tkey, e in list(idx["targets"].items()):
+        if e.get("vol_key") != key:
+            continue
+        src = e.get("src") or ""
+        dest = e.get("dest") or ""
+        back = e.get("backing") or os.path.join(BACK_ROOT, tkey)
+        if not os.path.islink(src) or os.path.realpath(src) != os.path.realpath(dest):
+            return {"ok": False, "error": "target link mismatch", "key": tkey}
+        if not os.path.isdir(dest):
+            return {"ok": False, "error": "volume target missing", "key": tkey}
+        if flush and not flush(tkey):
+            return {"ok": False, "error": "flush failed", "key": tkey}
+        os.makedirs(back, exist_ok=True)
+        for entry in os.listdir(dest):
+            _merge_move(os.path.join(dest, entry), os.path.join(back, entry))
+        _relink(src, back)
+        e.update({"dest": back, "vol_key": "", "borrowed_from": None,
+                  "size_mib": round(_tree_mib(back), 2), "ts": int(time.time())})
+        moved.append(tkey)
+    d = detach_volume(key, idx, force=True)
+    if not d.get("ok"):
+        return {"ok": False, "error": "detach failed: %s" % d.get("error")}
+    save_index(idx)
+    sync_finder_root(idx)
+    return {"ok": True, "key": key, "reclaimed_mib": int(size), "targets": moved}
 
 
 def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=False):
@@ -577,6 +659,14 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
                     save_index(idx)
                 already.append(tkey)
                 results.append({"key": tkey, "status": "already", "vol_key": vol_key})
+                continue
+            # 已在其它有效独立卷上：保持现状，不强制归并到应用默认卷
+            cur_vol = e.get("vol_key")
+            cur_rec = idx["volumes"].get(cur_vol or "")
+            if cur_vol and cur_vol != vol_key and cur_rec and cur_rec.get("status") == "active" \
+                    and is_mounted(cur_rec["mount"]) and os.path.isdir(rp):
+                already.append(tkey)
+                results.append({"key": tkey, "status": "already_other_volume", "vol_key": cur_vol})
                 continue
             if e.get("borrowed_from"):
                 ret = return_borrowed(tkey, idx)
@@ -634,8 +724,11 @@ def status(idx=None):
     vols = {}
     for k, v in idx["volumes"].items():
         mnt = v["mount"]
-        vols[k] = {"size_mib": v["size_mib"], "mounted": is_mounted(mnt),
-                   "free_mib": round(free_mib(mnt), 2), "used_mib": round(v["size_mib"] - free_mib(mnt), 2),
+        mounted = is_mounted(mnt)
+        free = round(free_mib(mnt), 2) if mounted else 0.0
+        used = round(max(0.0, float(v["size_mib"]) - free), 2) if mounted else 0.0
+        vols[k] = {"size_mib": v["size_mib"], "mounted": mounted,
+                   "free_mib": free, "used_mib": used,
                    "app": v.get("app") or "", "device": v.get("dev") or "",
                    "targets": [tk for tk, e in idx["targets"].items() if e.get("vol_key") == k]}
     borrowed = [k for k, t in idx["targets"].items() if t.get("borrowed_from")]
@@ -672,6 +765,101 @@ def app_status(targets=None, idx=None, running=None):
 _APP_TARGETS_CACHE = (0.0, [])
 
 
+# 通用路径发现规则：每个软件独立声明「可能安装位置 + 多实例目录」，0/1/N 个自动枚举
+APP_DISCOVERY_RULES = (
+    ("WeChat", "wechat", "微信",
+     ("Library/Containers/com.tencent.xinWeChat*/Data/Documents/xwechat_files/wxid_*",
+      "Documents/xwechat_files/wxid_*"), "dir"),
+    ("QQ", "qq", "QQ",
+     ("Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_*",), "dir"),
+    ("Chrome", "chrome", "Chrome", (), "chrome_profiles"),
+    ("Safari", "safari", "Safari",
+     ("Library/Containers/com.apple.Safari/Data/Library/Caches",), "dir"),
+    ("WorkBuddy", "workbuddy", "WorkBuddy",
+     ("Library/Caches/com.tencent.workbuddy.mac*",), "dir"),
+    ("CleanUp", "cleanup", "CleanUp",
+     ("Library/Application Support/CleanUp*",), "dir"),
+    ("Dev", "dev", "开发缓存",
+     (".npm", ".cargo", "Library/Caches/Homebrew", "Library/pnpm"), "dir"),
+)
+
+
+def discover_identities(home=None):
+    """跨机通用路径与实例发现：调用通用识别引擎，不绑定本机、不硬编码应用清单。"""
+    if home is None and os.environ.get("WB_RAM_PARTITIONS_FAKE") == "1":
+        return []
+    home = home or os.path.expanduser("~")
+    try:
+        import importlib.util
+        p = os.path.join(HERE, ".ram_discover.py")
+        sp = importlib.util.spec_from_file_location("wb_ram_discover_generic", p)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        out = []
+        managed = set()
+        try:
+            managed.update(idx.get("app_policies") or {})
+            for e in idx.get("targets", {}).values():
+                if e.get("app_key"):
+                    managed.add(e["app_key"])
+        except Exception:
+            pass
+        for a in mod.discover_apps(home):
+            if not a["app"] or a["app"] == "(null)":
+                continue
+            # 通用显著性过滤：缓存 ≥1MiB、存在可识别身份、或已被本程序纳管
+            if not (a.get("cache_mib", 0) >= 1.0 or a["identities"]
+                    or a["app"] in managed):
+                continue
+            ident_list = a["identities"] or (
+                [{"id": a["instances"][0]["id"], "name": a["app"],
+                  "path": a["instances"][0]["path"], "kind": "instance"}]
+                if a["instances"] else [])
+            for ident in ident_list:
+                out.append({"app": a["app"], "kind": ident.get("kind") or "instance",
+                            "id": ident["id"], "name": ident.get("name") or (a["app"] + " · " + ident["id"]),
+                            "path": ident["path"],
+                            "vol_key": safe_key(a["app"]).lower() + "_" + safe_key(ident["id"]).lower()})
+        uniq, seen = [], set()
+        for x in out:
+            k = (x["app"], x["id"])
+            if k not in seen:
+                seen.add(k)
+                uniq.append(x)
+        return uniq
+    except Exception:
+        pass
+    # 引擎不可用时的规则兜底
+    out = []
+    for app, kind, display, patterns, mode in APP_DISCOVERY_RULES:
+        seen = set()
+        if mode == "chrome_profiles":
+            local_state = os.path.join(home, "Library/Application Support/Google/Chrome/Local State")
+            try:
+                with open(local_state, encoding="utf-8") as f:
+                    info = (json.load(f).get("profile") or {}).get("info_cache") or {}
+                for prof in sorted(info):
+                    out.append({"app": app, "kind": kind, "id": prof,
+                                "name": display + " · " + str((info.get(prof) or {}).get("name") or prof),
+                                "path": os.path.join(home, "Library/Application Support/Google/Chrome", prof),
+                                "vol_key": kind + "_" + safe_key(prof).lower()})
+            except (OSError, ValueError):
+                pass
+            continue
+        for pat in patterns:
+            for p in sorted(glob.glob(os.path.join(home, pat))):
+                if not os.path.isdir(p):
+                    continue
+                ident = os.path.basename(p)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                out.append({"app": app, "kind": kind, "id": ident,
+                            "name": display + " · " + ident, "path": p,
+                            "vol_key": kind + "_" + safe_key(ident).lower()})
+    return out
+
+
 def _app_targets():
     p = os.path.join(HERE, ".ram_apps.py")
     try:
@@ -703,7 +891,7 @@ def _set_symlink(path, target):
     return True
 
 
-def sync_finder_root(idx=None, targets=None):
+def sync_finder_root(idx=None, targets=None, include_identities=True):
     """统一逻辑视图：Finder 只暴露程序级入口；物理分块与跳转对用户完全透明。
 
     程序打开固定路径，无需知道底层由几块 ram:// 小卷组成；
@@ -757,6 +945,35 @@ def sync_finder_root(idx=None, targets=None):
         name = DISPLAY_LABELS.get(app, app)
         _set_symlink(os.path.join(root, name), app_dir)
         entries.append(name)
+        managed_names.add(name)
+    # 跨机发现的微信/QQ/Chrome 多身份逐一入口；无该程序则不产生任何入口
+    identity_by_app = {}
+    if include_identities:
+        for ident in discover_identities():
+            identity_by_app.setdefault(ident["app"], []).append(ident)
+    for app, items in sorted(identity_by_app.items() if include_identities else []):
+        app_dir = os.path.join(logical, safe_key(app))
+        os.makedirs(app_dir, exist_ok=True)
+        want = set()
+        for it in items:
+            label = safe_key(it["id"])
+            want.add(label)
+            target = it["path"]
+            ramdisk = os.path.join(target, ".wx_ramdisk")
+            if os.path.isdir(ramdisk):
+                target = ramdisk
+            if os.path.isdir(target):
+                _set_symlink(os.path.join(app_dir, label), target)
+        for name in os.listdir(app_dir):
+            if name in want:
+                continue
+            p = os.path.join(app_dir, name)
+            if os.path.islink(p):
+                os.unlink(p)
+        name = DISPLAY_LABELS.get(app, app)
+        _set_symlink(os.path.join(root, name), app_dir)
+        if name not in entries:
+            entries.append(name)
         managed_names.add(name)
     removed = []
     stale_roots = (logical, part_root(), shared, os.path.join(RAM_HOME, "WBVolatileLogs"))
@@ -841,6 +1058,27 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB):
     return {"ok": True, "borrowed": moved, "returned": ret.get("returned") or []}
 
 
+def ensure_target_dirs(idx=None):
+    """卷已挂载但卷内目标目录丢失（重启后空卷）时补建，防止托管软链悬空。"""
+    idx = idx if idx is not None else load_index()
+    fixed = []
+    for tkey, e in idx["targets"].items():
+        dest = e.get("dest") or ""
+        src = e.get("src") or ""
+        rec = idx["volumes"].get(e.get("vol_key") or "")
+        if not (rec and rec.get("status") == "active" and is_mounted(rec["mount"])):
+            continue
+        if not dest.startswith(rec["mount"].rstrip("/") + "/"):
+            continue
+        if os.path.islink(src) and not os.path.exists(src):
+            os.makedirs(dest, exist_ok=True)
+            fixed.append(tkey)
+    if fixed:
+        save_index(idx)
+        sync_finder_root(idx)
+    return {"ok": True, "fixed": fixed}
+
+
 def main():
     p = argparse.ArgumentParser(description="每程序独立内存盘分区与借用调度")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -859,8 +1097,11 @@ def main():
     sub.add_parser("status")
     sub.add_parser("policies")
     sub.add_parser("finder")
+    sub.add_parser("heal")
     sub.add_parser("scale")
     sub.add_parser("balance")
+    rc = sub.add_parser("reclaim")
+    rc.add_argument("--key", required=True)
     sw = sub.add_parser("switch")
     sw.add_argument("--app", required=True)
     a = p.parse_args()
@@ -869,6 +1110,10 @@ def main():
         res = {"ok": True, "policies": policies(idx)}
     elif a.cmd == "finder":
         res = sync_finder_root(idx)
+    elif a.cmd == "heal":
+        res = heal_missing_volumes(idx)
+    elif a.cmd == "reclaim":
+        res = reclaim_idle_volume(a.key, idx)
     elif a.cmd == "scale":
         res = auto_scale_volumes(idx)
     elif a.cmd == "balance":

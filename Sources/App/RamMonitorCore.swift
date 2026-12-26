@@ -91,6 +91,7 @@ struct PartitionStatus {
     var usedMiB: Double = 0
     var freeMiB: Double = 0
     var borrowedCount: Int = 0
+    var identityCount: Int = 0
     var finderRoot: String = ""
     var logicalRoot: String = ""
     var autoCrossVolume: Bool = false
@@ -1917,6 +1918,7 @@ extension MonitorModel {
                     usedMiB: (obj["used_mib"] as? NSNumber)?.doubleValue ?? 0,
                     freeMiB: (obj["free_mib"] as? NSNumber)?.doubleValue ?? 0,
                     borrowedCount: (obj["borrowed_count"] as? NSNumber)?.intValue ?? 0,
+                    identityCount: (obj["identities"] as? [[String: Any]])?.count ?? 0,
                     finderRoot: (obj["finder_root"] as? String) ?? "",
                     logicalRoot: (obj["logical_root"] as? String) ?? "",
                     autoCrossVolume: ((obj["auto"] as? [String: Any])?["cross_volume_balance"] as? Bool) ?? false)
@@ -3128,7 +3130,7 @@ struct WidgetView: View {
         let p = cache.partitions
         let appState = Dictionary(uniqueKeysWithValues: p.apps.map { ($0.id, $0) })
         return SectionCard(title: "内存盘 · 程序卷",
-                           subtitle: "\(p.logical.count) 程序 · \(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))",
+                           subtitle: "\(p.logical.count) 程序 · \(p.identityCount) 身份 · \(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))",
                            icon: "square.stack.3d.up.fill", tint: cPurple) {
             if p.logical.isEmpty {
                 Text("内存盘尚未就绪")

@@ -174,8 +174,22 @@ def roots(include_wechat=None):
         include_wechat = os.environ.get("WB_SOCIAL_DISABLE_WECHAT", "0") != "1"
     out = []
     if include_wechat:
-        for wid in ("yo", "tang", "yoxiao", "zhq"):
-            base = os.path.join(HOME, "Library/Containers", "com.tencent.xinWeChat." + wid, "Data")
+        wids = set(("yo", "tang", "yoxiao", "zhq"))
+        # 跨机动态发现：任意数量/任意容器后缀的微信，0 个时不额外生成
+        try:
+            for name in os.listdir(os.path.join(HOME, "Library/Containers")):
+                if name == "com.tencent.xinWeChat":
+                    wids.add("default")
+                elif name.startswith("com.tencent.xinWeChat."):
+                    suffix = name[len("com.tencent.xinWeChat."):]
+                    if not any(k in suffix for k in ("Extension", "Share", "Helper", "Widget", "Action", "Service")):
+                        wids.add(suffix)
+        except OSError:
+            pass
+        for wid in sorted(wids):
+            bundle = ("com.tencent.xinWeChat" if wid == "default"
+                      else "com.tencent.xinWeChat." + wid)
+            base = os.path.join(HOME, "Library/Containers", bundle, "Data")
             out.append({
                 "key": "wechat-" + wid,
                 "app": "WeChat",

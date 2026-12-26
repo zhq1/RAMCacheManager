@@ -3053,6 +3053,7 @@ def partitions_data():
     return {"ok": True, "volumes": vols, "apps": app_state, "targets": target_list,
             "policies": pol, "finder_root": pm.FINDER_ROOT, "logical_root": pm.LOGICAL_ROOT,
             "logical": logical_views(pm, apps, idx),
+            "identities": pm.discover_identities(),
             "auto": {"grow_step_mib": pm.TIER_STEP_MIB, "reserve_mib": pm.FREE_RESERVE_MIB,
                      "shrink_ratio": pm.SHRINK_THRESHOLD_RATIO,
                      "shrink_headroom_mib": pm.SHRINK_HEADROOM_MIB,

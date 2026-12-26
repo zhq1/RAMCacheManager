@@ -2122,10 +2122,42 @@ def partition_tick():
     idx = pm.load_index()
     if not idx["volumes"] and not idx["targets"]:
         return {"ok": True, "idle": True}
+    healed = pm.heal_missing_volumes(idx)
+    pm.ensure_target_dirs(idx)
     scale = pm.auto_scale_volumes(idx)
     bal = pm.auto_balance(idx)
     pm.sync_finder_root(idx)
     res = pm.reconcile(idx)
+    # 应用退出 + 连续 3 轮(90s)使用 <5% → 目标落回 backing 并卸载整卷，彻底释放真实内存
+    pol = pm.policies(idx)
+    reclaimed = []
+    for key, rec in list(idx["volumes"].items()):
+        if rec.get("status") != "active" or not pm.is_mounted(rec["mount"]):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            continue
+        app = rec.get("app") or key
+        if app not in pol or app in ("System", "Dev"):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            continue
+        size = float(rec["size_mib"])
+        ratio = max(0.0, size - pm.free_mib(rec["mount"])) / max(1.0, size)
+        active = [tk for tk, e in idx["targets"].items()
+                  if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
+        if not active or ratio >= 0.05 or app_running(app):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            continue
+        rounds = _RECLAIM_IDLE_ROUNDS.get(key, 0) + 1
+        _RECLAIM_IDLE_ROUNDS[key] = rounds
+        if rounds < 3:
+            continue
+        def _flush(tkey, active_keys=active):
+            t = next((x for x in TARGETS if x["key"] == tkey), None)
+            return True if not t or t.get("policy") != "writeback" else flush_target(t, force=True)
+        r = pm.reclaim_idle_volume(key, idx, flush=_flush)
+        if r.get("ok"):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _RECLAIM_WAIT_RUNNING.add(app)
+            reclaimed.append(key)
     released = []
     for key, rec in list(idx["volumes"].items()):
         if rec.get("status") != "active":
@@ -2142,17 +2174,21 @@ def partition_tick():
             continue
         if pm.detach_volume(key, idx, force=True).get("ok"):
             released.append(key)
-    if released or res.get("returned") or scale.get("events") or bal.get("borrowed"):
-        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s"
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed:
+        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s"
             % (",".join(res.get("returned") or []), ",".join(released),
                json.dumps(scale.get("events") or [], ensure_ascii=False),
-               json.dumps(bal.get("borrowed") or [], ensure_ascii=False)))
+               json.dumps(bal.get("borrowed") or [], ensure_ascii=False),
+               ",".join(healed.get("healed") or []), ",".join(reclaimed)))
     return {"ok": True, "returned": res.get("returned") or [], "released": released,
-            "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or []}
+            "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or [],
+            "healed": healed.get("healed") or [], "reclaimed": reclaimed}
 
 
 _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
+_RECLAIM_IDLE_ROUNDS = {}
+_RECLAIM_WAIT_RUNNING = set()
 
 
 def _partition_needs_switch(app, tgs, idx, pm):
@@ -2187,7 +2223,11 @@ def partition_switch_tick(now=None):
         prev = _PARTITION_SWITCH_PREV.get(app)
         _PARTITION_SWITCH_PREV[app] = running
         if running:
+            _RECLAIM_WAIT_RUNNING.discard(app)
             out["skipped"].append({"app": app, "reason": "running"})
+            continue
+        if app in _RECLAIM_WAIT_RUNNING:
+            out["skipped"].append({"app": app, "reason": "reclaimed_idle"})
             continue
         # 独立可变日志卷（如 ~/.workbuddy/logs）已自带隔离容量与轮转，不参与程序卷切换
         tgs = [t for t in TARGETS if t.get("app") == app and not t.get("volatile_volume")]

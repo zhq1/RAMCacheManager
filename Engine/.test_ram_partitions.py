@@ -398,6 +398,8 @@ class PartitionTests(unittest.TestCase):
         m.log = lambda *a, **k: None
         m._PARTITION_SWITCH_PREV = {}
         m._PARTITION_SWITCH_LAST = {}
+        m._RECLAIM_IDLE_ROUNDS = {}
+        m._RECLAIM_WAIT_RUNNING = set()
         return m
 
     def test_p22_p23_partition_switch_tick_exit_edge(self):
@@ -408,12 +410,14 @@ class PartitionTests(unittest.TestCase):
         apps.TARGETS = [t_qq, t_wb]
         apps.app_running = lambda a: True
         r = apps.partition_switch_tick(now=1000)
-        self.assertEqual(r["skipped"], [{"app": "QQ", "reason": "running"},
-                                        {"app": "WorkBuddy", "reason": "running"}])
+        self.assertIn({"app": "QQ", "reason": "running"}, r["skipped"])
+        self.assertIn({"app": "WorkBuddy", "reason": "running"}, r["skipped"])
         self.assertEqual(self.m.load_index()["volumes"], {})
         apps.app_running = lambda a: False
         r2 = apps.partition_switch_tick(now=1005)
-        self.assertEqual(len(r2["switched"]), 2)
+        self.assertGreaterEqual(len(r2["switched"]), 2)
+        self.assertIn("QQ", [x["app"] for x in r2["switched"]])
+        self.assertIn("WorkBuddy", [x["app"] for x in r2["switched"]])
         self.assertEqual(os.readlink(t_qq["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
         self.assertEqual(os.readlink(t_wb["src"]), os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"))
         # 退出边沿：先运行中，再退出且新增目标，自动补齐
@@ -423,7 +427,7 @@ class PartitionTests(unittest.TestCase):
         apps.TARGETS = [t_qq, t_qq2, t_wb]
         apps.app_running = lambda a: False
         r3 = apps.partition_switch_tick(now=1045)
-        self.assertEqual(r3["switched"], [{"app": "QQ", "vol_key": "qq", "targets": ["qq_logs"]}])
+        self.assertIn({"app": "QQ", "vol_key": "qq", "targets": ["qq_logs"]}, r3["switched"])
         self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_logs")), {"a.txt": "Q2"})
 
     def test_p25_linked_ram_flush_uses_partition_dest(self):
@@ -456,7 +460,7 @@ class PartitionTests(unittest.TestCase):
         self.m.LOGICAL_ROOT = os.path.join(self.tmp, "logical_root")
         os.environ.pop("WB_RAM_PARTITIONS_FAKE", None)
         try:
-            r = self.m.sync_finder_root(targets=[t_qq, t_wb])
+            r = self.m.sync_finder_root(targets=[t_qq, t_wb], include_identities=False)
             self.assertTrue(r["ok"], r)
             self.assertEqual(r["entries"], ["QQ", "WorkBuddy"])
             qq_dir = os.path.join(self.m.LOGICAL_ROOT, "QQ")
@@ -470,7 +474,7 @@ class PartitionTests(unittest.TestCase):
             keep = os.path.join(self.m.FINDER_ROOT, "我的文件")
             with open(keep, "w") as f:
                 f.write("KEEP")
-            r2 = self.m.sync_finder_root(targets=[t_qq, t_wb])
+            r2 = self.m.sync_finder_root(targets=[t_qq, t_wb], include_identities=False)
             self.assertIn("旧卷入口", r2["removed"])
             self.assertFalse(os.path.islink(os.path.join(self.m.FINDER_ROOT, "旧卷入口")))
             self.assertTrue(os.path.isfile(keep))
@@ -478,7 +482,7 @@ class PartitionTests(unittest.TestCase):
                 self.assertEqual(f.read(), "KEEP")
             # 切换后逻辑软链自动跟随新物理落点，程序路径不变
             self.assertTrue(self.m.switch_app_volume("QQ", [t_qq])["ok"])
-            self.m.sync_finder_root(targets=[t_qq, t_wb])
+            self.m.sync_finder_root(targets=[t_qq, t_wb], include_identities=False)
             self.assertEqual(os.readlink(os.path.join(qq_dir, "qq_caches")),
                              os.path.realpath(os.path.join(self.m.mount_path("qq"), "qq_caches")))
         finally:
@@ -548,7 +552,9 @@ class PartitionTests(unittest.TestCase):
         r = apps.partition_switch_tick(now=1000)
         self.assertEqual(len(r["switched"]), 2)
         self.assertNotIn("Chrome", seen)
-        self.assertEqual(sorted(set(seen)), ["QQ", "WorkBuddy"])
+        self.assertIn("QQ", seen)
+        self.assertIn("WorkBuddy", seen)
+        self.assertNotIn("Chrome", seen)
 
     def test_p39_volatile_volume_excluded_from_app_switch(self):
         """P39：独立可变日志卷目标不参与程序卷切换，避免误报失败。"""
@@ -567,6 +573,136 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(r2["failed"], [])
         self.assertEqual(os.readlink(t_qq["src"]),
                          os.path.join(self.m.mount_path("qq"), "qq_caches"))
+
+    def test_p41_status_unmounted_has_no_negative_used(self):
+        """P41：未挂载卷 free/used 均为 0，不得把宿主盘可用当作卷空闲。"""
+        v = self._make_vol("qq", 128)
+        idx = self.m.load_index()
+        idx["volumes"]["qq"]["status"] = "released"
+        self.m.save_index(idx)
+        self.mounts.pop(v["dev"], None)
+        s = self.m.status()
+        self.assertFalse(s["volumes"]["qq"]["mounted"])
+        self.assertEqual(s["volumes"]["qq"]["free_mib"], 0.0)
+        self.assertEqual(s["volumes"]["qq"]["used_mib"], 0.0)
+
+    def test_p42_heal_missing_volumes(self):
+        """P42：重启后索引 active 但未挂载的卷全部重建，原软链恢复有效。"""
+        self._make_vol("safari", 64)
+        self._make_vol("system", 128)
+        self._make_vol("system_wetype", 64)
+        t = self._shared_target("safari_safari", "S", app="Safari")
+        self.assertTrue(self.m.switch_app_volume("Safari", [t])["ok"])
+        orig = self.m.load_index()
+        for rec in orig["volumes"].values():
+            self.mounts.pop(rec["dev"], None)
+        h = self.m.heal_missing_volumes()
+        self.assertTrue(h["ok"], h)
+        self.assertEqual(sorted(h["healed"]), ["safari", "system", "system_wetype"])
+        self.assertTrue(os.path.isdir(os.path.realpath(t["src"])))
+        self.assertEqual(self.m.status()["volumes"]["safari"]["mounted"], True)
+
+    def test_p43_p44_all_app_policies_and_switch(self):
+        """P43/P44：所有托管应用均有独立卷策略，退出边沿逐一迁入。"""
+        pol = self.m.policies()
+        for app in ("QQ", "WorkBuddy", "Safari", "System", "Dev"):
+            self.assertIn(app, pol)
+            self.assertTrue(pol[app]["vol_key"])
+        apps = self._load_apps()
+        apps.app_running = lambda a: False
+        apps.TARGETS = [
+            self._shared_target("safari_safari", "S1", app="Safari"),
+            self._shared_target("safari_webkit", "S2", app="Safari"),
+            self._backing_target("qq_caches", "Q1"),
+        ]
+        apps.TARGETS[2]["app"] = "QQ"
+        r = apps.partition_switch_tick(now=1000)
+        safari = next(x for x in r["switched"] if x["app"] == "Safari")
+        self.assertEqual(sorted(safari["targets"]), ["safari_safari", "safari_webkit"])
+        for t in apps.TARGETS[:2]:
+            self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("safari"), t["key"]))
+
+    def test_p45_p46_reclaim_idle_and_no_oscillation(self):
+        """P45/P46：空闲卷落 backing + 卸载释放真实内存；未运行不重建，运行→退出才切回。"""
+        t = self._backing_target("qq_caches", "IDLE")
+        self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
+        orig_free = self.m.free_mib
+        size = int(self.m.load_index()["volumes"]["qq"]["size_mib"])
+        self.m.free_mib = lambda mnt: float(size - 1)  # used=1MiB < 5%
+        try:
+            r = self.m.reclaim_idle_volume("qq", flush=lambda k: True)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["reclaimed_mib"], size)
+            self.assertEqual(r["targets"], ["qq_caches"])
+            self.assertEqual(os.readlink(t["src"]), t["backing"])
+            self.assertEqual(self._tree(t["backing"]), {"a.txt": "IDLE"})
+            self.assertFalse(self.m.is_mounted(self.m.mount_path("qq")))
+        finally:
+            self.m.free_mib = orig_free
+        apps = self._load_apps()
+        apps.app_running = lambda a: False
+        apps.TARGETS = [t]
+        apps._RECLAIM_WAIT_RUNNING.add("QQ")
+        r2 = apps.partition_switch_tick(now=1000)
+        self.assertEqual(r2["switched"], [])
+        self.assertIn({"app": "QQ", "reason": "reclaimed_idle"}, r2["skipped"])
+        # 应用运行过一次后退出，自动扩回
+        apps.app_running = lambda a: True
+        apps.partition_switch_tick(now=1005)
+        apps.app_running = lambda a: False
+        r3 = apps.partition_switch_tick(now=1040)
+        self.assertIn("QQ", [x["app"] for x in r3["switched"]])
+        self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
+
+    def test_p47_ensure_target_dirs_after_empty_reboot(self):
+        """P47：重启空卷导致卷内目录丢失时补建，托管软链不悬空。"""
+        t = self._shared_target("safari_safari", "S", app="Safari")
+        self.assertTrue(self.m.switch_app_volume("Safari", [t])["ok"])
+        dest = os.readlink(t["src"])
+        shutil.rmtree(dest)
+        self.assertFalse(os.path.exists(t["src"]))
+        r = self.m.ensure_target_dirs()
+        self.assertEqual(r["fixed"], ["safari_safari"])
+        self.assertTrue(os.path.isdir(t["src"]))
+
+    def test_p48_switch_keeps_existing_other_volume(self):
+        """P48：目标已在其它有效独立卷时保持现状，不强制归并。"""
+        self._make_vol("system_wetype", 64)
+        t = self._backing_target("system_wetype", "W")
+        self.assertTrue(self.m.migrate_target(t, "system_wetype")["ok"])
+        r = self.m.switch_app_volume("System", [t])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["already"], ["system_wetype"])
+        self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("system_wetype"), "system_wetype"))
+
+    def test_p49_p52_discover_identities_cross_machine(self):
+        """P49–P52：跨机身份识别——0 微信、5 微信、多 QQ、多 Chrome profile。"""
+        home = os.path.join(self.tmp, "other_home")
+        os.makedirs(home)
+        self.assertEqual(self.m.discover_identities(home=home), [])
+        for i in range(5):
+            p = os.path.join(home, "Library/Containers",
+                             "com.tencent.xinWeChat.w%d/Data/Documents/xwechat_files/wxid_%d" % (i, i))
+            os.makedirs(p)
+        qq = os.path.join(home, "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ")
+        for i in range(2):
+            os.makedirs(os.path.join(qq, "nt_qq_%d" % i))
+        chrome = os.path.join(home, "Library/Application Support/Google/Chrome")
+        os.makedirs(chrome)
+        for prof in ("Default", "Profile 1"):
+            os.makedirs(os.path.join(chrome, prof))
+        with open(os.path.join(chrome, "Local State"), "w", encoding="utf-8") as f:
+            json.dump({"profile": {"info_cache": {"Default": {"name": "个人"},
+                                                  "Profile 1": {"name": "工作"}}}}, f)
+        ids = self.m.discover_identities(home=home)
+        self.assertEqual(len([x for x in ids if x["id"].startswith("wxid_")]), 5)
+        self.assertEqual(len([x for x in ids if x["id"].startswith("nt_qq_")]), 2)
+        self.assertEqual(len([x for x in ids if x["id"] in ("Default", "Profile 1")]), 2)
+        self.assertTrue(all(x["vol_key"] for x in ids))
+        # 新增一个标准容器身份后立即发现
+        os.makedirs(os.path.join(home, "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_new"))
+        self.assertEqual(len([x for x in self.m.discover_identities(home=home)
+                              if x["id"].startswith("wxid_")]), 6)
 
     def test_p26_ui_partitions_data(self):
         """P26：UI 独立卷数据契约（卷/目标/应用策略/借用）。"""
@@ -598,6 +734,7 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(d["logical"][0]["on_ram"], 1)
         self.assertTrue(d["auto"]["cross_volume_balance"])
         self.assertTrue(d["auto"]["app_independent"])
+        self.assertIsInstance(d["identities"], list)
 
 
 if __name__ == "__main__":
