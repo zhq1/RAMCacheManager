@@ -66,7 +66,11 @@ def _capabilities():
         "shared_decoupled_chrome": "shared_mtime_idle()" in sh and "default_chrome_running" not in sh.split("ensure() {")[1].split("\n# 输出默认 Chrome")[0],
         "resize_copy_safe": "def _merge_copy" in parts,
         "reboot_heal": "def heal_missing_volumes" in parts,
-        "active_dir_guard": "path_max_age" in parts,
+        "active_dir_guard": "path_max_age" in parts and "latest = max(latest, st.st_mtime)" in parts,
+        "pool_scheduling": "def pool_rebalance" in parts and "pm.pool_rebalance(idx)" in apps,
+        "anti_swap_gate": "ANTI_SWAP_THRESHOLD_MIB" in parts and "_swap_used_mib" in parts,
+        "orphan_ram_reclaim": "def reclaim_orphan_ram_images" in parts,
+        "crash_safe_daily_wal": "def record(source" in open(os.path.join(HERE, ".ram_daily_stats.py"), encoding="utf-8").read(),
     }
 
 
@@ -99,7 +103,7 @@ def sample():
         free = round(pm.free_mib(rec["mount"]), 2) if mounted else 0.0
         vols.append({"key": key, "kind": rec.get("kind", "partition"),
                      "app": rec.get("app") or "", "mounted": mounted,
-                     "size_mib": size, "used_mib": round(max(0.0, size - free), 2),
+                     "size_mib": size, "used_mib": round(max(0.0, size - free), 2) if mounted else 0.0,
                      "free_mib": free})
     dangling = [k for k, e in idx["targets"].items()
                 if e.get("src") and not os.path.isdir(os.path.realpath(e["src"]))]

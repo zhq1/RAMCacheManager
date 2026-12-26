@@ -300,7 +300,7 @@ final class VramAccelerator: ObservableObject {
     private var totalsDay = ""
     private var totalsDirty = false
     private var totalsPersistWork: DispatchWorkItem?
-    static let totalsPersistDelay: TimeInterval = 2.0
+    static let totalsPersistDelay: TimeInterval = 0.5
     @Published private(set) var statusReason: String = ""
     @Published private(set) var lastMessage: String = ""
     @Published private(set) var lastSelfTestOK: Bool?
@@ -343,18 +343,26 @@ final class VramAccelerator: ObservableObject {
             self.statusReason = "未检测到支持 Metal 的显卡，显存加速不可用"
         }
         self.totalsDay = Self.dayStamp()
+        var saved: [String: Any] = [:]
         if let d = store.object(forKey: Self.keyTotals) as? [String: Any],
            (d["day"] as? String) == self.totalsDay {
-            func iv(_ k: String) -> Int { max(0, (d[k] as? NSNumber)?.intValue ?? 0) }
-            self.totalWrites = iv("writes")
-            self.totalReads = iv("reads")
-            self.totalBytesWritten = iv("bytes_written")
-            self.totalBytesRead = iv("bytes_read")
-            self.totalVerifyFailures = iv("verify_failures")
-            self.totalRejected = iv("rejected")
-            self.totalMirrorWrites = iv("mirror_writes")
-            self.totalMirrorBytes = iv("mirror_bytes")
+            saved = d
         }
+        // 崩溃安全恢复：同一天 WAL 中更大的单调计数优先，避免重启后当日累计回退
+        let wal = Self.loadWALTotals(day: self.totalsDay)
+        func iv(_ k: String) -> Int {
+            let a = max(0, (saved[k] as? NSNumber)?.intValue ?? 0)
+            let b = max(0, (wal[k] as? NSNumber)?.intValue ?? 0)
+            return max(a, b)
+        }
+        self.totalWrites = iv("writes")
+        self.totalReads = iv("reads")
+        self.totalBytesWritten = iv("bytes_written")
+        self.totalBytesRead = iv("bytes_read")
+        self.totalVerifyFailures = iv("verify_failures")
+        self.totalRejected = iv("rejected")
+        self.totalMirrorWrites = iv("mirror_writes")
+        self.totalMirrorBytes = iv("mirror_bytes")
         // 默认开启显存加速与显存优先：尊重用户既有偏好，Metal 不可用时不清除偏好键，
         // 仅保持 enabled=false，待可用设备出现后可自动生效
         let wantEnabled = (store.object(forKey: Self.keyEnabled) as? Bool) ?? true
@@ -594,7 +602,58 @@ final class VramAccelerator: ObservableObject {
                                 "mirror_writes": totalMirrorWrites, "mirror_bytes": totalMirrorBytes]
         store.set(d, forKey: Self.keyTotals)
         (store as? UserDefaults)?.synchronize()
+        Self.appendWALTotals(d)
         totalsDirty = false
+    }
+
+    /// 当日统计 WAL 路径：与 Python 引擎共享同一崩溃安全日志
+    static var walPath: String {
+        if let p = ProcessInfo.processInfo.environment["WB_RAM_DAILY_WAL"], !p.isEmpty { return p }
+        return RAM_HOME_DIR + "/日志/daily_stats.jsonl"
+    }
+
+    /// 逐行解析当天 vram 来源的最后一条计数器快照
+    static func loadWALTotals(day: String) -> [String: Any] {
+        guard let data = FileManager.default.contents(atPath: walPath),
+              let text = String(data: data, encoding: .utf8) else { return [:] }
+        var latest: [String: Any] = [:]
+        for line in text.split(separator: "\n") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  (obj["source"] as? String) == "vram",
+                  (obj["day"] as? String) == day else { continue }
+            latest = obj
+        }
+        return latest
+    }
+
+    /// 单行 append + fsync：崩溃/强杀时当日累计不回退
+    static func appendWALTotals(_ d: [String: Any]) {
+        let fm = FileManager.default
+        let path = walPath
+        let dir = (path as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let data = fm.contents(atPath: path), let text = String(data: data, encoding: .utf8),
+           let first = text.split(separator: "\n").first,
+           let obj = try? JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any],
+           let oldDay = obj["day"] as? String, oldDay != (d["day"] as? String) {
+            let rotated = (dir as NSString).appendingPathComponent("daily_stats.\(oldDay).jsonl")
+            try? fm.removeItem(atPath: rotated)
+            try? fm.moveItem(atPath: path, toPath: rotated)
+        }
+        var row: [String: Any] = ["day": d["day"] ?? "", "source": "vram",
+                                  "ts": Date().timeIntervalSince1970]
+        for k in ["writes", "reads", "bytes_written", "bytes_read",
+                  "verify_failures", "rejected", "mirror_writes", "mirror_bytes"] {
+            row[k] = max(0, (d[k] as? NSNumber)?.intValue ?? 0)
+        }
+        guard let json = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]),
+              let line = String(data: json, encoding: .utf8) else { return }
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        let bytes = Array((line + "\n").utf8)
+        _ = bytes.withUnsafeBufferPointer { buf in write(fd, buf.baseAddress, buf.count) }
+        fsync(fd)
+        close(fd)
     }
 
     /// 重置当天累计仪表（显式用户操作）

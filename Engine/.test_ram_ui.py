@@ -983,6 +983,7 @@ class TestCacheLinkContracts(unittest.TestCase):
         os.symlink(ram_cache, cache)
         d = json.loads(self._run("--links").stdout)
         by = {x["key"]: x for x in d["links"]}
+        # 本用例显式构造 ~/.cache 父链接，验证父目录覆盖判据（与默认 dev_dotcache 解耦无关）
         self.assertTrue(by["dev_uv"]["covered_by_parent"])
         self.assertTrue(by["dev_uv"]["linked"])
         self.assertFalse(by["dev_uv"]["direct_link"])
@@ -992,7 +993,8 @@ class TestCacheLinkContracts(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout).get("error"), "源目录不存在")
         d2 = json.loads(self._run("--links").stdout)
         by2 = {x["key"]: x for x in d2["links"]}
-        self.assertTrue(by2["dev_dotcache"]["linked"], "校验失败不得误断父目录")
+        self.assertTrue(os.path.islink(cache), "校验失败不得误断父目录")
+        self.assertEqual(os.path.realpath(cache), os.path.realpath(ram_cache))
         self.assertTrue(by2["dev_uv"]["covered_by_parent"])
 
 
@@ -1273,7 +1275,7 @@ class TestAutoCleanContracts(unittest.TestCase):
         links = json.loads(rl.stdout)
         idents = json.loads(ri.stdout)
         st = json.loads(rs.stdout)
-        self.assertEqual(links["count"], 35)
+        self.assertEqual(links["count"], 34)
         self.assertTrue(all("auto_clean" in x for x in links["links"]))
         self.assertTrue(all("auto_clean" in x for x in idents["identities"]))
         self.assertEqual(st["count"], links["count"] + idents["count"])
@@ -1398,7 +1400,7 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         self.assertFalse(by["chrome:Profile 1"]["enabled"])
         self.assertTrue(by["social:qq:nt_qq_t1"]["enabled"])
         st = json.loads(self._run("--project-status").stdout)
-        self.assertGreaterEqual(st["count"], 38 + len(by))
+        self.assertGreaterEqual(st["count"], 37 + len(by))
         for x in by.values():
             p = st["projects"][x["id"]]
             for field in ("shutdown_writeback", "boot_restore", "deletable", "auto_clean"):
@@ -1529,7 +1531,7 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         links = json.loads(self._run("--links").stdout)
         self.assertTrue(any(x.get("discovered") and x["real_path"] == os.path.realpath(custom)
                             for x in links["links"]), "智能发现路径须出现在 --links")
-        self.assertEqual(links["count"], 35 + len(found))
+        self.assertEqual(links["count"], 34 + len(found))
 
 
     def test_u49_performance_wiring(self):
@@ -2254,7 +2256,7 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
         r = self._run("--links")
         self.assertEqual(r.returncode, 0, r.stderr)
         links = json.loads(r.stdout)["links"]
-        self.assertEqual(len(links), 35)
+        self.assertEqual(len(links), 34)
         for x in links:
             self.assertIsInstance(x["disk_write_mib"], (int, float), x["id"])
             self.assertIsInstance(x["ram_write_mib"], (int, float), x["id"])
@@ -5311,9 +5313,13 @@ class TestVramAcceleration(RamUiTestBase):
                        "guard newUsed <= limitBytes,",
                        "func releaseAll() {", "func snapshot() -> Stats"):
             self.assertIn(needle, vp, needle)
-        # 显存不能也不应写真实磁盘/内存盘：该模块不含文件写入 API，仅写两个偏好键
-        for forbidden in ("FileManager", "Data(contentsOf:", "write(to:", "FileHandle", "NSOpenPanel", "URL(fileURLWithPath"):
+        # 显存热缓存不写真实磁盘；仅当日累计崩溃安全 WAL 使用受控文件 API（用户要求跨崩溃/重启不丢）
+        for forbidden in ("Data(contentsOf:", "write(to:", "FileHandle", "NSOpenPanel", "URL(fileURLWithPath"):
             self.assertNotIn(forbidden, vp, forbidden)
+        hot_cache = vp.split("final class VramHotCache")[1].split("final class VramAccelerator")[0]
+        self.assertNotIn("FileManager", hot_cache, "热缓存路径禁止文件 I/O")
+        self.assertIn("Self.appendWALTotals(d)", vp)
+        self.assertIn("Self.loadWALTotals(day: self.totalsDay)", vp)
         self.assertEqual(vp.count("store.set("), 3)  # 2 个开关偏好 + 1 个累计仪表键（默认开启不误清偏好）
         # GPU 往返自检：真实 Metal 命令队列 + blit + 等待完成 + 逐字节校验；热缓存写读校验
         for needle in ("static let selfTestBytes = 256 * 1024",
@@ -5583,7 +5589,7 @@ class TestNightlySmartSubdivPortability(RamUiTestBase):
         for needle in ('static let keyTotals = "wb.ram.vram.totals"',
                        "totalWrites", "totalReads", "totalBytesWritten", "totalBytesRead",
                        "totalMirrorWrites", "totalMirrorBytes",
-                       "static let totalsPersistDelay: TimeInterval = 2.0",
+                       "static let totalsPersistDelay: TimeInterval = 0.5",
                        "(store as? UserDefaults)?.synchronize()",
                        "private var totalsDay = \"\"", "static func dayStamp",
                        "func rolloverDailyIfNeeded()", "\"day\": totalsDay",
@@ -6420,7 +6426,7 @@ print("SHARED_METRICS_DEDUP_OK")
             self.assertIn(needle, core, needle)
         self.assertNotIn("p.readRate * 0.6 + r.readRate * 0.4", core)
         self.assertNotIn("p.writeRate * 0.6 + r.writeRate * 0.4", core)
-        for needle in ("static let totalsPersistDelay: TimeInterval = 2.0",
+        for needle in ("static let totalsPersistDelay: TimeInterval = 0.5",
                        "(store as? UserDefaults)?.synchronize()"):
             self.assertIn(needle, vp, needle)
 
@@ -6653,6 +6659,15 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("@Published var swapTop: [SwapProc] = []", src)
         self.assertIn("func collectSwapTop(limit: Int = 4, candidates: Int = 18)", src)
         self.assertIn("RSS Top 18", src)
+
+    def test_v08_daily_stats_crash_safe_wal(self):
+        """V08：显存今日累计写崩溃安全 WAL 并在启动时按同日最大值恢复。"""
+        vram_src = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
+        self.assertIn("Self.appendWALTotals(d)", vram_src)
+        self.assertIn("Self.loadWALTotals(day: self.totalsDay)", vram_src)
+        self.assertIn("fsync(fd)", vram_src)
+        self.assertIn("static let totalsPersistDelay: TimeInterval = 0.5", vram_src)
+        self.assertIn("当日累计 WAL 未落盘", read(SRC))
 
     def test_v07_real_vmmap_swapped_parse(self):
         """真机 vmmap TOTAL SWAPPED 列可解析为真实 MiB。"""

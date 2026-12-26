@@ -50,14 +50,27 @@ PROFILE_MIRROR_LIMIT = 200
 PERIODIC_CLEAN_CHOICES = (0, 15, 30, 60, 120, 360)
 
 
+_MOD_CACHE = {}
+
+
 def _load_mod(name, filename):
+    """进程内按 (name, mtime, size) 缓存动态模块：-B 模式下避免每次 load() 重编译大模块。"""
     path = os.path.join(HERE, filename)
     if not os.path.isfile(path):
         return None
     try:
+        key = (name, filename, os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        return None
+    hit = _MOD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        import importlib.util
         spec = importlib.util.spec_from_file_location(name, path)
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
+        _MOD_CACHE[key] = m
         return m
     except Exception:
         return None

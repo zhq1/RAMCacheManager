@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """微信/QQ 容器内独立内存盘契约与行为测试（隔离到临时 HOME）。"""
 import importlib.util
+import io
+import json
 import os
 import shutil
 import tempfile
@@ -243,7 +245,7 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertIn("def clean_disk_caches(dry_run=False, now=None):", src)
         self.assertIn('print("FLUSHED", flush_all(force=True))', src,
                       "手动/关机 --flush 必须强制回写")
-        self.assertIn("elif FLUSH_MODE == \"writeback\":", src,
+        self.assertIn("if mounted(r[\"mount\"]) and FLUSH_MODE == \"writeback\":", src,
                       "daemon 日常仅 writeback 模式才调用 flush_root")
         self.assertIn("run_daily_clean()\n                mark_daily(today)", src)
 
@@ -760,9 +762,9 @@ class TestSocialBehavior(unittest.TestCase):
         m, r = self.m, self.root
         self._make_wx_cache_fixture()
         self.assertIn(r["key"], m.pending_migrate_keys())
-        m.app_running = lambda app: True
+        m.identity_running_map = lambda items=None: {r["key"]: True}
         self.assertEqual(m.pending_migrate_keys(), [], "应用运行中不得自动迁移/改 symlink")
-        m.app_running = lambda app: False
+        m.identity_running_map = lambda items=None: {r["key"]: False}
         src = read("Engine/.ram_social.py")
         for token in ("clean_all_high_water()", "pending_migrate_keys()", "AUTO_MIGRATE_INTERVAL",
                       "CACHE_CLEAN_INTERVAL", "MIGRATE_CACHE", 'kind in ("cache", "log")'):
@@ -998,9 +1000,14 @@ class TestSocialBehavior(unittest.TestCase):
         """P69：daemon 接入 P68 释放与恢复，suspended 期间不自动重挂。"""
         code = read("Engine/.ram_social.py")
         self.assertIn("reclaim_idle_roots(apply=True)", code)
-        self.assertIn("if r[\"key\"] not in _SOCIAL_SUSPENDED:", code)
+        self.assertIn("r[\"key\"] not in _SOCIAL_SUSPENDED", code)
         self.assertIn("SOCIAL_RESTORE %s", code)
         self.assertIn("SOCIAL_RECLAIM %s", code)
+        # P77：按需挂载门控——只有精确归属该身份才创建 ram 设备，禁止同应用连带挂载
+        self.assertIn("def exact_running_map(items=None):", code)
+        self.assertIn("exact_run = exact_running_map(rs)", code)
+        self.assertIn("if exact_run.get(r[\"key\"]):", code)
+        self.assertNotIn("if r[\"key\"] not in _SOCIAL_SUSPENDED:\n                        restore_root(r)", code)
 
     def test_c18_heal_dangling_fallback_to_backing(self):
         """P73：卸载后托管软链回退物理 backing，0 悬空，微信可启动。"""
@@ -1059,6 +1066,51 @@ class TestSocialBehavior(unittest.TestCase):
         m._SOCIAL_SUSPENDED.clear()
         m.load_suspended()
         self.assertNotIn("wechat-yo", m._SOCIAL_SUSPENDED)
+
+
+    def test_c22_exact_running_map_single_identity(self):
+        """P77：仅 1 个微信身份运行，exact_running_map 只标记该身份；模糊/快照失败全 False。"""
+        m = self.m
+        items = [
+            {"key": "wechat-tang", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.tang"},
+            {"key": "wechat-yo", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.yo"},
+            {"key": "wechat-yoxiao", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.yoxiao"},
+        ]
+        procs = [("101", "/Applications/微信-唐.app/Contents/MacOS/WeChat --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang")]
+        fake_pm = type("PM", (), {
+            "match_all": lambda self, its: {i["key"]: {
+                "running": i["key"] == "wechat-tang",
+                "confidence": "exact" if i["key"] == "wechat-tang" else "exact_idle",
+            } for i in its},
+        })()
+        with mock.patch.object(m, "_isolated_home", lambda: False), \
+             mock.patch.object(m, "_proc_map", lambda: fake_pm):
+            self.assertEqual(m.exact_running_map(items),
+                             {"wechat-tang": True, "wechat-yo": False, "wechat-yoxiao": False})
+        # 快照失败 / ambiguous 一律不得触发按需挂载
+        amb_pm = type("PMA", (), {
+            "match_all": lambda self, its: {i["key"]: {"running": True, "confidence": "ambiguous"} for i in its},
+        })()
+        with mock.patch.object(m, "_isolated_home", lambda: False), \
+             mock.patch.object(m, "_proc_map", lambda: amb_pm):
+            self.assertEqual(m.exact_running_map(items), {i["key"]: False for i in items})
+        with mock.patch.object(m, "_isolated_home", lambda: False), \
+             mock.patch.object(m, "_proc_map", lambda: None):
+            self.assertEqual(m.exact_running_map(items), {i["key"]: False for i in items})
+
+    def test_c23_plan_running_per_identity_not_global_app(self):
+        """P77：plan()/--status 的 running 必须按身份精确判定，禁止全局应用名一刀切。"""
+        m = self.m
+        items = [dict(self.root, key="wechat-tang"), dict(self.root, key="wechat-yo")]
+        m.roots = lambda: items
+        with mock.patch.object(m, "identity_running_map",
+                               lambda its=None: {"wechat-tang": True, "wechat-yo": False}):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                m.plan()
+        data = json.loads(buf.getvalue())
+        by_key = {r["key"]: r["running"] for r in data["roots"]}
+        self.assertEqual(by_key, {"wechat-tang": True, "wechat-yo": False})
 
 
 if __name__ == "__main__":

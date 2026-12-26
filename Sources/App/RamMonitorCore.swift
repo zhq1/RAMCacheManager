@@ -3815,6 +3815,9 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
         vfail("无设备不应清除已开启偏好")
     }
     // 2) 真实设备（无 Metal 环境仅验证不可用路径并正常退出）
+    let testWal = NSTemporaryDirectory() + "wb-vram-selftest.jsonl"
+    setenv("WB_RAM_DAILY_WAL", testWal, 1)
+    try? FileManager.default.removeItem(atPath: testWal)
     let store = MemStore()
     let v = VramAccelerator(store: store)
     v.syncStatsForSelfTest = true
@@ -3983,10 +3986,16 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
           savedTotals["day"] as? String == VramAccelerator.dayStamp(),
           (savedTotals["writes"] as? Int) == v.totalWrites,
           ((savedTotals["mirror_writes"] as? Int) ?? 0) >= 1 else { vfail("今日累计未落盘") }
-    let readBack = VramAccelerator(store: store, deviceProvider: { nil }, allDevicesProvider: { [] })
+    let walRow = VramAccelerator.loadWALTotals(day: VramAccelerator.dayStamp())
+    guard (walRow["writes"] as? Int) == v.totalWrites,
+          (walRow["bytes_written"] as? Int) == v.totalBytesWritten else { vfail("当日累计 WAL 未落盘") }
+    // 模拟崩溃：UserDefaults 丢失，仅靠 WAL 恢复同一天累计
+    let crashStore = MemStore()
+    let readBack = VramAccelerator(store: crashStore, deviceProvider: { nil }, allDevicesProvider: { [] })
     guard readBack.totalWrites == v.totalWrites, readBack.totalBytesWritten == v.totalBytesWritten,
           readBack.totalMirrorWrites == v.totalMirrorWrites,
-          readBack.totalsSummary == v.totalsSummary else { vfail("同一天重启恢复今日累计失败") }
+          readBack.totalsSummary == v.totalsSummary else { vfail("同一天崩溃/WAL 恢复今日累计失败") }
+    try? FileManager.default.removeItem(atPath: testWal)
     // 跨天：昨日落盘数据不得计入今天
     let oldStore = MemStore()
     oldStore.set(["day": "2000-01-01", "writes": 99, "reads": 88, "bytes_written": 777,
@@ -4002,6 +4011,7 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_VRAM"] == "1" {
           (((store.object(forKey: VramAccelerator.keyTotals) as? [String: Any])?["writes"] as? Int) ?? -1) == 0
     else { vfail("重置今日累计失败") }
     let wsMiB = Int(info.recommendedWorkingSetBytes / 1048576)
+    try? FileManager.default.removeItem(atPath: testWal)
     print("SELFTEST_OK_VRAM available=1 ws_mib=\(wsMiB) cap_mib=\(cap / 1048576) base_cap_mib=4 managed=\(rawDev.hasUnifiedMemory ? 0 : 1) big_prefer=\(bigOK ? 1 : 0) metal_selftest=1 telemetry=1")
     exit(0)
 }

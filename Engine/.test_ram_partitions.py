@@ -1087,5 +1087,179 @@ class PartitionTests(unittest.TestCase):
             self.m.resize_volume = orig_resize
 
 
+    def _set_idle(self, path, age=300):
+        old = time.time() - age
+        for dp, _, names in os.walk(path):
+            for n in names:
+                os.utime(os.path.join(dp, n), (old, old))
+
+    def test_p71_path_max_age_uses_newest_mtime(self):
+        """P71：混合旧文件+新写入目录必须判为活跃，禁止被旧 mtime 掩盖。"""
+        d = os.path.join(self.tmp, "mixed")
+        os.makedirs(d)
+        old = os.path.join(d, "old.txt")
+        new = os.path.join(d, "new.txt")
+        with open(old, "w") as f:
+            f.write("OLD")
+        with open(new, "w") as f:
+            f.write("NEW")
+        t0 = time.time() - 7200
+        os.utime(old, (t0, t0))
+        self.assertLess(self.m.path_max_age(d), 10)
+
+    def test_p72_pool_splits_pressure_across_multiple_donors(self):
+        """P72：爆满卷静默目标可分流到多个富余卷，不局限单区。"""
+        self._make_vol("dev", 64)
+        self._make_vol("system", 128)
+        self._make_vol("workbuddy", 128)
+        t1 = self._backing_target("dev_c1", "A" * 20)
+        t2 = self._backing_target("dev_c2", "B" * 20)
+        self.assertTrue(self.m.switch_app_volume("Dev", [t1, t2])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("dev"), "dev_c1"))
+        self._set_idle(os.path.join(self.m.mount_path("dev"), "dev_c2"))
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: (4.0 if self.m.mount_path("dev") == mnt else orig_free(mnt))
+        try:
+            r = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+            targets = {e["to"] for e in r["moved"]}
+            self.assertEqual(len(r["moved"]), 2)
+            self.assertEqual(targets, {"system", "workbuddy"})
+            dests = {e["key"]: e["to"] for e in r["moved"]}
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path(dests["dev_c1"]), "dev_c1")),
+                             {"a.txt": "A" * 20})
+            self.assertEqual(self._tree(os.path.join(self.m.mount_path(dests["dev_c2"]), "dev_c2")),
+                             {"a.txt": "B" * 20})
+            self.assertFalse([k for k, e in self.m.load_index()["targets"].items()
+                              if e.get("src") and not os.path.isdir(os.path.realpath(e["src"]))])
+        finally:
+            self.m.free_mib = orig_free
+
+    def test_p73_pool_consolidates_idle_volume_and_reclaims_mib(self):
+        """P73：低利用卷静默目标合并到其它卷后整卷卸载，归还真实内存。"""
+        self._make_vol("workbuddy", 64)
+        self._make_vol("system", 128)
+        t = self._backing_target("workbuddy_caches", "SMALL")
+        t["app"] = "WorkBuddy"
+        self.assertTrue(self.m.switch_app_volume("WorkBuddy", [t])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"))
+        back_root = self.m.BACK_ROOT
+        before_back = sorted(os.listdir(back_root)) if os.path.isdir(back_root) else []
+        r = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertEqual(r["released"], [{"key": "workbuddy", "mib": 64}])
+        self.assertEqual(r["freed_mib"], 64)
+        self.assertEqual(self.m.load_index()["volumes"]["workbuddy"]["status"], "released")
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("system"), "workbuddy_caches")),
+                         {"a.txt": "SMALL"})
+        self.assertEqual(sorted(os.listdir(back_root)), before_back)  # 零真实磁盘写入
+        self.assertTrue(os.path.isdir(os.path.realpath(t["src"])))
+
+    def test_p74_pool_protects_active_directory(self):
+        """P74：mtime 活跃目录禁止跨卷搬运。"""
+        self._make_vol("workbuddy", 64)
+        self._make_vol("system", 128)
+        t = self._backing_target("workbuddy_caches", "HOT")
+        t["app"] = "WorkBuddy"
+        self.assertTrue(self.m.switch_app_volume("WorkBuddy", [t])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"), age=1)
+        r = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertEqual(r["moved"], [])
+        self.assertEqual(self.m.load_index()["volumes"]["workbuddy"]["status"], "active")
+        self.assertEqual(self._tree(os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches")),
+                         {"a.txt": "HOT"})
+
+    def test_p75_anti_swap_blocks_grow(self):
+        """P75：Swap 高压时暂停自扩容，避免进一步挤占真实内存。"""
+        self._make_vol("qq", 64)
+        orig_free = self.m.free_mib
+        orig_resize = self.m.resize_volume
+        calls = []
+        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.resize_volume = lambda key, size, idx=None: calls.append(key) or {"ok": True}
+        try:
+            r = self.m.auto_scale_volumes(swap_mib=900)
+            self.assertEqual(r["events"], [])
+            self.assertEqual(calls, [])
+            self.m.auto_scale_volumes(swap_mib=0)
+            self.assertEqual(calls, ["qq"])
+        finally:
+            self.m.free_mib = orig_free
+            self.m.resize_volume = orig_resize
+
+    def test_p76_orphan_ram_image_cleanup(self):
+        """P76：仅回收无挂载且未登记索引的 ram:// 孤儿映像。"""
+        idx = self.m.load_index()
+        info = ("=" * 20).join([
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk88\t/Volumes/InUse\n",
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk89\n",
+            "image-path : ram://262144\nblockcount : 262144\n/dev/disk90\n",
+        ])
+        calls = []
+        orig_run = self.m.RUN
+
+        def fake_run(argv, timeout=30):
+            if argv == ["/usr/bin/hdiutil", "info"]:
+                return 0, info, ""
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                calls.append(argv[2])
+                return 0, "", ""
+            return orig_run(argv, timeout)
+
+        self.m.RUN = fake_run
+        try:
+            r = self.m.reclaim_orphan_ram_images(idx)
+            self.assertTrue(r["ok"])
+            self.assertEqual(calls, ["/dev/disk89", "/dev/disk90"])
+            self.assertEqual(r["freed_mib"], 192)
+        finally:
+            self.m.RUN = orig_run
+
+    def test_p77_pool_idempotent_no_dangling(self):
+        """P77：池化调度重复执行幂等，且全程 0 悬空。"""
+        self._make_vol("workbuddy", 64)
+        self._make_vol("system", 128)
+        t = self._backing_target("workbuddy_caches", "IDLE")
+        t["app"] = "WorkBuddy"
+        self.assertTrue(self.m.switch_app_volume("WorkBuddy", [t])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"))
+        r1 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        r2 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertTrue(len(r1["moved"]) >= 1)
+        self.assertEqual(r2["moved"], [])
+        self.assertEqual(r2["released"], [])
+        idx = self.m.load_index()
+        self.assertEqual([k for k, e in idx["targets"].items()
+                          if e.get("src") and not os.path.isdir(os.path.realpath(e["src"]))], [])
+
+
+    def test_p78_auto_rebuild_grace_prevents_create_release_oscillation(self):
+        """P78：自动重建卷 300s 内不得被池化释放，避免「重建→判空→释放」反复预占真实内存。"""
+        import time
+        self._make_vol("dev", 64)
+        self._make_vol("system", 128)
+        idx = self.m.load_index()
+        idx["volumes"]["dev"]["auto_rebuild_at"] = time.time()
+        self.m.save_index(idx)
+        r1 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertNotIn("dev", [x["key"] for x in r1["released"]])
+        self.assertTrue(self.m.is_mounted(self.m.mount_path("dev")))
+        idx = self.m.load_index()
+        idx["volumes"]["dev"]["auto_rebuild_at"] = time.time() - 301
+        self.m.save_index(idx)
+        r2 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertIn("dev", [x["key"] for x in r2["released"]])
+        self.assertFalse(self.m.is_mounted(self.m.mount_path("dev")))
+
+
+    def test_p79_resize_tmp_never_joins_pool_or_balance(self):
+        """P79：__resize 临时卷不得参与池化搬运/自扩缩/借还，防止 resize 中途目标迁入临时卷。"""
+        self._make_vol("dev", 64)
+        self._make_vol("system", 128)
+        self._make_vol("system__resize", 128)
+        r = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+        self.assertEqual(r["moved"], [])
+        self.assertNotIn("system__resize", [x["key"] for x in r["released"]])
+        self.assertTrue(self.m.is_mounted(self.m.mount_path("system__resize")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1211,6 +1211,15 @@ class TestKernelIo(unittest.TestCase):
 
 
 class TestDiskIoParse(unittest.TestCase):
+    def setUp(self):
+        self._wal_bak = os.environ.get("WB_RAM_DAILY_WAL")
+
+    def tearDown(self):
+        if self._wal_bak is None:
+            os.environ.pop("WB_RAM_DAILY_WAL", None)
+        else:
+            os.environ["WB_RAM_DAILY_WAL"] = self._wal_bak
+
     def test_p15_parse_physical_disk_stats_excludes_ram_disks(self):
         m = load("wb_test_io_disk", ".ram_io.py")
         sample = """+-o IOBlockStorageDriver  <class IOBlockStorageDriver>
@@ -1273,6 +1282,8 @@ class TestDiskIoParse(unittest.TestCase):
         m.PHYS_KERNEL_RUNTIME = os.path.join(base, "ram_io_phys_kernel.json")
         m.KERNEL_RUNTIME = os.path.join(base, "ram_io_kernel.json")
         m.STATE = os.path.join(base, "ram_io_stats.json")
+        os.environ["WB_RAM_DAILY_WAL"] = os.path.join(base, "daily_stats.jsonl")
+        m._WAL_MOD = None
         now = time.time()
         day = time.strftime("%F", time.localtime(now))
         lt = time.localtime(now)
@@ -1328,9 +1339,10 @@ class TestDiskIoParse(unittest.TestCase):
         self.assertFalse(d["boot_today"])
         self.assertEqual((d["start_r"], d["start_w"]), (103 * 1048576, 56 * 1048576))
         self.assertEqual((d["today_read_mib"], d["today_write_mib"]), (7.0, 4.0))
-        # 5) 跨日且设备计数回退：保守以当前累计为新基线，今日归 0，不产生负增量/误计
+        # 5) 跨日且设备计数回退：以当前累计为新基线，不产生负增量；
+        #    当日已写入崩溃安全 WAL 的 7.0/4.0 MiB 不得因计数回退被清零
         e = m.physical_kernel_sample(now=tomorrow + 2, raw=raw(10 * 1048576, 5 * 1048576))
-        self.assertEqual((e["today_read_mib"], e["today_write_mib"]), (0.0, 0.0))
+        self.assertEqual((e["today_read_mib"], e["today_write_mib"]), (7.0, 4.0))
         self.assertEqual((e["start_r"], e["start_w"]), (10 * 1048576, 5 * 1048576))
         # 6) kernel_sample 复用同一次 ioreg，不重复调用
         ioreg_calls[0] = 0
@@ -1350,6 +1362,8 @@ class TestDiskIoParse(unittest.TestCase):
         m.PHYS_KERNEL_RUNTIME = os.path.join(base, "ram_io_phys_kernel.json")
         m.KERNEL_RUNTIME = os.path.join(base, "ram_io_kernel.json")
         m.STATE = os.path.join(base, "ram_io_stats.json")
+        os.environ["WB_RAM_DAILY_WAL"] = os.path.join(base, "daily_stats.jsonl")
+        m._WAL_MOD = None
         m.PHYS_KERNEL_PERSIST_INTERVAL = 0.0
         m._LAST_PHYS_PERSIST = 0.0
         lt = time.localtime()

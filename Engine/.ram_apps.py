@@ -172,11 +172,11 @@ def build_targets():
         ("cargo_registry", ".cargo/registry", 256),
         ("go_mod_cache", "go/pkg/mod/cache", 128),
         ("homebrew", "Library/Caches/Homebrew", 128),
-        ("dotcache", ".cache", 128),
+        # 不再整体链接 ~/.cache：WorkBuddy editor_sd 等常驻进程会 mmap
+        # ~/.cache/fontconfig 长期持有 dev 卷，导致扩容/回收 detach 失败（Resource busy）。
+        # uv / puppeteer 已按子目录独立纳管，fontconfig 留真实磁盘。
         ("pnpm_cache", "Library/Caches/pnpm", 64),
         # 上游预设补齐（2026-12-24）：CocoaPods / uv / Puppeteer / Dart Pub
-        # 注意：uv、puppeteer 位于 ~/.cache 下，若 dev/dotcache 已整体链接，
-        # --links 会标记 covered_by_parent，禁止重复建链；先断开父目录即可独立开关。
         ("cocoapods", ".cocoapods/repos", 256),
         ("uv", ".cache/uv", 256),
         ("puppeteer", ".cache/puppeteer", 256),
@@ -367,6 +367,9 @@ APP_PROCS = {
 }
 
 
+_LOG_THROTTLE = {}
+
+
 def log(msg):
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -374,6 +377,16 @@ def log(msg):
             f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except OSError:
         pass
+
+
+def log_throttled(key, msg, interval=60):
+    """高频重复事件去抖，避免长日志刷盘。"""
+    now = time.time()
+    if now - _LOG_THROTTLE.get(key, 0) < interval:
+        return False
+    _LOG_THROTTLE[key] = now
+    log(msg)
+    return True
 
 
 def ram_mounted():
@@ -430,14 +443,26 @@ def linked_ram(t):
     return dest or t["ram"]
 
 
+_PROC_MAP_MOD_CACHE = {}
+
+
 def _proc_map():
     p = os.path.join(HERE, ".ram_proc_map.py")
     if not os.path.isfile(p):
         return None
     try:
+        key = (p, os.path.getmtime(p), os.path.getsize(p))
+    except OSError:
+        return None
+    hit = _PROC_MAP_MOD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
         spec = importlib.util.spec_from_file_location("wb_ram_proc_map_apps", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _PROC_MAP_MOD_CACHE.clear()
+        _PROC_MAP_MOD_CACHE[key] = mod
         return mod
     except Exception:
         return None
@@ -1979,7 +2004,7 @@ def chrome_exit_tick(prev_running):
             subprocess.Popen(["/bin/bash", CHROME_ENGINE, "ensure"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
-            log("CHROME_EXIT_SWITCH ensure")
+            log_throttled("chrome_exit_ensure", "CHROME_EXIT_SWITCH ensure", interval=60)
         except Exception as e:
             log("CHROME_EXIT_SWITCH_ERR %r" % e)
     return running
@@ -2288,6 +2313,8 @@ def partition_tick():
     pm.ensure_target_dirs(idx)
     sync = pm.reconcile_links(idx)
     sh = pm.ensure_shared_volume(idx)
+    orphans = pm.reclaim_orphan_ram_images(idx)
+    pool = pm.pool_rebalance(idx)
     scale = pm.auto_scale_volumes(idx)
     bal = pm.auto_balance(idx)
     pm.sync_finder_root(idx)
@@ -2296,12 +2323,20 @@ def partition_tick():
     pol = pm.policies(idx)
     reclaimed = _reclaim_flow(idx, pm, pol, [])
     released = []
+    now_ts = time.time()
+    mnt_active_guard = 300.0  # 刚重建/扩容的卷给足迁移与挂载窗口，防止「重建→判空→释放」振荡
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or rec.get("kind") == "shared":
+        if "__resize" in key or rec.get("status") != "active" or rec.get("kind") == "shared":
             continue
+        mnt = os.path.realpath(rec["mount"])
+        # 真实软链落点优先于索引 vol_key，避免索引漂移把活卷误判为空卷
         active = [tk for tk, e in idx["targets"].items()
-                  if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
+                  if e.get("src") and os.path.islink(e["src"])
+                  and (e.get("vol_key") == key
+                       or os.path.realpath(e["src"]).startswith(mnt + os.sep))]
         if active:
+            continue
+        if now_ts - float(rec.get("auto_rebuild_at") or 0) < mnt_active_guard:
             continue
         app = rec.get("app") or key
         if app not in ("System", "Dev"):
@@ -2312,20 +2347,26 @@ def partition_tick():
                 continue
         if pm.detach_volume(key, idx, force=True).get("ok"):
             released.append(key)
-    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered"):
-        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s"
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered") or orphans.get("ejected") or pool.get("moved") or pool.get("released"):
+        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s orphans=%s pool=%s"
             % (",".join(res.get("returned") or []), ",".join(released),
                json.dumps(scale.get("events") or [], ensure_ascii=False),
                json.dumps(bal.get("borrowed") or [], ensure_ascii=False),
                ",".join(healed.get("healed") or []), ",".join(reclaimed),
-               ",".join((sync.get("fixed") or []) + (sync.get("added") or []))))
+               ",".join((sync.get("fixed") or []) + (sync.get("added") or [])),
+               json.dumps(orphans.get("ejected") or [], ensure_ascii=False),
+               json.dumps({"moved": pool.get("moved") or [], "released": pool.get("released") or []},
+                          ensure_ascii=False)))
     return {"ok": True, "returned": res.get("returned") or [], "released": released,
             "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or [],
+            "orphans": orphans.get("ejected") or [],
+            "pool": {"moved": pool.get("moved") or [], "released": pool.get("released") or []},
             "healed": healed.get("healed") or [], "reclaimed": reclaimed,
             "synced": (sync.get("fixed") or []) + (sync.get("added") or []),
             "shared": sh.get("registered", False)}
 
 
+_CHROME_EXIT_SWITCH_LAST = 0.0
 _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
 _RECLAIM_IDLE_ROUNDS = {}
@@ -2465,7 +2506,9 @@ def daemon():
                 try:
                     partition_switch_tick(now=now)
                 except Exception as e:
-                    log("PARTITION_SWITCH_TICK_ERR %r" % e)
+                    import traceback as _tb
+                    _last = [ln.strip() for ln in _tb.format_exc().splitlines() if ln.strip()][-2:]
+                    log("PARTITION_SWITCH_TICK_ERR %r | %s" % (e, " / ".join(_last)))
             # 独立小卷调度（30s）：借用归还 + 应用退出即释放空闲卷，不依赖 Chrome
             if now - last_partition >= 30:
                 last_partition = now

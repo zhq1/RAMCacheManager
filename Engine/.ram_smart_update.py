@@ -57,15 +57,27 @@ AUTO_STATE = os.environ.get("WB_RAM_SMART_AUTO_STATE",
 PROTECTED_IDS = ()
 
 
+_MODULE_CACHE = {}
+
+
 def _load(name, fname):
+    """进程内按 (模块名, 文件 mtime, size) 缓存，避免 -B 模式下重复 compile 拖慢 UI。"""
     path = os.path.join(HERE, fname)
     if not os.path.isfile(path):
         return None
+    try:
+        key = (name, fname, os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        return None
+    hit = _MODULE_CACHE.get(key)
+    if hit is not None:
+        return hit
     import importlib.util
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
+        _MODULE_CACHE[key] = mod
         return mod
     except Exception:
         return None

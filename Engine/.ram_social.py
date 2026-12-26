@@ -219,17 +219,32 @@ def roots(include_wechat=None):
     return out
 
 
+_PROC_MAP_MOD_CACHE = {}
+
+
 def _proc_map():
     p = os.path.join(HERE, ".ram_proc_map.py")
     if not os.path.isfile(p):
         return None
     try:
+        key = (p, os.path.getmtime(p), os.path.getsize(p))
+    except OSError:
+        return None
+    hit = _PROC_MAP_MOD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
         spec = importlib.util.spec_from_file_location("wb_ram_proc_map", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _PROC_MAP_MOD_CACHE.clear()
+        _PROC_MAP_MOD_CACHE[key] = mod
         return mod
     except Exception:
         return None
+
+
+_LOG_THROTTLE = {}
 
 
 def log(msg):
@@ -239,6 +254,17 @@ def log(msg):
             f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except OSError:
         pass
+
+
+def log_throttled(key, msg, interval=600):
+    """同一键高频重复事件去抖，避免长日志刷盘（HEAL_LINK 等）。"""
+    now = time.time()
+    last = _LOG_THROTTLE.get(key, 0)
+    if now - last < interval:
+        return False
+    _LOG_THROTTLE[key] = now
+    log(msg)
+    return True
 
 
 def _run(cmd, timeout=20):
@@ -313,6 +339,23 @@ def identity_running_map(items=None):
         return {r["key"]: app_running(r.get("app") or "") for r in items}
     res = pm.match_all(items)
     return {r["key"]: res[r["key"]]["running"] for r in items}
+
+
+def exact_running_map(items=None):
+    """仅「精确归属到该身份」才返回 True；ambiguous/unknown/快照失败一律 False。
+
+    用于按需挂载：绝不允许因一个微信实例运行、进程快照模糊或全局应用名命中
+    而把全部同应用身份卷都预分配挂载（每个 ram:// 挂载即预占全部物理内存）。
+    """
+    items = items if items is not None else roots()
+    pm = _proc_map()
+    if pm is None:
+        return {r["key"]: False for r in items}
+    if _isolated_home() and _run is _RUN_ORIGINAL:
+        return {r["key"]: False for r in items}
+    res = pm.match_all(items)
+    return {r["key"]: res[r["key"]]["confidence"] == "exact" and res[r["key"]]["running"]
+            for r in items}
 
 
 def read_state():
@@ -1256,8 +1299,9 @@ def clean_all_high_water():
 def pending_migrate_keys():
     """应用未运行且仍有未迁移目标（真实目录）的数据根 key；运行中的 App 绝不改 symlink。"""
     keys = []
+    run_map = identity_running_map(roots())
     for r in roots():
-        if not mounted(r["mount"]) or app_running(r["app"]):
+        if not mounted(r["mount"]) or run_map.get(r["key"]):
             continue
         for rel, _ in plan_targets(r):
             src = resolve_target(r, rel)
@@ -1666,6 +1710,7 @@ def rollback(only_keys=None):
 
 def plan():
     state = read_state()
+    run_map = identity_running_map(roots())
     out = []
     for r in roots():
         targets = plan_targets(r)
@@ -1681,7 +1726,7 @@ def plan():
         want = right_size_mib(used_mib, r["mib"]) if cur_mib else target_mib(r)
         out.append({
             "key": r["key"], "mib": r["mib"], "mount": r["mount"],
-            "mounted": mounted(r["mount"]), "running": app_running(r["app"]),
+            "mounted": mounted(r["mount"]), "running": run_map.get(r["key"], False),
             "mounted_mib": cur_mib, "used_mib": used_mib, "target_mib": want,
             "reclaim_mib": max(0, cur_mib - want) if cur_mib else 0,
             "targets": len(targets), "linked": linked, "broken": broken,
@@ -1745,7 +1790,8 @@ def _ensure_cache_dirs(r):
             continue
         if os.path.isdir(src):
             healed += 1
-            log("HEAL_LINK %s/%s -> %s" % (r["key"], rel, os.readlink(src)))
+            log_throttled(("heal", r["key"], rel),
+                          "HEAL_LINK %s/%s -> %s" % (r["key"], rel, os.readlink(src)))
     return healed
 
 
@@ -2063,9 +2109,11 @@ def daemon():
     while running[0]:
         try:
             load_suspended()
-            # 已释放身份再次运行：按精确多进程判据恢复挂载，避免反复重建振荡
-            for r in roots():
-                if r["key"] in _SOCIAL_SUSPENDED and identity_running(r):
+            rs = roots()
+            exact_run = exact_running_map(rs)
+            # 已释放身份再次精确运行：按精确多进程判据恢复挂载，避免反复重建振荡
+            for r in rs:
+                if r["key"] in _SOCIAL_SUSPENDED and exact_run.get(r["key"]):
                     resume_key(r["key"])
                     if restore_root(r):
                         log("SOCIAL_RESTORE %s" % r["key"])
@@ -2108,11 +2156,17 @@ def daemon():
                         recover_empty_targets(r)
                 apply_learned_quotas()
                 last_quota = time.time()
-            for r in roots():
-                if not mounted(r["mount"]):
-                    if r["key"] not in _SOCIAL_SUSPENDED:
+            # 按需挂载：未挂载卷仅在该身份「精确运行」时创建 ram 设备，
+            # 禁止因同应用其它实例运行而预分配全部身份卷（每个挂载即占满标称物理内存）。
+            candidates = [r for r in rs if not mounted(r["mount"])
+                          and r["key"] not in _SOCIAL_SUSPENDED]
+            if candidates:
+                exact_run = exact_running_map(rs)
+                for r in candidates:
+                    if exact_run.get(r["key"]):
                         restore_root(r)
-                elif FLUSH_MODE == "writeback":
+            for r in rs:
+                if mounted(r["mount"]) and FLUSH_MODE == "writeback":
                     # manual（默认）不回写，仅写入内存盘；关机/手动 flush 强制回写
                     flush_root(r, force=False)
             if time.time() - last_smart >= SMART_TICK_INTERVAL:

@@ -199,6 +199,10 @@ def detach_volume(key, idx=None, force=False):
         if active:
             return {"ok": False, "error": "active symlinks", "targets": active}
     if is_mounted(mnt):
+        # 清理跨文件系统搬迁遗留的 .Trashes（含已删除缓存），减少无谓 RAM 占用
+        trash = os.path.join(mnt, ".Trashes")
+        if os.path.isdir(trash):
+            shutil.rmtree(trash, ignore_errors=True)
         rc, _, err = _run(["/usr/bin/hdiutil", "detach", rec["dev"]], timeout=30)
         if rc != 0:
             rc, _, err = _run(["/sbin/umount", mnt], timeout=15)
@@ -211,11 +215,21 @@ def detach_volume(key, idx=None, force=False):
     return {"ok": True, "key": key}
 
 
+_FS_NOISE = frozenset((".TemporaryItems", ".Trashes", ".fseventsd",
+                       ".DS_Store", ".Spotlight-V100"))
+
+
 def _merge_move(src_path, dst_path):
     """移动目录/文件，同名目录递归合并，避免 shutil.move 嵌套。"""
     if (os.path.isdir(src_path) and not os.path.islink(src_path)
             and os.path.isdir(dst_path) and not os.path.islink(dst_path)):
-        for name in os.listdir(src_path):
+        try:
+            names = os.listdir(src_path)
+        except OSError:
+            return
+        for name in names:
+            if name in _FS_NOISE:
+                continue
             _merge_move(os.path.join(src_path, name), os.path.join(dst_path, name))
         os.rmdir(src_path)
         return
@@ -228,29 +242,53 @@ def _merge_move(src_path, dst_path):
 
 
 def _merge_copy(src_path, dst_path):
-    """RAM→RAM 复制（不删除源），供在线 resize 在卸载旧卷失败时保留旧卷完整数据。"""
+    """RAM→RAM 复制（不删除源）；权限受限的系统隐藏目录保守跳过，不中断上层调度。"""
+    try:
+        _merge_copy_inner(src_path, dst_path)
+    except (PermissionError, OSError):
+        return
+
+
+def _merge_copy_inner(src_path, dst_path):
     if os.path.islink(src_path):
         if os.path.lexists(dst_path):
             os.unlink(dst_path)
         os.symlink(os.readlink(src_path), dst_path)
         return
     if os.path.isdir(src_path):
-        shutil.copytree(src_path, dst_path, dirs_exist_ok=True, symlinks=True)
+        # HFS 系统隐藏目录（.TemporaryItems 等）对普通用户不可读，显式跳过；
+        # 不依赖 shutil.copytree 的 ignore 回调，避免递归进入时 PermissionError 中断整个切换。
+        os.makedirs(dst_path, exist_ok=True)
+        try:
+            names = os.listdir(src_path)
+        except OSError:
+            return
+        for name in names:
+            if name in _FS_NOISE:
+                continue
+            try:
+                _merge_copy(os.path.join(src_path, name), os.path.join(dst_path, name))
+            except (PermissionError, OSError):
+                continue
         return
     shutil.copy2(src_path, dst_path)
 
 
-def _tree_mib(path):
+def _tree_mib(path, cap_mib=None):
     if not os.path.isdir(path):
         return 0.0
     total = 0
-    for dp, _, fn in os.walk(path, followlinks=False):
+    cap_bytes = cap_mib * 1048576.0 if cap_mib is not None else None
+    for dp, dirs, fn in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in _FS_NOISE]
         for name in fn:
             p = os.path.join(dp, name)
             try:
                 total += os.lstat(p).st_size
             except OSError:
                 pass
+            if cap_bytes is not None and total >= cap_bytes:
+                return cap_bytes
     return total / 1048576.0
 
 
@@ -424,6 +462,51 @@ def _cleanup_resize_tmp(mnt):
         return False
 
 
+def reclaim_orphan_ram_images(idx=None, dry_run=False):
+    """回收扩容失败遗留的无挂载 ram:// 映像，释放真实物理内存。
+
+    仅处理 hdiutil info 中 image-path=ram://、无挂载点、且不在当前索引中的
+    /dev/diskN；按本程序档位大小过滤，避免触碰其它程序的临时映像。
+    """
+    idx = idx if idx is not None else load_index()
+    in_use = {str(v.get("dev") or "") for v in idx["volumes"].values()
+              if v.get("status") == "active"}
+    rc, out, _ = _run(["/usr/bin/hdiutil", "info"], timeout=15)
+    if rc != 0 or not out:
+        return {"ok": False, "error": "hdiutil info failed", "ejected": []}
+    ejected = []
+    for block in out.split("=" * 20):
+        if "image-path" not in block or "ram://" not in block:
+            continue
+        dev = ""
+        mount_point = ""
+        blocks = 0
+        for line in block.splitlines():
+            s = line.strip()
+            if s.startswith("/dev/disk"):
+                parts = s.split()
+                if parts:
+                    dev = parts[0]
+                    mount_point = parts[1] if len(parts) > 1 else ""
+            elif s.startswith("blockcount"):
+                try:
+                    blocks = int(s.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+        if not dev or dev in in_use or blocks <= 0 or mount_point:
+            continue
+        mib = blocks / 2048.0
+        if mib < MIN_VOL_MIB or mib > MAX_VOL_MIB * 2 or mib % 32:
+            continue
+        if dry_run:
+            ejected.append({"dev": dev, "mib": mib, "dry_run": True})
+            continue
+        d, _, _ = _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
+        if d == 0:
+            ejected.append({"dev": dev, "mib": mib})
+    return {"ok": True, "ejected": ejected, "freed_mib": round(sum(x["mib"] for x in ejected), 1)}
+
+
 def resize_volume(key, new_size_mib, idx=None):
     """独立卷在线扩容：新建大卷 → 全量迁移 → 切软链 → 卸载旧卷 → 归还原 key。"""
     idx = idx if idx is not None else load_index()
@@ -556,16 +639,26 @@ def _under(path, roots):
                for r in roots if r)
 
 
-def _ensure_app_volume(app, policy, idx, auto_grow=True):
+def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
-    want = int(policy.get("size_mib") or 128)
+    reserve = FREE_RESERVE_MIB + 8
+    want = max(int(policy.get("size_mib") or 128),
+               min(MAX_VOL_MIB, int(need_mib + reserve + TIER_STEP_MIB - 1) // TIER_STEP_MIB * TIER_STEP_MIB))
     rec = idx["volumes"].get(key)
     if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
-        if auto_grow and free_mib(rec["mount"]) < FREE_RESERVE_MIB and int(rec["size_mib"]) < MAX_VOL_MIB:
-            grow = resize_volume(key, min(MAX_VOL_MIB, int(rec["size_mib"]) + TIER_STEP_MIB), idx)
-            if not grow.get("ok"):
-                return None, grow.get("error")
-            rec = idx["volumes"][key]
+        if auto_grow:
+            target_free = max(FREE_RESERVE_MIB, need_mib + reserve)
+            free = free_mib(rec["mount"])
+            if free < target_free and int(rec["size_mib"]) < MAX_VOL_MIB:
+                # 按「当前已用 + 待迁移体积 + 余量」一次算足目标档位，单轮最多扩一次
+                need_total = max(0.0, int(rec["size_mib"]) - free) + target_free
+                want_mib = min(MAX_VOL_MIB,
+                               max(int(rec["size_mib"]) + TIER_STEP_MIB,
+                                   int(need_total + TIER_STEP_MIB - 1) // TIER_STEP_MIB * TIER_STEP_MIB))
+                grow = resize_volume(key, want_mib, idx)
+                if not grow.get("ok"):
+                    return None, grow.get("error")
+                rec = idx["volumes"][key]
         rec["app"] = app
         save_index(idx)
         return rec, None
@@ -573,6 +666,8 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True):
     if not r.get("ok"):
         return None, r.get("error")
     idx["volumes"][key]["app"] = app
+    # 自动重建卷给足迁移与软链切换窗口，避免同一守护「创建→判空→释放」振荡
+    idx["volumes"][key]["auto_rebuild_at"] = time.time()
     save_index(idx)
     return idx["volumes"][key], None
 
@@ -606,6 +701,7 @@ def heal_missing_volumes(idx=None):
         r = create_volume(key, int(rec.get("size_mib") or 64), idx)
         if r.get("ok"):
             idx["volumes"][key]["app"] = rec.get("app") or key
+            idx["volumes"][key]["auto_rebuild_at"] = time.time()
             # 重建卷内目标目录，恢复原有软链；writeback 目标从 backing 回灌
             for tkey, e in idx["targets"].items():
                 if e.get("vol_key") != key:
@@ -682,7 +778,26 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     if not targets:
         return {"ok": True, "app": app, "vol_key": pol["vol_key"], "results": [],
                 "switched": [], "already": [], "skipped": [], "failed": []}
-    rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow)
+    # 容量预判：按待迁移真实目录体积预先扩容，避免复制中途 No space left on device
+    # 导致「建卷→复制失败→判空→释放→重建」的振荡与 ioreg 抖动。
+    cap_mib = float(MAX_VOL_MIB - FREE_RESERVE_MIB - 8)
+    need_mib = 0.0
+    oversize = set()
+    for t in targets:
+        if t.get("volatile_volume"):
+            continue
+        src = t["src"]
+        rp = os.path.realpath(src) if os.path.islink(src) else src
+        if not os.path.isdir(rp):
+            continue
+        if os.path.islink(src) and not _under(rp, _managed_roots(t)):
+            continue
+        sz = _tree_mib(rp, cap_mib=cap_mib + 1)
+        if sz > cap_mib:
+            oversize.add(str(t["key"]))
+        else:
+            need_mib += sz
+    rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow, need_mib=need_mib)
     if not rec:
         return {"ok": False, "error": "volume prepare failed: %s" % err, "app": app,
                 "vol_key": pol["vol_key"]}
@@ -693,6 +808,10 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
         if t.get("volatile_volume"):
             skipped.append(tkey)
             results.append({"key": tkey, "status": "volatile_external"})
+            continue
+        if tkey in oversize:
+            skipped.append(tkey)
+            results.append({"key": tkey, "status": "oversize", "size_mib": cap_mib})
             continue
         src = t["src"]
         dest = os.path.join(rec["mount"], tkey)
@@ -834,17 +953,64 @@ APP_DISCOVERY_RULES = (
 )
 
 
+_DISCOVER_CACHE = {}
+_DISCOVER_TTL = 60.0
+
+
+def _discover_tree_fp(home):
+    """浅层目录 mtime 指纹：识别新增/删除容器或 profile，避免缓存遮蔽新身份。"""
+    sig = []
+    for rel in ("", "Library", "Library/Containers", "Library/Application Support", ".config"):
+        d = os.path.join(home, rel) if rel else home
+        try:
+            st = os.stat(d)
+            sig.append((rel, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((rel, 0, 0))
+    return tuple(sig)
+
+
 def discover_identities(home=None):
     """跨机通用路径与实例发现：调用通用识别引擎，不绑定本机、不硬编码应用清单。"""
     if home is None and os.environ.get("WB_RAM_PARTITIONS_FAKE") == "1":
         return []
     home = home or os.path.expanduser("~")
+    p = os.path.join(HERE, ".ram_discover.py")
+    try:
+        fp = _discover_tree_fp(home)
+        key = (home, os.path.getmtime(p), os.path.getsize(p), fp)
+        key_sig = [home, os.path.getmtime(p), os.path.getsize(p), [list(x) for x in fp]]
+    except OSError:
+        key, key_sig = (home, 0, 0, ()), [home, 0, 0, []]
+    hit = _DISCOVER_CACHE.get(key)
+    if hit is not None and time.time() - hit[0] < _DISCOVER_TTL:
+        return hit[1]
+    # 跨进程短 TTL 缓存写到内存盘 WBVolatileLogs（零真实盘写入），
+    # 让 UI 快照中 partitions_data 与 identities_data 复用同一次全盘发现。
+    disk_cache = None
+    if home == os.path.expanduser("~"):
+        try:
+            vdir = os.path.join(RAM_HOME, "WBVolatileLogs")
+            if is_mounted(vdir):
+                disk_cache = os.path.join(vdir, "discover_identities_cache.json")
+                with open(disk_cache, encoding="utf-8") as f:
+                    dc = json.load(f)
+                if dc.get("key") == key_sig and time.time() - float(dc.get("ts", 0)) < _DISCOVER_TTL:
+                    uniq = dc.get("items") or []
+                    _DISCOVER_CACHE[key] = (time.time(), uniq)
+                    return uniq
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         import importlib.util
-        p = os.path.join(HERE, ".ram_discover.py")
-        sp = importlib.util.spec_from_file_location("wb_ram_discover_generic", p)
-        mod = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(mod)
+        mod_cache = _DISCOVER_CACHE.get(("mod", key))
+        if mod_cache is None:
+            sp = importlib.util.spec_from_file_location("wb_ram_discover_generic", p)
+            mod = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(mod)
+            mod_cache = mod
+            _DISCOVER_CACHE[("mod", key)] = mod_cache
+        mod = mod_cache
         out = []
         managed = set()
         try:
@@ -876,6 +1042,16 @@ def discover_identities(home=None):
             if k not in seen:
                 seen.add(k)
                 uniq.append(x)
+        now = time.time()
+        _DISCOVER_CACHE[key] = (now, uniq)
+        if disk_cache:
+            try:
+                tmp = disk_cache + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"key": key_sig, "ts": now, "items": uniq}, f, ensure_ascii=False)
+                os.replace(tmp, disk_cache)
+            except OSError:
+                pass
         return uniq
     except Exception:
         pass
@@ -1042,15 +1218,143 @@ def sync_finder_root(idx=None, targets=None, include_identities=True):
 
 _RESIZE_FAIL_AT = {}
 _RESIZE_COOLDOWN_SEC = 300
+CONSOLIDATE_UTIL_RATIO = 0.30
+ANTI_SWAP_THRESHOLD_MIB = 512.0
 
 
-def auto_scale_volumes(idx=None):
-    """周期自扩容与低负载缩容：仅依据本卷使用率，不依赖其它程序退出。"""
+def _swap_used_mib():
+    """读取内核真实 Swap 已用量（MiB），用于反 Swap 扩容门控。"""
+    try:
+        rc, out, _ = _run(["/usr/sbin/sysctl", "vm.swapusage"], timeout=3)
+        if rc != 0:
+            return 0.0
+        m = re.search(r"used\s*=\s*([\d.]+)M", out or "")
+        return float(m.group(1)) if m else 0.0
+    except Exception:
+        return 0.0
+
+
+def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
+                   swap_mib=None, max_moves=16):
+    """全卷池化智能调度：所有分区统一视作可借用/承接的内存池。
+
+    1. 爆满卷优先把静默目标 RAM→RAM 分流到多个富余卷（不限单区），先分流后扩容；
+    2. 低利用卷把静默目标合并到其它卷，腾空后整卷卸载归还真实物理内存；
+    3. 全程仅 RAM→RAM 搬运 + 原子换链，零 backing/SSD 写入、0 悬空；
+    4. Swap 压力 >= ANTI_SWAP_THRESHOLD_MIB 时缩短静默门限并加速回收。
+    """
     idx = idx if idx is not None else load_index()
+    swap_mib = _swap_used_mib() if swap_mib is None else float(swap_mib)
+    anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
+    idle = min(float(idle_sec), 30.0) if anti_swap else float(idle_sec)
+    vols = {}
+    for k, rec in idx["volumes"].items():
+        if "__resize" in k or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+            continue
+        size = float(rec.get("size_mib") or 0)
+        vols[k] = {"size": size, "free": free_mib(rec["mount"]), "mount": rec["mount"],
+                   "kind": rec.get("kind", "partition"), "root": os.path.realpath(rec["mount"]),
+                   "auto_rebuild_at": float(rec.get("auto_rebuild_at") or 0)}
+    t_by_vol = {k: [] for k in vols}
+    for tkey, e in idx["targets"].items():
+        vk = e.get("vol_key")
+        if vk not in vols:
+            continue
+        src, dest = e.get("src") or "", e.get("dest") or ""
+        if not (os.path.islink(src) and os.path.realpath(src) == os.path.realpath(dest)):
+            continue
+        rp = os.path.realpath(dest)
+        root = vols[vk]["root"]
+        if rp != root and not rp.startswith(root + os.sep):
+            continue
+        t_by_vol[vk].append({"key": tkey, "src": src, "dest": dest,
+                             "backing": e.get("backing") or "",
+                             "app": e.get("app_key") or vk,
+                             "size_mib": max(0.01, round(_tree_mib(dest), 2)),
+                             "age": path_max_age(dest)})
+    moved, released = [], []
+
+    def pick_donor(need, exclude):
+        cands = [(v["free"] - need - reserve_mib, -v["free"], k)
+                 for k, v in vols.items() if k not in exclude
+                 and v["free"] >= need + reserve_mib]
+        if not cands:
+            return None
+        cands.sort(reverse=True)
+        return cands[0][2]
+
+    def move_one(item, from_key, to_key):
+        dest = os.path.join(vols[to_key]["mount"], item["key"])
+        if os.path.isdir(dest) and os.listdir(dest):
+            return False
+        t = {"key": item["key"], "src": item["src"], "backing": item["backing"], "app": item["app"]}
+        r = _move_linked_dir(t, to_key, dest, item["dest"], idx)
+        if not r.get("ok"):
+            return False
+        vols[to_key]["free"] = max(0.0, vols[to_key]["free"] - item["size_mib"])
+        vols[from_key]["free"] = min(vols[from_key]["size"], vols[from_key]["free"] + item["size_mib"])
+        moved.append({"key": item["key"], "from": from_key, "to": to_key,
+                      "size_mib": item["size_mib"]})
+        return True
+
+    # 1) 爆满卷 → 全池多个富余卷分流（按静默目标从大到小）
+    for vk in sorted(vols, key=lambda k: vols[k]["free"]):
+        if len(moved) >= max_moves:
+            break
+        if vols[vk]["free"] >= reserve_mib + 8:
+            continue
+        for item in sorted(t_by_vol[vk], key=lambda x: -x["size_mib"]):
+            if len(moved) >= max_moves:
+                break
+            if item["age"] < idle:
+                continue
+            dk = pick_donor(item["size_mib"], {vk})
+            if dk:
+                move_one(item, vk, dk)
+
+    # 2) 低利用卷 → 合并到其它卷并整卷卸载回收真实内存
+    for vk in sorted(t_by_vol,
+                     key=lambda k: (vols[k]["size"] - vols[k]["free"]) / max(1.0, vols[k]["size"])):
+        if len(moved) >= max_moves or vk not in vols:
+            break
+        if vols[vk]["kind"] == "shared":
+            continue
+        util = (vols[vk]["size"] - vols[vk]["free"]) / max(1.0, vols[vk]["size"])
+        if util >= (0.55 if anti_swap else CONSOLIDATE_UTIL_RATIO):
+            continue
+        items = sorted(t_by_vol[vk], key=lambda x: -x["size_mib"])
+        if any(i["age"] < idle for i in items):
+            continue
+        ok_all = True
+        for item in items:
+            dk = pick_donor(item["size_mib"], {vk})
+            if not dk or not move_one(item, vk, dk):
+                ok_all = False
+                break
+        if (ok_all and not [e for e in idx["targets"].values() if e.get("vol_key") == vk]
+                and time.time() - vols[vk]["auto_rebuild_at"] >= 300):
+            d = detach_volume(vk, idx, force=True)
+            if d.get("ok"):
+                released.append({"key": vk, "mib": int(vols[vk]["size"])})
+                vols.pop(vk, None)
+    if moved or released:
+        save_index(idx)
+        sync_finder_root(idx)
+    return {"ok": True, "moved": moved, "released": released,
+            "freed_mib": round(sum(r["mib"] for r in released), 1),
+            "swap_mib": swap_mib, "anti_swap": anti_swap}
+
+
+def auto_scale_volumes(idx=None, swap_mib=None):
+    """周期自扩容与低负载缩容：先池化调度，Swap 高压时禁止新增真实内存占用。"""
+    idx = idx if idx is not None else load_index()
+    swap_mib = _swap_used_mib() if swap_mib is None else float(swap_mib)
+    anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
     events = []
     now = time.time()
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or rec.get("kind") == "shared" or not is_mounted(rec["mount"]):
+        if ("__resize" in key or rec.get("status") != "active" or rec.get("kind") == "shared"
+                or not is_mounted(rec["mount"])):
             continue
         if now - _RESIZE_FAIL_AT.get(key, 0) < _RESIZE_COOLDOWN_SEC:
             continue  # 卷忙导致 detach 失败时冷却，避免每周期反复建/删临时卷
@@ -1058,6 +1362,8 @@ def auto_scale_volumes(idx=None):
         free = free_mib(rec["mount"])
         used = max(0.0, size - free)
         if free < FREE_RESERVE_MIB and size < MAX_VOL_MIB:
+            if anti_swap:
+                continue  # 系统 Swap 高压：不再扩张内存盘，交给 pool_rebalance 分流/回收
             nxt = min(MAX_VOL_MIB, size + TIER_STEP_MIB)
             r = resize_volume(key, nxt, idx)
             if r.get("ok"):
@@ -1087,7 +1393,8 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120):
     pol = policies(idx)
     moved = []
     vols = {k: free_mib(v["mount"]) for k, v in idx["volumes"].items()
-            if v.get("status") == "active" and v.get("kind") != "shared" and is_mounted(v["mount"])}
+            if "__resize" not in k and v.get("status") == "active"
+            and v.get("kind") != "shared" and is_mounted(v["mount"])}
     for app, p in pol.items():
         key = p["vol_key"]
         if key not in vols:
@@ -1139,7 +1446,7 @@ def path_max_age(path, max_files=300):
     """目录内最近写入距今秒数；用于跨卷搬运前禁止触碰活跃目录。"""
     if not path or not os.path.isdir(path):
         return 0.0
-    latest = time.time()
+    latest = 0.0  # 取最近一次写入（max mtime），不得被历史旧文件误判为静默
     count = 0
     for dp, _, names in os.walk(path, followlinks=False):
         for fn in names:
@@ -1147,10 +1454,14 @@ def path_max_age(path, max_files=300):
                 st = os.lstat(os.path.join(dp, fn))
             except OSError:
                 continue
-            latest = min(latest, st.st_mtime)
+            latest = max(latest, st.st_mtime)
             count += 1
             if count >= max_files:
-                return round(max(0.0, time.time() - latest), 1)
+                break
+        if count >= max_files:
+            break
+    if latest <= 0:
+        return 1e9  # 空目录视为静默
     return round(max(0.0, time.time() - latest), 1)
 
 
@@ -1162,7 +1473,7 @@ def volume_activity(idx, key, max_files=300):
     now = time.time()
     roots = [e.get("dest") or "" for e in idx["targets"].values()
              if e.get("vol_key") == key and e.get("dest")]
-    latest = now
+    latest = 0.0  # 最近写入时间；旧文件不得掩盖活跃写入
     items = []
     for root in roots:
         if not os.path.isdir(root):
@@ -1175,7 +1486,7 @@ def volume_activity(idx, key, max_files=300):
                     st = os.lstat(p)
                 except OSError:
                     continue
-                latest = min(latest, st.st_mtime)
+                latest = max(latest, st.st_mtime)
                 items.append((os.path.relpath(p, root), int(st.st_size), int(st.st_mtime_ns)))
                 count += 1
                 if count >= max_files:
@@ -1311,6 +1622,8 @@ def main():
     sub.add_parser("shared")
     sub.add_parser("scale")
     sub.add_parser("balance")
+    sub.add_parser("pool")
+    sub.add_parser("orphans")
     rc = sub.add_parser("reclaim")
     rc.add_argument("--key", required=True)
     sw = sub.add_parser("switch")
@@ -1331,6 +1644,10 @@ def main():
         res = reclaim_idle_volume(a.key, idx)
     elif a.cmd == "scale":
         res = auto_scale_volumes(idx)
+    elif a.cmd == "pool":
+        res = pool_rebalance(idx)
+    elif a.cmd == "orphans":
+        res = reclaim_orphan_ram_images(idx)
     elif a.cmd == "balance":
         res = auto_balance(idx)
     elif a.cmd == "switch":

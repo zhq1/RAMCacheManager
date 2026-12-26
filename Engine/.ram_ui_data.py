@@ -317,12 +317,12 @@ def _commit_new_sub_defaults():
 
 
 def _smart_hint(ident, key):
-    """返回最近一次智能分析对目标的可解释结论，供悬浮说明展示。"""
-    rep = _smart_report()
-    day = rep.get("day", "")
-    if _SMART_HINT_CACHE.get("day") != day or rep.get("last_day") != day:
+    """返回最近一次智能分析对目标的可解释结论，供悬浮说明展示（按天缓存报告）。"""
+    cached = _SMART_HINT_CACHE.get("map")
+    if cached is None:
         M = _load("wb_ui_smart_update", ".ram_smart_update.py")
         raw = M._read_report() if M else {}
+        day = raw.get("day", "")
         mapping = {"%s|%s" % (d.get("id"), d.get("key")): d
                    for d in (raw.get("decisions") or [])}
         _SMART_HINT_CACHE.clear()
@@ -1198,6 +1198,9 @@ def _parent_covered_target(t, apps):
                 for cand in apps.TARGETS:
                     if cand["key"] != t["key"] and os.path.realpath(cand["src"]) == target:
                         return cand
+                # 通用覆盖判据：父目录软链已进入内存盘根，即使父目标不在 TARGETS
+                # 清单中（如用户手工链接或旧版本迁移残留），仍禁止子目录重复建链
+                return {"key": os.path.basename(target), "src": p, "ram": target}
         p = os.path.dirname(p)
     return None
 

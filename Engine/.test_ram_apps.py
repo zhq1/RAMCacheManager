@@ -50,8 +50,10 @@ class TestRamAppsContracts(unittest.TestCase):
         for x in t:
             groups[x["group"]] = groups.get(x["group"], 0) + 1
         self.assertEqual(groups, {"QQ": 4, "WorkBuddy": 5, "系统缓存": 7,
-                                  "开发缓存": 16, "Safari": 2}, groups)
-        self.assertEqual(len(t), 34)
+                                  "开发缓存": 15, "Safari": 2}, groups)
+        self.assertEqual(len(t), 33)
+        # D-01：不得整体链接 ~/.cache（fontconfig 常驻 mmap 会锁死 dev 卷）
+        self.assertNotIn("dev/dotcache", {x["name"] for x in t})
         # 上游补齐的 4 个开发者预设逐项在列且限额一致
         by_name = {x["name"]: x for x in t}
         for name, rel in (("dev/cocoapods", ".cocoapods/repos"),
@@ -364,7 +366,7 @@ class TestRamAppsBehavior(unittest.TestCase):
         # 子进程使用隔离的临时 settings，不把真实机器动态用户目录计入固定清单
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
-        self.assertEqual(d["targets"], 34)
+        self.assertEqual(d["targets"], 33)
         self.assertIn("items", d)
         self.assertEqual(len(d.get("sensitive_local", [])), 4)
         self.assertTrue(all(not x["linked"] for x in d["sensitive_local"]),

@@ -50,15 +50,34 @@ KERNEL_RUNTIME = os.environ.get(
     os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"), ".wb_runtime", "ram_io_kernel.json"))
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
 KERNEL_RUNTIME_MAX_AGE = float(os.environ.get("WB_RAM_IO_KERNEL_MAX_AGE", "8"))
-KERNEL_PERSIST_INTERVAL = 60.0
+KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_PERSIST_INTERVAL", "15"))
 _LAST_KERNEL_PERSIST = 0.0
 PHYS_KERNEL_RUNTIME = os.path.join(os.path.dirname(KERNEL_RUNTIME), "ram_io_phys_kernel.json")
 # 重启后内存盘 runtime 会被清空，物理盘当日累计必须在 SSD 低频节流留档（约 300B/60s）
 # 才能跨同日重启续接，否则当日读写会在重启瞬间归零。
 PHYS_KERNEL_PERSIST = os.environ.get("WB_RAM_IO_PHYS_PERSIST",
                                     os.path.join(os.path.dirname(STATE), "ram_io_phys_kernel_persist.json"))
-PHYS_KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_PHYS_PERSIST_INTERVAL", "60"))
+PHYS_KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_PHYS_PERSIST_INTERVAL", "15"))
 _LAST_PHYS_PERSIST = 0.0
+_WAL_MOD = None
+
+
+def _wal():
+    """延迟加载崩溃安全当日 WAL（仅低频落盘时调用）。"""
+    global _WAL_MOD
+    if _WAL_MOD is None:
+        p = os.path.join(HERE, ".ram_daily_stats.py")
+        spec = importlib.util.spec_from_file_location("wb_daily_stats_wal", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WAL_MOD = mod
+    if os.environ.get("WB_RAM_DAILY_WAL"):
+        _WAL_MOD.WAL = os.environ["WB_RAM_DAILY_WAL"]
+    else:
+        # 跟随 STATE 派生 WAL 目录：隔离测试改 STATE 即自动隔离，避免混入宿主真实累计
+        _WAL_MOD.WAL = os.path.join(os.path.dirname(STATE), "daily_stats.jsonl")
+    _WAL_MOD.LOG_DIR = os.path.dirname(_WAL_MOD.WAL)
+    return _WAL_MOD
 PHYS_RATE_WINDOW = 12.0
 PHYS_RUNTIME_MAX_AGE = 20.0
 
@@ -267,11 +286,21 @@ def kernel_sample(now=None, raw=None, force_persist=False):
                   "today_mib_r": 0, "devices": rt.get("devices") if isinstance(rt.get("devices"), dict) else {},
                   "ts": rts, "rate_r": 0.0, "rate_w": 0.0,
                   "carried_estimates": bool((ks or {}).get("carried_estimates"))}
+            try:
+                merged = _wal().merge_max("ram_kernel", ks, ("today_r", "today_w"), day=day)
+                ks["today_r"], ks["today_w"] = int(merged["today_r"]), int(merged["today_w"])
+            except Exception:
+                pass
         if not ks or not ks.get("day"):
             est_r, est_w = _kernel_estimate_today(now)
             ks = {"day": day, "today_r": int(est_r), "today_w": int(est_w),
                   "devices": devices, "ts": float(now),
                   "rate_r": 0.0, "rate_w": 0.0, "carried_estimates": True}
+            try:
+                merged = _wal().merge_max("ram_kernel", ks, ("today_r", "today_w"), day=day)
+                ks["today_r"], ks["today_w"] = int(merged["today_r"]), int(merged["today_w"])
+            except Exception:
+                pass
         elif ks.get("day") != day:
             ks = {"day": day, "today_r": 0, "today_w": 0,
                   "devices": devices, "ts": float(now),
@@ -316,6 +345,12 @@ def kernel_sample(now=None, raw=None, force_persist=False):
         _kernel_write_runtime(now, day, ks["today_r"], ks["today_w"],
                               ks.get("rate_r", 0.0), ks.get("rate_w", 0.0), devices)
         if force_persist or (now - _LAST_KERNEL_PERSIST >= KERNEL_PERSIST_INTERVAL):
+            # WAL 先于 state 落盘并 fsync：崩溃时两者取最大值，当日累计不回退
+            try:
+                _wal().record("ram_kernel", {"today_r": ks["today_r"], "today_w": ks["today_w"]},
+                              day=day, ts=now)
+            except Exception:
+                pass
             if _dump(_kernel_state_path(), state):
                 _LAST_KERNEL_PERSIST = now
         return kernel_summary(now=now)
@@ -503,6 +538,13 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
                 rate_r, rate_w = inst_r, inst_w
     today_r = carry_r + max(0, cum_r - start_r)
     today_w = carry_w + max(0, cum_w - start_w)
+    try:
+        # WAL 单调兜底：SSD 留档与 RAM runtime 同时损坏/滞后时恢复当日累计
+        merged = _wal().merge_max("phys_kernel", {"today_r": today_r, "today_w": today_w},
+                                  ("today_r", "today_w"), day=day)
+        today_r, today_w = int(merged["today_r"]), int(merged["today_w"])
+    except Exception:
+        pass
     out = {
         "ok": True, "disks": int(ph["disks"]),
         "read_bytes": cum_r, "write_bytes": cum_w,
@@ -524,8 +566,13 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
         os.replace(tmp, PHYS_KERNEL_RUNTIME)
     except OSError:
         pass
-    # 低频 SSD 留档：仅重启后需要接续当日累计，60s 节流避免增加磁盘写入
+    # 崩溃安全 WAL + 低频 SSD 留档：重启后接续当日累计
     if force_persist or now - _LAST_PHYS_PERSIST >= PHYS_KERNEL_PERSIST_INTERVAL:
+        try:
+            _wal().record("phys_kernel", {"today_r": today_r, "today_w": today_w},
+                          day=day, ts=now)
+        except Exception:
+            pass
         rec = {"day": day, "boot_ts": boot, "today_r": today_r, "today_w": today_w,
                "read_bytes": cum_r, "write_bytes": cum_w,
                "start_r": start_r, "start_w": start_w, "ts": float(now)}
