@@ -1355,12 +1355,7 @@ def links_data():
             if running:
                 reason = "已保存设置，%s 退出后自动生效" % t["app"]
             else:
-                try:
-                    cr = apps.chrome_running()
-                except Exception:
-                    cr = False
-                reason = ("已保存设置，默认 Chrome 退出后自动扩容并纳入" if cr
-                          else "已保存设置，内存盘就绪/扩容完成后自动纳入")
+                reason = "已保存设置，内存盘就绪/自动扩容后独立纳入（不依赖 Chrome）"
         elif pending_want is False:
             reason = "已保存设置，%s 退出后断开并还原" % t["app"]
         out.append({
@@ -1528,12 +1523,7 @@ def link_action(action, key):
                 cap = int(req.get("cap_mib") or 0)
             except Exception:
                 pass
-            chrome_note = ""
-            try:
-                if apps.chrome_running():
-                    chrome_note = "（默认 Chrome 运行中，退出后自动扩容并纳入）"
-            except Exception:
-                chrome_note = ""
+            chrome_note = "（自动扩容，不需等待 Chrome 或其它程序退出）"
             if over:
                 msg = ("内存盘容量不足（需 %.1f MiB，可用 %.1f MiB）：已保存为待生效，但所需容量超过自动扩容上限 %d MiB，"
                        "请减少同时纳入的目录或在设置页调大容量档位" % (need_mib, avail_mib, cap))

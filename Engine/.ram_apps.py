@@ -1380,6 +1380,21 @@ def _restore_backing_no_nest(backing, src):
     return _merge(backing, src)
 
 
+def _merge_move(src_path, dst_path):
+    """移动目录/文件并在同名目录冲突时递归合并，避免 shutil.move 把子目录塞进同名目录。"""
+    if os.path.isdir(src_path) and not os.path.islink(src_path) and os.path.isdir(dst_path) and not os.path.islink(dst_path):
+        for name in os.listdir(src_path):
+            _merge_move(os.path.join(src_path, name), os.path.join(dst_path, name))
+        os.rmdir(src_path)
+        return
+    if os.path.lexists(dst_path):
+        if os.path.isdir(dst_path) and not os.path.islink(dst_path):
+            shutil.rmtree(dst_path)
+        else:
+            os.unlink(dst_path)
+    shutil.move(src_path, dst_path)
+
+
 def migrate(only_names=None, targets=None):
     if not ram_mounted():
         print("错误：内存盘未挂载，先执行 Scripts/内存盘.command ensure", file=sys.stderr)
@@ -1396,6 +1411,40 @@ def migrate(only_names=None, targets=None):
             print("SKIP linked %s" % t["name"])
             continue
         if os.path.islink(src):
+            # 已回退到物理 backing 的托管软链：每个程序可独立再次纳入内存盘，
+            # 不再因「拒绝覆盖符号链接」永久卡在待生效（与 Chrome 或其它程序无关）。
+            if os.path.realpath(src) == os.path.realpath(backing) and os.path.isdir(backing):
+                need = dir_size(backing)
+                avail = ram_avail_bytes()
+                if avail and not capacity_fits_bytes(need, avail):
+                    print("SKIP capacity %s（需 %.1f MiB，内存盘可用 %.1f MiB；自动扩容完成后重试，不依赖 Chrome）"
+                          % (t["name"], need / 1048576.0, avail / 1048576.0))
+                    failures += 1
+                    continue
+                ok, why = ensure_target(t)
+                if not ok:
+                    print("错误：迁移 %s 准备目录失败: %s" % (t["name"], why), file=sys.stderr)
+                    failures += 1
+                    continue
+                try:
+                    for entry in os.listdir(backing):
+                        _merge_move(os.path.join(backing, entry), os.path.join(ram, entry))
+                    os.unlink(src)
+                    os.symlink(ram, src)
+                except OSError as e:
+                    # 中途失败：把已移入内存盘的内容搬回 backing 并恢复原软链，不丢数据
+                    for entry in list(os.listdir(ram)):
+                        try:
+                            _merge_move(os.path.join(ram, entry), os.path.join(backing, entry))
+                        except OSError:
+                            pass
+                    if not os.path.lexists(src):
+                        os.symlink(backing, src)
+                    print("错误：迁移 %s 从 backing 恢复失败: %s" % (t["name"], e), file=sys.stderr)
+                    failures += 1
+                    continue
+                print("MIGRATED %s [%s] -> %s（从物理 backing 独立纳入）" % (t["name"], t["policy"], ram))
+                continue
             print("错误：%s 是指向其它位置的符号链接，拒绝覆盖" % src, file=sys.stderr)
             failures += 1
             continue
@@ -1408,7 +1457,7 @@ def migrate(only_names=None, targets=None):
         need = dir_size(src)
         avail = ram_avail_bytes()
         if avail and not capacity_fits_bytes(need, avail):
-            print("SKIP capacity %s（需 %.1f MiB，内存盘可用 %.1f MiB；先退出 Chrome 扩容后重试）"
+            print("SKIP capacity %s（需 %.1f MiB，内存盘可用 %.1f MiB；自动扩容完成后重试，不依赖 Chrome）"
                   % (t["name"], need / 1048576.0, avail / 1048576.0))
             failures += 1
             continue
@@ -1476,6 +1525,9 @@ def rollback(only_names=None, targets=None):
         src, ram, backing = t["src"], t["ram"], t["backing"]
         if linked(src, ram):
             os.unlink(src)
+        elif os.path.islink(src) and os.path.realpath(src) == os.path.realpath(backing):
+            # 已回退到物理 backing：无需再操作，属于已断开状态
+            continue
         elif os.path.islink(src):
             print("错误：%s 指向非本方案目标，跳过" % src, file=sys.stderr)
             continue

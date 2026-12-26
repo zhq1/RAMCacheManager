@@ -1066,7 +1066,9 @@ ensure() {
       LOW_STREAK=0
       allow_shrink=1
     fi
-    if default_chrome_running || { [ "$want" -lt "$mounted" ] && [ "$allow_shrink" -ne 1 ]; }; then
+    # 仅「降档」受 Chrome 退出边沿约束；「扩容」按任一程序的待纳入需求即时执行，不等待 Chrome，
+    # 保证每个程序独立加入内存盘、互不牵连。扩容采用先复制后切换（resize_ram），不丢数据。
+    if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then
       PENDING_RESIZE=1
       write_state
       log "期望 ${want}MiB / 当前 ${mounted}MiB，占用 ${CUR_TOTAL_MIB}MiB；可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行（${LOW_STREAK}/${LOW_STREAK_NEED} 次低占用，pending_resize=1）"

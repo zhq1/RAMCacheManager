@@ -31,6 +31,8 @@ def plan(env_extra):
     env.update({
         "WB_RAM_MNT": "/nonexistent_ram_plan",
         "WB_RAM_STATE_FILE": "/nonexistent_ram_plan/state",
+        "WB_RAM_HOME": "/nonexistent_ram_plan",
+        "WB_RAM_CAPACITY_FLOOR_MIB": "0",
         "WB_RAM_AVAIL_MIB": "8000",
         "WB_RAM_PHYS_MIB": "16384",
     })
@@ -140,9 +142,11 @@ class RamSmartTest(unittest.TestCase):
             self.assertEqual(json.loads(out.stdout)["deleted_files"], 0)
             self.assertTrue(os.path.exists(p))
 
-    def test_s09_chrome_running_blocks_resize(self):
+    def test_s09_chrome_running_blocks_downscale_only(self):
+        """仅降档受 Chrome 退出边沿约束；扩容按任一程序需求即时执行，互不牵连。"""
         s = read("Scripts/chrome_ram_disk.sh")
-        self.assertIn("if default_chrome_running || { [ \"$want\" -lt \"$mounted\" ] && [ \"$allow_shrink\" -ne 1 ]; }; then", s)
+        self.assertIn('if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then', s)
+        self.assertNotIn('if default_chrome_running || { [ "$want" -lt "$mounted" ]', s)
         self.assertIn("可变区已独立轮转（无需关闭程序即可清理），整卷降档由 Chrome 退出边沿自动执行", s)
 
     def test_s10_existing_capacity_matrix_unchanged(self):

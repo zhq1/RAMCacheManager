@@ -1509,30 +1509,60 @@ def plan():
 
 
 def _ensure_cache_dirs(r):
-    """重挂/缩容后重建 cache/log 在内存盘的空目录骨架，修复已建缓存 symlink 悬空断链。
+    """重挂/缩容后修复指向内存盘但目标缺失的断链。
 
+    cache/log 空盘起步：重建空目录；media（头像/表情/图片等）必须从磁盘 backing 回灌，
+    否则只建空目录会让 QQ 头像、表情等用户数据消失（2026-12-26 头像不显示根因）。
     只处理“真实路径是规范 rel_symlink 指向内存盘、但目标目录缺失”的断链；不动未迁移目录。
     """
     if not mounted(r["mount"]):
         return 0
+    entries = [(rel, kind, resolve_target(r, rel)) for rel, kind in plan_targets(r)]
+    # plan_targets 会漏掉已迁走的符号链接（os.walk 不跟随、wx_filter_paths 过滤链接），
+    # 必须再全量扫描断链，否则重挂/缩容后这些目录会永久悬空（QQ 头像、微信视频/表情）。
+    seen = {rel for rel, _ in plan_targets(r)}
+    base = r["data_root"]
+    if os.path.isdir(base):
+        for dp, dn, fn in os.walk(base, followlinks=False):
+            for name in dn + fn:
+                p = os.path.join(dp, name)
+                if not os.path.islink(p) or os.path.isdir(p):
+                    continue
+                link = os.readlink(p)
+                idx = link.find(".wx_ramdisk/")
+                if idx < 0:
+                    continue
+                rel = link[idx + len(".wx_ramdisk/"):]
+                if rel.startswith("appdata/"):
+                    rel = APP_PREFIX + rel[len("appdata/"):]
+                if not rel or rel in seen:
+                    continue
+                seen.add(rel)
+                kind = "media" if os.path.isdir(backing_of(r, rel)) else "cache"
+                entries.append((rel, kind, p))
     healed = 0
-    for rel, kind in plan_targets(r):
-        if kind not in ("cache", "log"):
-            continue
-        src = resolve_target(r, rel)
+    for rel, kind, src in entries:
         if not os.path.islink(src):
             continue
-        if os.readlink(src) != rel_symlink(rel):
+        if ".wx_ramdisk" not in os.readlink(src):
             continue
         if os.path.isdir(src):
             continue
+        ram = ram_of(r, rel)
         try:
-            os.makedirs(ram_of(r, rel), exist_ok=True)
+            os.makedirs(os.path.dirname(ram), exist_ok=True)
+            if kind == "media":
+                back = backing_of(r, rel)
+                if os.path.isdir(back):
+                    os.makedirs(ram, exist_ok=True)
+                    _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            else:
+                os.makedirs(ram, exist_ok=True)
         except OSError:
             continue
         if os.path.isdir(src):
             healed += 1
-            log("HEAL_LINK %s/%s -> %s" % (r["key"], rel, rel_symlink(rel)))
+            log("HEAL_LINK %s/%s -> %s" % (r["key"], rel, os.readlink(src)))
     return healed
 
 
@@ -1611,6 +1641,7 @@ def rebalance(only_keys=None, apply=False):
             item["error"] = "mount failed: %s" % why
             continue
         _restore_from_backing(r)
+        _ensure_cache_dirs(r)
         # 只校验 media 字节：cache/log 无 backing、空盘起步，重挂后本就为空，不得因缓存文件
         # 消失而触发整卷回滚重挂（否则每次缩容都会被缓存体积判失败并反复重挂清空）
         media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]

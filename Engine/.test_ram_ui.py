@@ -3253,7 +3253,7 @@ class TestFolderDiscoveryAndRealMetrics(unittest.TestCase):
         self.assertTrue(item["pending"])
         self.assertTrue(item["pending_want"])
         self.assertFalse(item["linked"])
-        self.assertIn("扩容完成后自动纳入", item["reason"])
+        self.assertIn("自动扩容后独立纳入", item["reason"])
         self.assertTrue(item["src_display"].startswith("~"), item["src_display"])
         # 用户自选文件夹容量不足：勾选保留、加入缓存页、申请扩容、不落盘报错
         folders = json.loads(self._run("--smart-folders", env=env).stdout)
@@ -3390,7 +3390,7 @@ print(json.dumps({
                        "def trigger_ram_ensure", "def ram_disk_info", "def _fresh_targets",
                        "def _refresh_targets", "targets if targets is not None else TARGETS"):
             self.assertIn(needle, ap, needle)
-        for needle in ("扩容完成后自动纳入", "内存盘就绪/扩容完成后自动纳入", "src_display"):
+        for needle in ("自动扩容后独立纳入", "已保存设置，内存盘就绪/自动扩容后独立纳入（不依赖 Chrome）", "src_display"):
             self.assertIn(needle, ui, needle)
         for needle in ("capacity_short", "扩容完成后自动纳入", '"ram": cached_folders'):
             self.assertIn(needle, su, needle)
@@ -6521,6 +6521,69 @@ print("SHARED_METRICS_DEDUP_OK")
         self.assertIn("开机首次挂载共享卷时同步建立独立可变卷", blk)
         self.assertIn("ensure_profile_cache_links", blk)
         self.assertIn("writeback ensure", blk)
+
+
+    def test_u180_per_app_independent_pending_and_backing_relink(self):
+        """扩容解绑 Chrome、已回退 backing 的托管软链可独立重新纳入，文案无 Chrome 依赖。"""
+        sh = read("Scripts/chrome_ram_disk.sh")
+        ensure = sh.split("ensure() {")[1].split("\n# 输出默认 Chrome")[0]
+        # 扩容不受 default_chrome_running 阻塞；仅降档受 Chrome 退出边沿约束
+        self.assertIn('if [ "$want" -lt "$mounted" ] && { default_chrome_running || [ "$allow_shrink" -ne 1 ]; }; then',
+                      ensure)
+        self.assertNotIn("if default_chrome_running || { [ \"$want\" -lt \"$mounted\" ]", ensure)
+        self.assertIn("resize_ram", ensure)
+
+        ap = read("Engine/.ram_apps.py")
+        ui = read("Engine/.ram_ui_data.py")
+        su = read("Engine/.ram_smart_update.py")
+        for s in (ap, ui, su):
+            self.assertNotIn("默认 Chrome 退出后自动扩容并纳入", s)
+            self.assertNotIn("默认 Chrome 运行中，退出后自动扩容并纳入", s)
+            self.assertNotIn("先退出 Chrome 扩容后重试", s)
+        self.assertIn("不依赖 Chrome", ap)
+        self.assertIn("不依赖 Chrome", ui)
+        self.assertIn("不需等待 Chrome 或其它程序退出", su)
+        self.assertIn("def _merge_move", ap)
+        self.assertIn("os.path.realpath(src) == os.path.realpath(backing)", ap)
+
+        # 真实文件系统：已回退 backing 的软链 + 同名嵌套目录，可独立迁回内存盘且不丢数据
+        import importlib.util, tempfile, shutil as _sh
+        tmp = tempfile.mkdtemp(prefix="wb-u180-")
+        try:
+            spec = importlib.util.spec_from_file_location("wb_u180_apps",
+                                                          os.path.join(ROOT, "Engine", ".ram_apps.py"))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            src = os.path.join(tmp, "src")
+            ram = os.path.join(tmp, "ram")
+            backing = os.path.join(tmp, "backing")
+            os.makedirs(os.path.join(backing, "d", "d"))
+            os.makedirs(os.path.join(ram, "d", "d"))
+            open(os.path.join(backing, "d", "d", "f.txt"), "w").write("keep")
+            open(os.path.join(ram, "d", "d", "old.txt"), "w").write("old")
+            os.symlink(backing, src)
+            t = {"name": "u180", "key": "u180", "src": src, "ram": ram,
+                 "backing": backing, "app": "NoSuchApp", "policy": "cache"}
+            m.ram_mounted = lambda: True
+            m.ram_avail_bytes = lambda: 100 * 1048576
+            m.app_running = lambda a: False
+            m.ensure_target = lambda t: (True, "")
+            m.sync_env = lambda *a, **k: None
+            m.sync_go_env = lambda *a, **k: None
+            rc = m.migrate(only_names=["u180"], targets=[t])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.islink(src) and os.readlink(src) == ram)
+            self.assertTrue(os.path.exists(os.path.join(ram, "d", "d", "f.txt")))
+            self.assertTrue(os.path.exists(os.path.join(ram, "d", "d", "old.txt")))
+            # rollback 能安全断开并把数据完整还原到物理 backing
+            m.flush_all = lambda **k: _sh.copytree(ram, backing, dirs_exist_ok=True) if os.path.islink(src) else None
+            self.assertEqual(m.rollback(only_names=["u180"], targets=[t]), 0)
+            self.assertFalse(os.path.islink(src))
+            self.assertTrue(os.path.exists(os.path.join(src, "d", "d", "f.txt")))
+            # 已回退到物理目录时 rollback 幂等
+            self.assertEqual(m.rollback(only_names=["u180"], targets=[t]), 0)
+        finally:
+            _sh.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

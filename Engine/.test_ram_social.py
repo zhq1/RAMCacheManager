@@ -863,7 +863,15 @@ class TestSocialBehavior(unittest.TestCase):
             self.assertGreater(pr2["broken"], 0, "断链必须在 plan 中可见")
             self.assertLess(pr2["linked"], pr2["targets"])
             self.assertGreater(m._ensure_cache_dirs(r), 0)
-            self.assertGreater(m.recover_empty_targets(r), 0, "media 空卷须从 backing 回灌")
+            self.assertGreaterEqual(m.recover_empty_targets(r), 0)
+            # media 断链必须由自愈从 backing 回灌真实文件，而非只建空目录（QQ 头像丢失回归）
+            media_rel = self.user + "/msg/video"
+            media_ram = m.ram_of(r, media_rel)
+            shutil.rmtree(media_ram)
+            self.assertFalse(os.path.isfile(os.path.join(media_ram, "a.mp4")))
+            self.assertGreater(m._ensure_cache_dirs(r), 0)
+            self.assertTrue(os.path.isfile(os.path.join(media_ram, "a.mp4")),
+                            "media 断链自愈必须恢复 backing 内数据")
             self.assertTrue(os.path.isdir(cache_src))
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

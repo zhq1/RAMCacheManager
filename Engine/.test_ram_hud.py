@@ -342,6 +342,8 @@ class RamHudTest(unittest.TestCase):
                 env.update({
                     "WB_RAM_MNT": d,
                     "WB_RAM_STATE_FILE": os.path.join(d, "state"),
+                    "WB_RAM_HOME": d,
+                    "WB_RAM_CAPACITY_FLOOR_MIB": "0",
                     "WB_RAM_PEAK_TOTAL_MIB": str(total),
                     "WB_RAM_PEAK_OTHER_MIB": str(other),
                     "WB_RAM_AVAIL_MIB": str(avail),

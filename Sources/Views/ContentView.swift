@@ -1754,8 +1754,8 @@ struct CacheTableView: NSViewRepresentable {
                 // 开关不再固定死：运行中/源目录暂缺也允许点击保存期望状态（deferred 由守护在退出后生效）
                 cell.primary.isEnabled = cache.linkBusy.isEmpty && !cache.isBusy
                 cell.primary.toolTip = it.pending
-                    ? "已保存待生效设置：\(it.pendingWant ? "退出后链接到内存盘" : "退出后断开并还原")"
-                    : "点击切换走内存盘 / 留在物理盘（运行中会保存设置，退出后生效）"
+                    ? "已保存待生效设置：\(it.reason)"
+                    : "点击切换走内存盘 / 留在物理盘（运行中会保存设置，仅该应用退出后生效；扩容不依赖 Chrome）"
                 cell.titleButton.title = it.title
                 cell.titleButton.toolTip = "点击打开目录：\(cell.dirPath)"
                 let ramLike = it.linked || (it.pending && it.pendingWant)
