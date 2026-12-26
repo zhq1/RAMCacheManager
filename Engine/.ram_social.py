@@ -167,7 +167,7 @@ def mark_daily(today=None):
 
 
 def roots(include_wechat=None):
-    """逐身份枚举独立内存盘数据根：4 微信（仅 msg/attach、msg/video）+ QQ，默认全部启用。
+    """逐身份枚举独立内存盘数据根：动态发现任意数量微信（仅 msg/attach、msg/video）+ QQ。
 
     微信仅纳管聊天图片/视频缓存并回写磁盘；cache（本地化资源）、xweb、temp、配置等不动，
     避免 2026-12-23 的语言回退英文与共享卷 SIGBUS 崩溃。
@@ -177,7 +177,7 @@ def roots(include_wechat=None):
         include_wechat = os.environ.get("WB_SOCIAL_DISABLE_WECHAT", "0") != "1"
     out = []
     if include_wechat:
-        wids = set(("yo", "tang", "yoxiao", "zhq"))
+        wids = set()
         # 跨机动态发现：任意数量/任意容器后缀的微信，0 个时不额外生成
         try:
             for name in os.listdir(os.path.join(HOME, "Library/Containers")):
@@ -205,17 +205,19 @@ def roots(include_wechat=None):
                 # 公共数据目录（xlog 日志 / radium web 缓存）不在 data_root 下，经 @appdata/ 前缀映射
                 "annex": {"appdata": os.path.join(base, "Documents", "app_data")},
             })
+    # QQ 同样按真实安装动态发现：未安装时不生成空卷，避免跨机预占真实内存
     qq = os.path.join(HOME, "Library/Containers", "com.tencent.qq", "Data", "Library",
                       "Application Support", "QQ")
-    out.append({
-        "key": "qq",
-        "app": "QQ",
-        "kind": "qq",
-        "bundle": "com.tencent.qq",
-        "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
-        "data_root": qq,
-        "mount": os.path.join(qq, MOUNT_NAME),
-    })
+    if os.environ.get("WB_SOCIAL_QQ_DISABLE", "0") != "1" and os.path.isdir(qq):
+        out.append({
+            "key": "qq",
+            "app": "QQ",
+            "kind": "qq",
+            "bundle": "com.tencent.qq",
+            "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
+            "data_root": qq,
+            "mount": os.path.join(qq, MOUNT_NAME),
+        })
     return out
 
 
@@ -410,12 +412,16 @@ def target_mib(r, used_mib=None):
 
 
 def mount_root(r, size_mib=None):
-    """创建并挂载容器内独立 ram 设备；已挂载则复用。size_mib 为空时用配置上限。"""
+    """创建并挂载容器内独立 ram 设备；已挂载则复用。
+
+    默认按 backing 实际数据量 + 余量动态定容（Redis 式按需渐进扩容），
+    禁止挂载即预占 r["mib"] 全部标称物理内存。
+    """
     mp = r["mount"]
     if mounted(mp):
         return True, "already mounted"
     os.makedirs(mp, exist_ok=True)
-    size = int(size_mib or r["mib"])
+    size = int(size_mib or target_mib(r))
     sectors = size * 2048
     rc, out, err = _run(["/usr/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors])
     dev = ""
@@ -555,6 +561,42 @@ def relink_ram_links(r):
             fixed += 1
         except OSError:
             pass
+    return fixed
+
+
+def reconcile_unmanaged(r):
+    """只写一次后续只读的资源（表情缩略图/头像/天气背景等）回退物理盘。
+
+    仅在该身份未运行时执行；先把内存盘内容合并回 backing，再切软链，保证 0 悬空、0 数据丢失。
+    """
+    mp = os.path.realpath(r["mount"])
+    if not mounted(r["mount"]) or not os.path.isdir(r["data_root"]):
+        return 0
+    managed = {rel for rel, _ in plan_targets(r)}
+    fixed = 0
+    for dp, dirs, _ in os.walk(r["data_root"], followlinks=False):
+        for name in list(dirs):
+            p = os.path.join(dp, name)
+            if not os.path.islink(p):
+                continue
+            rp = os.path.realpath(p)
+            if rp != mp and not rp.startswith(mp + os.sep):
+                continue
+            rel = os.path.relpath(p, r["data_root"])
+            if rel in managed:
+                continue
+            back = os.path.join(BACK_ROOT, r["key"], rel)
+            try:
+                if os.path.isdir(rp):
+                    os.makedirs(back, exist_ok=True)
+                    shutil.copytree(rp, back, dirs_exist_ok=True, symlinks=True,
+                                    ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
+                os.unlink(p)
+                os.symlink(os.path.relpath(back, os.path.dirname(p)), p)
+                fixed += 1
+            except (OSError, shutil.Error):
+                continue
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dp, d))]
     return fixed
 
 
@@ -739,12 +781,8 @@ def plan_targets(r, level=1, include_disabled=False):
                         sp = os.path.join(mdir, sub)
                         if _present(sp):
                             out.append((os.path.join(u, "cache", month, sub), "cache"))
-            # 表情缓存（Persist/PersistStore/ThumbStore；xweb/mmkv 等状态排除）
-            eroot = os.path.join(udir, "business", "emoticon")
-            for sub in WX_EMOTICON_CACHE_SUBS:
-                sp = os.path.join(eroot, sub)
-                if _present(sp):
-                    out.append((os.path.join(u, "business", "emoticon", sub), "cache"))
+            # 表情缩略图/持久化资源（Persist/PersistStore/ThumbStore）：
+            # 只写一次、后续只读，留物理盘，避免未勾选却长期预占 RAM（见 reconcile_unmanaged 回退）
         # 微信公共数据目录：xlog 日志 + 公众号/小程序 webview Chromium 缓存
         abase = (r.get("annex") or {}).get("appdata")
         if abase and os.path.isdir(abase):
@@ -771,7 +809,9 @@ def plan_targets(r, level=1, include_disabled=False):
             nd = os.path.join(base, u, "nt_data")
             if not os.path.isdir(nd):
                 continue
-            for sub in ("Pic", "Video", "Emoji", "avatar", "log"):
+            # 仅高频写媒体（Pic/Video）与日志（log）进内存盘；
+            # Emoji/avatar 属只写一次后续只读资源，留物理盘
+            for sub in ("Pic", "Video", "log"):
                 p = os.path.join(nd, sub)
                 # 迁移后为 symlink，仍须枚举以保证回写/清理/回滚覆盖
                 if _present(p):
@@ -797,10 +837,11 @@ def plan_targets(r, level=1, include_disabled=False):
         # QQ 全局资源/日志（表情包、天气背景、戳一戳动画、日志）
         gnd = os.path.join(base, "global", "nt_data")
         if os.path.isdir(gnd) and not os.path.islink(gnd):
-            for sub in QQ_GLOBAL_CACHE_SUBS:
+            # 仅 Log（高频写）进内存盘；Emoji/WeatherBgCache/PokeFace 只写一次后续只读，留物理盘
+            for sub in ("Log",):
                 sp = os.path.join(gnd, sub)
                 if _present(sp):
-                    out.append(("global/nt_data/" + sub, "log" if sub == "Log" else "cache"))
+                    out.append(("global/nt_data/" + sub, "log"))
     if include_disabled:
         return out
     return [(rel, kind) for rel, kind in out if not _rel_disabled(r["key"], rel)]
@@ -1821,7 +1862,7 @@ def restore_root(r):
     挂载成功后把回退到 backing 的托管软链切回内存盘；挂载失败也必须保证 0 悬空，
     确保任何时刻微信/QQ 都能正常启动。
     """
-    ok, why = mount_root(r, size_mib=r["mib"])
+    ok, why = mount_root(r, size_mib=target_mib(r))
     if not ok:
         log("MOUNT_FAIL %s %s" % (r["key"], why))
         n = heal_dangling_links(r)
@@ -2120,10 +2161,14 @@ def daemon():
             # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）；同时全局自愈 0 悬空
             if time.time() - last_reclaim >= 30:
                 last_reclaim = time.time()
-                for r in roots():
+                for r in rs:
                     n = heal_dangling_links(r)
                     if n:
                         log("HEAL_DANGLING %s %d" % (r["key"], n))
+                    if not exact_run.get(r["key"]):
+                        n2 = reconcile_unmanaged(r)
+                        if n2:
+                            log("UNMANAGED_FALLBACK %s %d -> backing" % (r["key"], n2))
                 reclaim_idle_roots(apply=True)
             # 每日自动清理（图片/视频/日志/磁盘可下载缓存）：按自然日一次，标记写内存盘 runtime
             today = time.strftime("%Y-%m-%d")

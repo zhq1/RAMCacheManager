@@ -137,7 +137,7 @@ def app_tokens(ident, by_bundle=None, execs=None):
             out.append(os.path.basename(app_path).replace(".app", ""))
         parts = [p for p in bundle.split(".") if p]
         if len(parts) >= 2:
-            out.append(parts[-2])  # com.tencent.xinWeChat.yo -> xinWeChat
+            out.append(parts[-2])  # com.vendor.app.<instance> -> app
     # 不把裸 app 名（如 WeChat）当 token：shell/脚本命令行里出现同名字符串
     # 不等于该应用进程，否则会被误判为「未归属同应用进程」而阻塞全部身份释放。
     for key in ("exec", "process"):

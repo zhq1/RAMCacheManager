@@ -31,23 +31,45 @@ class TestSocialContracts(unittest.TestCase):
     def setUpClass(cls):
         cls.m = load_mod()
 
-    def test_c01_five_roots_by_default_wechat_disable_opt_in(self):
-        r = self.m.roots()
-        self.assertEqual({x["key"] for x in r},
-                         {"wechat-yo", "wechat-tang", "wechat-yoxiao", "wechat-zhq", "qq"})
-        old = os.environ.get("WB_SOCIAL_DISABLE_WECHAT")
+    def test_c01_dynamic_roots_zero_one_five_and_qq_opt_in(self):
+        """C01：跨机通用发现——0/1/5 个任意后缀微信与 QQ 全部按真实安装动态生成，无硬编码别名。"""
+        m = self.m
+        old_home, old_dis = m.HOME, os.environ.get("WB_SOCIAL_DISABLE_WECHAT")
+        tmp = tempfile.mkdtemp(prefix="wb-social-roots-")
         try:
+            m.HOME = tmp
+            containers = os.path.join(tmp, "Library/Containers")
+            os.makedirs(containers)
+            # 0 个安装：不得生成任何空卷
+            self.assertEqual(m.roots(), [])
+            # 5 个任意后缀微信 + QQ：全部动态发现
+            for i in range(5):
+                os.makedirs(os.path.join(containers, "com.tencent.xinWeChat.inst%d/Data" % i))
+            qq = os.path.join(containers, "com.tencent.qq/Data/Library/Application Support/QQ")
+            os.makedirs(qq)
+            r = m.roots()
+            self.assertEqual({x["key"] for x in r},
+                             {"wechat-inst%d" % i for i in range(5)} | {"qq"})
+            for x in r:
+                self.assertTrue(x["mount"].endswith("/.wx_ramdisk"))
+                self.assertGreater(x["mib"], 0)
+            self.assertEqual(len({x["mount"] for x in r}), 6)
+            # 禁用微信开关：仅保留 QQ
             os.environ["WB_SOCIAL_DISABLE_WECHAT"] = "1"
-            self.assertEqual({x["key"] for x in self.m.roots()}, {"qq"})
+            self.assertEqual({x["key"] for x in m.roots()}, {"qq"})
+            os.environ.pop("WB_SOCIAL_DISABLE_WECHAT", None)
+            # 1 个微信、未安装 QQ：仅 1 个 root
+            for i in range(1, 5):
+                shutil.rmtree(os.path.join(containers, "com.tencent.xinWeChat.inst%d" % i))
+            shutil.rmtree(os.path.join(containers, "com.tencent.qq"))
+            self.assertEqual({x["key"] for x in m.roots()}, {"wechat-inst0"})
         finally:
-            if old is None:
+            m.HOME = old_home
+            if old_dis is None:
                 os.environ.pop("WB_SOCIAL_DISABLE_WECHAT", None)
             else:
-                os.environ["WB_SOCIAL_DISABLE_WECHAT"] = old
-        for x in r:
-            self.assertTrue(x["mount"].endswith("/.wx_ramdisk"))
-            self.assertGreater(x["mib"], 0)
-        self.assertEqual(len({x["mount"] for x in r}), 5)
+                os.environ["WB_SOCIAL_DISABLE_WECHAT"] = old_dis
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_c02_relative_symlink_depth(self):
         m = self.m
@@ -599,8 +621,9 @@ class TestSocialBehavior(unittest.TestCase):
         for sub in ("Sns", "Message", "Emoticon", "WeAppIcon"):
             rel = "%s/cache/2026-12/%s" % (u, sub)
             self.assertEqual(rels.get(rel), "cache", rel)
+        # 表情缩略图/持久化资源只写一次后续只读，不自动纳入内存盘（未勾选不得进 RAM）
         for sub in m.WX_EMOTICON_CACHE_SUBS:
-            self.assertEqual(rels.get("%s/business/emoticon/%s" % (u, sub)), "cache", sub)
+            self.assertIsNone(rels.get("%s/business/emoticon/%s" % (u, sub)), sub)
         self.assertEqual(rels.get(m.APP_PREFIX + "log"), "log")
         for sub in ("Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache",
                     "DawnWebGPUCache", "Shared Dictionary"):
@@ -731,8 +754,11 @@ class TestSocialBehavior(unittest.TestCase):
                     "DawnWebGPUCache", "Shared Dictionary"):
             self.assertEqual(rels.get("Partitions/qq-browser-1/" + sub), "cache", sub)
         self.assertEqual(rels.get("Partitions/qqnt_2/Cache"), "cache")
+        # 只写一次后续只读资源不自动进内存盘
         for sub in ("Emoji", "WeatherBgCache", "PokeFace"):
-            self.assertEqual(rels.get("global/nt_data/" + sub), "cache", sub)
+            self.assertIsNone(rels.get("global/nt_data/" + sub), sub)
+        for sub in ("Emoji", "avatar"):
+            self.assertIsNone(rels.get("nt_qq_test/nt_data/" + sub), sub)
         self.assertEqual(rels.get("global/nt_data/Log"), "log")
         self.assertEqual(rels.get("nt_qq_test/nt_data/log"), "log")
         for banned in ("Partitions/qq-browser-1/IndexedDB",
@@ -1071,22 +1097,22 @@ class TestSocialBehavior(unittest.TestCase):
     def test_c22_exact_running_map_single_identity(self):
         """P77：仅 1 个微信身份运行，exact_running_map 只标记该身份；模糊/快照失败全 False。"""
         m = self.m
+        # 使用通用身份标识，不绑定任何本机应用别名或个人账号
         items = [
-            {"key": "wechat-tang", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.tang"},
-            {"key": "wechat-yo", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.yo"},
-            {"key": "wechat-yoxiao", "app": "WeChat", "kind": "wechat", "bundle": "com.tencent.xinWeChat.yoxiao"},
+            {"key": "app-inst-a", "app": "GenericApp", "kind": "instance", "bundle": "com.example.app.instA"},
+            {"key": "app-inst-b", "app": "GenericApp", "kind": "instance", "bundle": "com.example.app.instB"},
+            {"key": "app-inst-c", "app": "GenericApp", "kind": "instance", "bundle": "com.example.app.instC"},
         ]
-        procs = [("101", "/Applications/微信-唐.app/Contents/MacOS/WeChat --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.tang")]
         fake_pm = type("PM", (), {
             "match_all": lambda self, its: {i["key"]: {
-                "running": i["key"] == "wechat-tang",
-                "confidence": "exact" if i["key"] == "wechat-tang" else "exact_idle",
+                "running": i["key"] == "app-inst-a",
+                "confidence": "exact" if i["key"] == "app-inst-a" else "exact_idle",
             } for i in its},
         })()
         with mock.patch.object(m, "_isolated_home", lambda: False), \
              mock.patch.object(m, "_proc_map", lambda: fake_pm):
             self.assertEqual(m.exact_running_map(items),
-                             {"wechat-tang": True, "wechat-yo": False, "wechat-yoxiao": False})
+                             {"app-inst-a": True, "app-inst-b": False, "app-inst-c": False})
         # 快照失败 / ambiguous 一律不得触发按需挂载
         amb_pm = type("PMA", (), {
             "match_all": lambda self, its: {i["key"]: {"running": True, "confidence": "ambiguous"} for i in its},
@@ -1101,16 +1127,64 @@ class TestSocialBehavior(unittest.TestCase):
     def test_c23_plan_running_per_identity_not_global_app(self):
         """P77：plan()/--status 的 running 必须按身份精确判定，禁止全局应用名一刀切。"""
         m = self.m
-        items = [dict(self.root, key="wechat-tang"), dict(self.root, key="wechat-yo")]
+        items = [dict(self.root, key="app-inst-a"), dict(self.root, key="app-inst-b")]
         m.roots = lambda: items
         with mock.patch.object(m, "identity_running_map",
-                               lambda its=None: {"wechat-tang": True, "wechat-yo": False}):
+                               lambda its=None: {"app-inst-a": True, "app-inst-b": False}):
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
                 m.plan()
         data = json.loads(buf.getvalue())
         by_key = {r["key"]: r["running"] for r in data["roots"]}
-        self.assertEqual(by_key, {"wechat-tang": True, "wechat-yo": False})
+        self.assertEqual(by_key, {"app-inst-a": True, "app-inst-b": False})
+
+
+    def test_c24_mount_root_dynamic_size_not_full_ceiling(self):
+        """C24：挂载按 backing 实际占用+余量定容，禁止预占 r['mib'] 全部标称物理内存。"""
+        m, r = self.m, self.root
+        real = load_mod("wb_ram_social_size_test")
+        real.HOME, real.BACK_ROOT, real.LOG = m.HOME, m.BACK_ROOT, m.LOG
+        r["mib"] = 192
+        back = real.backing_of(r, self.user + "/msg/video")
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "a.mp4"), "wb") as f:
+            f.write(b"x" * (8 * 1024 * 1024))
+        with mock.patch.object(real, "mounted", lambda mp: False):
+            want = real.target_mib(r)
+        self.assertLess(want, r["mib"])
+        cmds = []
+        def fake_run(argv, timeout=20):
+            cmds.append(argv)
+            if argv[:2] == ["/usr/bin/hdiutil", "attach"]:
+                return 0, "/dev/disk99\n", ""
+            return 0, "", ""
+        with mock.patch.object(real, "_run", fake_run), \
+             mock.patch.object(real, "mounted", lambda mp: False):
+            real.mount_root(r)
+        attach = [c for c in cmds if c[:2] == ["/usr/bin/hdiutil", "attach"]]
+        self.assertEqual(len(attach), 1)
+        mib = int(attach[0][3].split("ram://")[1]) // 2048
+        self.assertEqual(mib, want)
+        self.assertLess(mib, 192)
+
+    def test_c25_reconcile_unmanaged_falls_back_to_backing(self):
+        """C25：只读资源软链回退物理盘，内容不丢、0 悬空。"""
+        m, r = self.m, self.root
+        m.plan_targets = lambda _r: []
+        rel = self.user + "/business/emoticon/ThumbStore"
+        ram_dir = m.ram_of(r, rel)
+        os.makedirs(ram_dir, exist_ok=True)
+        with open(os.path.join(ram_dir, "thumb.dat"), "wb") as f:
+            f.write(b"THUMB-DATA")
+        src = os.path.join(r["data_root"], rel)
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(os.path.relpath(ram_dir, os.path.dirname(src)), src)
+        fixed = m.reconcile_unmanaged(r)
+        self.assertEqual(fixed, 1)
+        self.assertEqual(m.dangling_links(r), [])
+        back = m.backing_of(r, rel)
+        self.assertTrue(os.path.isfile(os.path.join(back, "thumb.dat")))
+        self.assertEqual(os.path.realpath(src), os.path.realpath(back))
 
 
 if __name__ == "__main__":

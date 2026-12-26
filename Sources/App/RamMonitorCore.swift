@@ -2381,25 +2381,45 @@ func volumeStat(path: String, name: String, shared: Bool) -> VolumeStat? {
 }
 
 func collectVolumes() -> [VolumeStat] {
+    // 通用挂载点发现：直接解析内核 mount 表，不硬编码任何应用 bundle、账号别名或容器路径。
+    // 共享卷、任意应用的多实例 .wx_ramdisk、Partitions/<key> 均可自动识别。
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/sbin/mount")
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    do { try p.run() } catch { return [] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard let text = String(data: data, encoding: .utf8) else { return [] }
     var out: [VolumeStat] = []
-    if let v = volumeStat(path: SHARED_MOUNT, name: "共享卷", shared: true) {
-        out.append(v)
-    }
-    let fm = FileManager.default
-    let containers = HOME_DIR + "/Library/Containers"
-    if let names = try? fm.contentsOfDirectory(atPath: containers) {
-        for n in names.sorted() {
-            if n.hasPrefix("com.tencent.xinWeChat.") {
-                let wid = String(n.dropFirst("com.tencent.xinWeChat.".count))
-                let p = containers + "/" + n + "/Data/Documents/xwechat_files/.wx_ramdisk"
-                if let v = volumeStat(path: p, name: "微信-" + wid, shared: false) { out.append(v) }
-            } else if n == "com.tencent.qq" {
-                let p = containers + "/" + n + "/Data/Library/Application Support/QQ/.wx_ramdisk"
-                if let v = volumeStat(path: p, name: "QQ", shared: false) { out.append(v) }
-            }
+    var seen = Set<String>()
+    for line in text.split(separator: "\n") {
+        let f = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard f.count >= 3 else { continue }
+        let path = String(f[2])
+        let opts = String(f.last ?? "")
+        guard opts.contains("hfs") && opts.contains("nodev") else { continue }
+        guard !seen.contains(path) else { continue }
+        let isShared = (path == SHARED_MOUNT)
+        let name: String
+        if isShared {
+            name = "共享卷"
+        } else if path.hasSuffix("/.wx_ramdisk") {
+            let comps = path.split(separator: "/").map(String.init)
+            let bundle = comps.first(where: { $0.hasPrefix("com.") && $0.split(separator: ".").count >= 3 })
+                ?? (comps.dropLast(2).last ?? "实例卷")
+            name = bundle.split(separator: ".").dropFirst(2).joined(separator: "-")
+        } else if path.contains("RAMCacheManager/Partitions/") {
+            name = (path as NSString).lastPathComponent
+        } else {
+            continue
+        }
+        if let v = volumeStat(path: path, name: name.isEmpty ? "实例卷" : name, shared: isShared) {
+            seen.insert(path)
+            out.append(v)
         }
     }
-    return out
+    return out.sorted { $0.name < $1.name }
 }
 
 /// 真实虚拟内存与物理内存采样（内核 syscall，非估算）：
