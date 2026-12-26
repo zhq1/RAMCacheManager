@@ -651,6 +651,11 @@ mount_ram() {
   sectors=$((tier * 2048))
   dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
   if [ -z "$dev" ]; then
+    # 刚卸载/重建卷时 diskimages-helper 偶发竞争，间隔 1s 重试一次
+    sleep 1
+    dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
+  fi
+  if [ -z "$dev" ]; then
     log "错误：hdiutil attach ram://$sectors 未返回设备"
     return 1
   fi
@@ -667,7 +672,9 @@ mount_ram() {
     mkdir -p "$MNT" 2>/dev/null || true
     /sbin/mount -t hfs -o nobrowse,noowners "$dev" "$MNT" 2>/dev/null || remount_nobrowse "$dev" "$MNT" || true
   fi
-  mkdir -p "$MNT/Default" 2>/dev/null || true
+  # 空卷必须预建 Default/Default：ensure_profile_cache_links 依赖该目录，
+  # 否则卸载后重建卷会导致 Chrome 缓存永久滞留物理盘
+  mkdir -p "$MNT/Default/Default" "$MNT/ChromeProfiles" 2>/dev/null || true
   log "已挂载 ${tier}MiB 共享内存盘（${dev}，整卷峰值 ${PEAK_TOTAL_MIB}MiB，其它项目峰值 ${PEAK_OTHER_MIB}MiB）"
   return 0
 }
@@ -883,7 +890,7 @@ _link_cache_dir() {
 # 只操作可再生缓存目录；Cookie/登录态/数据库/Preferences 永不触碰；Ident-* 身份分身不碰；Chrome 运行中跳过。
 ensure_profile_cache_links() {
   mount | grep -q " on $MNT " || return 0
-  [ -d "$MNT/Default/Default" ] || return 0
+  mkdir -p "$MNT/Default/Default" 2>/dev/null || return 0
   default_chrome_running && return 0
   mkdir -p "$MNT/ChromeProfiles" 2>/dev/null || true
   local croot="$HOME/Library/Application Support/Google/Chrome"

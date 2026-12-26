@@ -922,10 +922,11 @@ class TestCacheLinkContracts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
         n = self._targets_count()
-        self.assertEqual(d["count"], n + 4)
-        self.assertEqual(len(d["links"]), n + 4)
+        # CleanUp 仅可再生 caches 纳管内存盘，用户历史（records/menu/http）留物理盘
+        self.assertEqual(d["count"], n + 1)
+        self.assertEqual(len(d["links"]), n + 1)
         by = {x["key"]: x for x in d["links"]}
-        self.assertEqual(len(by), n + 4, "逐实例 key 必须唯一")
+        self.assertEqual(len(by), n + 1, "逐实例 key 必须唯一")
         for x in d["links"]:
             for k in ("id", "key", "name", "title", "group", "policy",
                       "linked", "direct_link", "covered_by_parent",
@@ -1271,7 +1272,7 @@ class TestAutoCleanContracts(unittest.TestCase):
         links = json.loads(rl.stdout)
         idents = json.loads(ri.stdout)
         st = json.loads(rs.stdout)
-        self.assertEqual(links["count"], 38)
+        self.assertEqual(links["count"], 35)
         self.assertTrue(all("auto_clean" in x for x in links["links"]))
         self.assertTrue(all("auto_clean" in x for x in idents["identities"]))
         self.assertEqual(st["count"], links["count"] + idents["count"])
@@ -1527,7 +1528,7 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         links = json.loads(self._run("--links").stdout)
         self.assertTrue(any(x.get("discovered") and x["real_path"] == os.path.realpath(custom)
                             for x in links["links"]), "智能发现路径须出现在 --links")
-        self.assertEqual(links["count"], 38 + len(found))
+        self.assertEqual(links["count"], 35 + len(found))
 
 
     def test_u49_performance_wiring(self):
@@ -2106,16 +2107,18 @@ class TestScrollAndCleanupContracts(unittest.TestCase):
         r = self._run("--links")
         self.assertEqual(r.returncode, 0, r.stderr)
         by = {x["id"]: x for x in json.loads(r.stdout)["links"]}
-        for name in ("caches", "http", "records", "menu_history"):
-            self.assertIn("cleanup:" + name, by)
-            self.assertEqual(by["cleanup:" + name]["category"], "CleanUp 软件")
-        self.assertNotIn("系统缓存", {by["cleanup:" + n]["category"] for n in ("caches",)})
+        # 仅可再生 caches 纳管内存盘；用户历史 http/records/menu_history 留物理盘
+        self.assertIn("cleanup:caches", by)
+        self.assertEqual(by["cleanup:caches"]["category"], "CleanUp 软件")
+        for forbidden in ("cleanup:http", "cleanup:records", "cleanup:menu_history"):
+            self.assertNotIn(forbidden, by)
+        self.assertNotIn("系统缓存", {by["cleanup:caches"]["category"]})
         self.assertIn('"CleanUp 软件"', read(CONTENTVIEW))
         self.assertIn('if group == CLEANUP_GROUP', read(os.path.join(ROOT, "Engine", ".ram_ui_data.py")))
 
     def test_u83_cleanup_flags_and_disabled_list_persist(self):
         for name, field, val in (("caches", "smart_clean", "0"),
-                                 ("records", "deletable", "1")):
+                                 ("caches", "deletable", "1")):
             r = self._run("--project-set", "cleanup:%s:%s:%s" % (name, field, val))
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue(json.loads(r.stdout)["ok"], r.stdout)
@@ -2136,9 +2139,9 @@ class TestScrollAndCleanupContracts(unittest.TestCase):
             w.loader.exec_module(mod)
             mod._set_disabled("caches", True)
             self.assertIn("caches", mod.disabled_names())
-            self.assertEqual(len(mod.active_targets()), 3)
+            self.assertEqual(len(mod.active_targets()), 0)
             mod._set_disabled("caches", False)
-            self.assertEqual(len(mod.active_targets()), 4)
+            self.assertEqual(len(mod.active_targets()), 1)
         finally:
             for k, v in old_env.items():
                 if v is None:
@@ -2240,7 +2243,7 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
     def test_u87_links_every_instance_has_disk_and_ram_today_writes(self):
         disk_dir = os.path.join(self.home, "Library", "Application Support",
                                 "com.Aodo365.CleanUpOffline", "records")
-        ram_dir = os.path.join(self.mnt, "records")
+        ram_dir = os.path.join(self.mnt, "Caches")
         os.makedirs(disk_dir, exist_ok=True)
         os.makedirs(ram_dir, exist_ok=True)
         with open(os.path.join(disk_dir, "probe.bin"), "wb") as f:
@@ -2250,14 +2253,13 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
         r = self._run("--links")
         self.assertEqual(r.returncode, 0, r.stderr)
         links = json.loads(r.stdout)["links"]
-        self.assertEqual(len(links), 38)
+        self.assertEqual(len(links), 35)
         for x in links:
             self.assertIsInstance(x["disk_write_mib"], (int, float), x["id"])
             self.assertIsInstance(x["ram_write_mib"], (int, float), x["id"])
             self.assertGreaterEqual(x["disk_write_mib"], 0)
             self.assertGreaterEqual(x["ram_write_mib"], 0)
-        rec = {x["id"]: x for x in links}["cleanup:records"]
-        self.assertGreaterEqual(rec["disk_write_mib"], 4096 / 1048576.0 - 0.01)
+        rec = {x["id"]: x for x in links}["cleanup:caches"]
         self.assertGreaterEqual(rec["ram_write_mib"], 8192 / 1048576.0 - 0.01)
 
     def test_u88_identities_every_instance_has_disk_and_ram_today_writes(self):
@@ -2851,11 +2853,14 @@ class TestDailySmartUpdate(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         dec = {(d["id"], d["key"]): d for d in self._report()["decisions"]}
         for x in dec.values():
-            if x["id"] == "chrome:Guest Profile" or x["id"] in ("cleanup:records", "cleanup:menu_history"):
+            if x["id"] == "chrome:Guest Profile":
                 self.assertEqual(x["action"], "protected", (x["id"], x["key"]))
                 self.assertFalse(x["changed"])
-        self.assertEqual(dec[("cleanup:records", "records")]["action"], "protected")
-        self.assertEqual(dec[("cleanup:menu_history", "menu_history")]["action"], "protected")
+        # CleanUp 用户历史已回物理盘，不再出现在内存盘决策中；仅可再生 caches 参与自动决策
+        self.assertNotIn("cleanup:records", {x["id"] for x in dec.values()})
+        self.assertNotIn("cleanup:menu_history", {x["id"] for x in dec.values()})
+        cc = [x for x in dec.values() if x["id"] == "cleanup:caches"]
+        self.assertEqual(len(cc), 1)
 
     def test_u119_cli_and_ui_settings_for_daily_smart_update(self):
         r = self._run("--smart-update-toggle", "0")
@@ -6441,6 +6446,71 @@ print("SHARED_METRICS_DEDUP_OK")
             self.assertLessEqual(rw, real_w)
         self.assertAlmostEqual(sum(real_w * lw / total for lw in logic.values()), real_w, places=9)
         self.assertAlmostEqual(total, 59.96, places=2)
+
+
+    def test_u178_reboot_stats_chrome_links_and_clean_history_safety(self):
+        """重启后累计续接、启动不阻塞、Chrome 空卷自愈、CleanUp 历史留物理盘。"""
+        import importlib.util, tempfile, shutil, time, json
+        sup = read(os.path.join(SOURCES, "App", "DaemonSupervisor.swift"))
+        sh = read("Scripts/chrome_ram_disk.sh")
+        wb = read("Engine/.ram_writeback.py")
+        # P2：启动命令后台化，不阻塞主线程
+        self.assertIn("let startup = m.startup", sup)
+        self.assertIn("syncQueue.async { [weak self] in", sup)
+        self.assertIn("含 hdiutil 挂载/目录迁移，同步执行会阻塞主线程数十秒", sup)
+        # P3：挂载重试 + 空卷预建 Default/Default + 主动创建守卫
+        self.assertIn("sleep 1", sh)
+        self.assertIn('mkdir -p "$MNT/Default/Default" "$MNT/ChromeProfiles"', sh)
+        self.assertIn('mkdir -p "$MNT/Default/Default" 2>/dev/null || return 0', sh)
+        # P4：CleanUp 用户历史不纳管内存盘
+        self.assertIn("属于不可再生数据，必须留在物理盘", wb)
+        # P1：可执行场景回归（全在临时目录，零正式目录写入）
+        tmp = tempfile.mkdtemp(prefix="wb-ram-u178-")
+        try:
+            spec = importlib.util.spec_from_file_location("wb_u178_io",
+                                                          os.path.join(ROOT, "Engine", ".ram_io.py"))
+            io = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(io)
+            io.STATE = os.path.join(tmp, "ram_io_stats.json")
+            io.KERNEL_RUNTIME = os.path.join(tmp, "runtime", "ram_io_kernel.json")
+            io.PHYS_KERNEL_RUNTIME = os.path.join(tmp, "runtime", "ram_io_phys_kernel.json")
+            io._LAST_PHYS_PERSIST = -1e9
+            now = time.time()
+            boot = now - 600
+            io._boot_time = lambda: boot
+            def raw(r, w):
+                return ("+-o IOBlockStorageDriver\n"
+                        "  | +-o Apple SSD <class IOMedia\n"
+                        '  |   "Bytes (Read)"=%d\n  |   "Bytes (Write)"=%d\n' % (r, w))
+            G = 1024 ** 3
+            # 1) 重启前当日累计 20 GiB 写入 SSD 留档
+            a = io.physical_kernel_sample(now=now, raw=raw(10 * G, 20 * G), force_persist=True)
+            self.assertAlmostEqual(a["today_write_mib"], 20480.0, delta=1)
+            # 2) 同开机内内存盘 runtime 丢失：必须续接 20 GiB，不得覆盖成 200 MiB
+            os.unlink(io.PHYS_KERNEL_RUNTIME)
+            b = io.physical_kernel_sample(now=now + 2, raw=raw(10 * G + 100 * 2 ** 20,
+                                                               20 * G + 200 * 2 ** 20),
+                                          force_persist=True)
+            self.assertAlmostEqual(b["today_write_mib"], 20680.0, delta=1)
+            self.assertEqual(b["start_w"], 0)
+            persisted = json.load(open(io._phys_persist_file(), encoding="utf-8"))
+            self.assertAlmostEqual(persisted["today_w"], 20 * G + 200 * 2 ** 20, delta=2 ** 20)
+            # 3) 同日重启：ioreg 归零，从 SSD 留档接续
+            boot2 = boot + 120
+            io._boot_time = lambda: boot2
+            c = io.physical_kernel_sample(now=now + 130, raw=raw(50 * 2 ** 20, 80 * 2 ** 20),
+                                          force_persist=True)
+            self.assertAlmostEqual(c["today_write_mib"], 20760.0, delta=1)
+            self.assertGreater(c["carry_w"], 20 * G)
+            # 4) 跨日不 carry 昨日累计
+            day2 = now + 86400
+            boot3 = day2 - 600
+            io._boot_time = lambda: boot3
+            d = io.physical_kernel_sample(now=day2, raw=raw(50 * 2 ** 20, 80 * 2 ** 20),
+                                          force_persist=True)
+            self.assertAlmostEqual(d["today_write_mib"], 80.0, delta=1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1976,7 +1976,8 @@ def pending_tick():
             _PENDING_FAIL[key] = fails
             cooldown = min(3600, 60 * (5 ** min(fails - 1, 2)))
             _PENDING_LAST[key] = now + cooldown - 30
-            log("PENDING_FAIL %s n=%d cooldown=%ds" % (key, fails, cooldown))
+            detail = " ".join((buf.getvalue() or "").split())[:240]
+            log("PENDING_FAIL %s n=%d cooldown=%ds %s" % (key, fails, cooldown, detail))
             continue
         _PENDING_FAIL.pop(key, None)
         done.append({"key": key, "want": want})
@@ -2040,8 +2041,12 @@ def daemon():
     last_self_clean = 0.0
     try:
         for t in TARGETS:
-            if linked(t["src"], t["ram"]):
-                ensure_target(t)
+            try:
+                if linked(t["src"], t["ram"]):
+                    ensure_target(t)
+            except Exception as e:
+                # 单项权限/占用异常不得中断其余目标维护
+                log("STARTUP_ENSURE_ITEM_ERR %s %r" % (t.get("name"), e))
     except Exception as e:
         log("STARTUP_ENSURE_ERR %r" % e)
     if not ram_mounted():
@@ -2063,8 +2068,11 @@ def daemon():
                 try:
                     fresh = _refresh_targets()
                     for t in fresh:
-                        if linked(t["src"], t["ram"]):
-                            ensure_target(t)
+                        try:
+                            if linked(t["src"], t["ram"]):
+                                ensure_target(t)
+                        except Exception as e:
+                            log("TARGETS_REFRESH_ITEM_ERR %s %r" % (t.get("name"), e))
                     log("TARGETS_REFRESH n=%d" % len(fresh))
                 except Exception as e:
                     log("TARGETS_REFRESH_ERR %r" % e)

@@ -415,7 +415,7 @@ def _phys_same_boot(rec, boot):
     return not bt or not boot or abs(bt - boot) <= 2
 
 
-def physical_kernel_sample(now=None, raw=None):
+def physical_kernel_sample(now=None, raw=None, force_persist=False):
     """物理盘内核级累计采样（单次 ioreg，由 kernel_sample 每 2s 复用）。
 
     今日累计基线：
@@ -452,14 +452,28 @@ def physical_kernel_sample(now=None, raw=None):
         samples = [s for s in samples
                    if isinstance(s, list) and len(s) >= 3 and float(s[0]) >= cutoff]
     else:
-        # 今日开机从 0 起；同日重启从 SSD 留档接续重启前当日累计
+        # 今日开机从 0 起；同日重启或同开机内内存盘 runtime 丢失均从 SSD 留档续接
         if boot_today:
             start_r, start_w = 0, 0
-            if (isinstance(disk_prev, dict) and disk_prev.get("day") == day
-                    and boot and float(disk_prev.get("boot_ts", 0) or 0)
-                    and float(disk_prev.get("boot_ts", 0)) < boot - 2):
-                carry_r = int(disk_prev.get("today_r", 0) or 0)
-                carry_w = int(disk_prev.get("today_w", 0) or 0)
+            if isinstance(disk_prev, dict) and disk_prev.get("day") == day and boot:
+                prev_boot = float(disk_prev.get("boot_ts", 0) or 0)
+                if prev_boot and prev_boot < boot - 2:
+                    # 同日重启：ioreg 自开机归零，直接接续重启前当日累计
+                    carry_r = int(disk_prev.get("today_r", 0) or 0)
+                    carry_w = int(disk_prev.get("today_w", 0) or 0)
+                elif (_phys_same_boot(disk_prev, boot)
+                      and int(disk_prev.get("read_bytes", 0) or 0) <= cum_r
+                      and int(disk_prev.get("write_bytes", 0) or 0) <= cum_w):
+                    # 同一次开机内内存盘被卸载/重建导致 runtime 丢失：
+                    # disk_prev 记录了当日累计与自开机基线，反推 carry，避免覆盖成小值丢全天数据
+                    p_cum_r = int(disk_prev.get("read_bytes", 0) or 0)
+                    p_cum_w = int(disk_prev.get("write_bytes", 0) or 0)
+                    p_start_r = int(disk_prev.get("start_r", 0) or 0)
+                    p_start_w = int(disk_prev.get("start_w", 0) or 0)
+                    carry_r = max(0, int(disk_prev.get("today_r", 0) or 0)
+                                  - max(0, p_cum_r - p_start_r))
+                    carry_w = max(0, int(disk_prev.get("today_w", 0) or 0)
+                                  - max(0, p_cum_w - p_start_w))
         elif (isinstance(prev, dict) and prev.get("day")
               and int(prev.get("read_bytes", 0) or 0) <= cum_r
               and int(prev.get("write_bytes", 0) or 0) <= cum_w):
@@ -511,14 +525,20 @@ def physical_kernel_sample(now=None, raw=None):
     except OSError:
         pass
     # 低频 SSD 留档：仅重启后需要接续当日累计，60s 节流避免增加磁盘写入
-    if now - _LAST_PHYS_PERSIST >= PHYS_KERNEL_PERSIST_INTERVAL:
+    if force_persist or now - _LAST_PHYS_PERSIST >= PHYS_KERNEL_PERSIST_INTERVAL:
         rec = {"day": day, "boot_ts": boot, "today_r": today_r, "today_w": today_w,
                "read_bytes": cum_r, "write_bytes": cum_w,
                "start_r": start_r, "start_w": start_w, "ts": float(now)}
         try:
             pp = _phys_persist_file()
+            # 同日同开机单调保护：内存盘 runtime 丢失瞬间不得用偏小值覆盖全天累计
+            same_boot_prev = (isinstance(disk_prev, dict) and disk_prev.get("day") == day
+                              and _phys_same_boot(disk_prev, boot))
+            smaller = (same_boot_prev and (today_r < int(disk_prev.get("today_r", 0) or 0)
+                                          or today_w < int(disk_prev.get("today_w", 0) or 0)))
             # 多进程（apps 守护 + HUD 面板）共享同一留档，按文件 mtime 去重
-            if os.path.exists(pp) and time.time() - os.path.getmtime(pp) < PHYS_KERNEL_PERSIST_INTERVAL:
+            if smaller or (not force_persist and os.path.exists(pp)
+                           and time.time() - os.path.getmtime(pp) < PHYS_KERNEL_PERSIST_INTERVAL):
                 _LAST_PHYS_PERSIST = now
             else:
                 os.makedirs(os.path.dirname(pp), exist_ok=True)

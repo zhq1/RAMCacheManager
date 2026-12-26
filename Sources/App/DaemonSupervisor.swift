@@ -92,7 +92,13 @@ final class DaemonSupervisor: ObservableObject {
             lastMessage = "守护清单缺失"
             return
         }
-        for cmd in m.startup { _ = runSync(cmd.args, timeout: 25) }
+        // startup 含 hdiutil 挂载/目录迁移，同步执行会阻塞主线程数十秒，
+        // 导致开机后状态栏延迟出现与界面卡死；改为后台串行执行，主线程立即完成 UI 与守护托管。
+        let startup = m.startup
+        syncQueue.async { [weak self] in
+            guard let self = self, !self.stopping else { return }
+            for cmd in startup { _ = self.runSync(cmd.args, timeout: 25) }
+        }
         for d in m.daemons { launch(d) }
         let mon = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in self?.monitor() }
         RunLoop.main.add(mon, forMode: .common)

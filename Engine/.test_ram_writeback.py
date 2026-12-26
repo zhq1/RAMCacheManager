@@ -228,12 +228,15 @@ class RamWritebackTest(unittest.TestCase):
         self.assertIn("local.wb.ram-shutdown-guard", installer)
         self.assertIn("ram_shutdown_guard.swift", installer)
 
-    def test_disk_activity_files_under_records_target(self):
+    def test_user_history_kept_on_physical_disk(self):
+        """CleanUp 用户历史统计不得迁到易失内存盘；仅可再生 caches 纳管。"""
         names = {os.path.basename(t["name"]) for t in wb.TARGETS}
-        self.assertIn("records", names)
+        self.assertEqual(names, {"caches"})
+        for forbidden in ("records", "menu_history", "http"):
+            self.assertNotIn(forbidden, names)
         s = open(os.path.join(HERE, ".ram_writeback.py"), encoding="utf-8").read()
-        for token in ("disk-activity.json", "disk-activity-daily.json", "DiskProcessHistory"):
-            self.assertIn(token, s)
+        self.assertIn("属于不可再生数据，必须留在物理盘", s)
+        self.assertIn("仅可再生 caches 纳管", s)
 
 
 

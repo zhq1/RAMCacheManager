@@ -69,28 +69,8 @@ TARGETS = [
         "backing": os.path.join(BACK_ROOT, "Caches"),
         "kind": "dir",
     },
-    {
-        "name": "http",
-        "src": os.path.join(HOME, "Library/HTTPStorages/com.Aodo365.CleanUpOffline"),
-        "ram": os.path.join(RAM_ROOT, "HTTPStorages"),
-        "backing": os.path.join(BACK_ROOT, "HTTPStorages"),
-        "kind": "dir",
-    },
-    {
-        "name": "records",
-        "src": os.path.join(HOME, "Library/Application Support/com.Aodo365.CleanUpOffline/records"),
-        "ram": os.path.join(RAM_ROOT, "records"),
-        "backing": os.path.join(BACK_ROOT, "records"),
-        "kind": "dir",
-    },
-    {
-        # 该 JSON 会被 CleanUp 原子替换，必须按目录做符号链接，不能链接单文件
-        "name": "menu_history",
-        "src": os.path.join(HOME, "Library/Application Support/com.Aodo365.CleanUpOffline.Menu"),
-        "ram": os.path.join(RAM_ROOT, "Menu"),
-        "backing": os.path.join(BACK_ROOT, "Menu"),
-        "kind": "dir",
-    },
+    # 用户历史统计（records/Menu/HTTPStorages）属于不可再生数据，必须留在物理盘：
+    # 内存盘重建/卸载会导致 CleanUp 年度读写热力图与历史统计丢失，仅可再生 caches 纳管。
 ]
 
 

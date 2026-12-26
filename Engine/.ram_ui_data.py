@@ -2801,7 +2801,8 @@ def auto_clean_status():
     cfg = S.load() if S else _auto_clean_cfg()
     ids = [t["key"] for t in (_apps().TARGETS if _apps() else [])]
     ids += ["chrome:" + p for p in _chrome_profile_names()]
-    ids += ["cleanup:" + n for n in ("caches", "http", "records", "menu_history")]
+    wb = _load("wb_ui_writeback", ".ram_writeback.py")
+    ids += ["cleanup:" + t["name"] for t in (wb.TARGETS if wb else [])]
     social = _load("wb_ui_social", ".ram_social.py")
     if social:
         try:
@@ -2890,6 +2891,13 @@ def flush_shutdown():
     apps = _apps()
     if not apps:
         return {"ok": False, "error": "引擎不可用"}
+    # 关机前强制把内核当日累计落盘，避免重启后 60s 节流窗口内丢数据
+    try:
+        io = _io()
+        if io:
+            io.kernel_sample(force_persist=True)
+    except Exception:
+        pass
     r = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, ".ram_apps.py"),
                         "--flush-shutdown"], capture_output=True, text=True, timeout=120)
     return {"ok": r.returncode == 0, "stdout": (r.stdout or "").strip(),

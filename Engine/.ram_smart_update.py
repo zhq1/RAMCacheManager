@@ -53,7 +53,8 @@ FALLBACK_LOAD_MAX_RATIO = float(os.environ.get("WB_RAM_SMART_FALLBACK_LOAD_MAX_R
 MAX_AUTO_PER_DAY = max(1, int(os.environ.get("WB_RAM_SMART_MAX_AUTO_PER_DAY", "1")))
 AUTO_STATE = os.environ.get("WB_RAM_SMART_AUTO_STATE",
                             os.path.join(RAM_HOME, "logs", "smart_auto_state.json"))
-PROTECTED_IDS = ("cleanup:records", "cleanup:menu_history")
+# CleanUp 用户历史（records/menu_history）已回物理盘，不再由内存盘智能更新纳管
+PROTECTED_IDS = ()
 
 
 def _load(name, fname):
