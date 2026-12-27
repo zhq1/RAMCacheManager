@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -526,8 +527,10 @@ class RamHudTest(unittest.TestCase):
         os.makedirs(ram, exist_ok=True)
         os.makedirs(profile, exist_ok=True)
         for sub in ("Cache", "Code Cache", "GPUCache"):
-            if profile_links and profile_links.get(sub) is True:
-                os.makedirs(os.path.join(ram, sub), exist_ok=True)
+            mode = profile_links.get(sub) if profile_links else None
+            if mode is True or mode == "dangling":
+                if mode is True:
+                    os.makedirs(os.path.join(ram, sub), exist_ok=True)
                 os.symlink(os.path.join(ram, sub), os.path.join(profile, sub))
         fake_out = "\n".join(cmdline_lines)
         fake = types.SimpleNamespace(
@@ -551,6 +554,8 @@ class RamHudTest(unittest.TestCase):
                         o = os.path.join(base, "other-" + sub)
                         os.makedirs(o, exist_ok=True)
                         os.symlink(o, p)
+                    elif mode == "dangling":
+                        os.symlink(os.path.join(ram, sub), p)
                     elif mode == "disk":
                         os.makedirs(p, exist_ok=True)
             rh.subprocess = fake
@@ -628,6 +633,91 @@ class RamHudTest(unittest.TestCase):
             {}, disk_arg_base=real_mnt)
         self.assertTrue(s["ram_active"])
         self.assertEqual(s["cache_dir"], real_mnt + "/Ident-唐")
+
+    def test_chrome_status_dangling_http_cache_link_is_not_ram(self):
+        """回归：HTTP 缓存软链指向内存盘内不存在目录（卷重建/遮蔽）不得误报已启用。"""
+        lines = ["42633 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=Default"]
+        s, _, _ = self._with_fake_chrome(lines, {}, http_cache={"Cache": "dangling"})
+        self.assertTrue(s["chrome_running"])
+        self.assertFalse(s["ram_active"], "悬空链必须报磁盘缓存，不得假阳性: %r" % (s,))
+        self.assertEqual(s["cache_dir"], "")
+
+    def test_chrome_status_all_dangling_profile_links_are_not_ram(self):
+        """回归：fallback 默认 profile 全部悬空链不得算内存盘。"""
+        s, _, _ = self._with_fake_chrome(
+            ["42633 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=Default"],
+            {"Cache": "dangling", "Code Cache": "dangling", "GPUCache": "dangling"})
+        self.assertTrue(s["chrome_running"])
+        self.assertFalse(s["ram_active"], s)
+        self.assertEqual(s["cache_dir"], "")
+
+    def test_chrome_status_partial_dangling_profile_links_pick_valid(self):
+        """逐实例：多条 fallback 链中 1 条悬空、1 条有效时应返回有效目录。"""
+        s, ram, _ = self._with_fake_chrome(
+            ["42633 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=Default"],
+            {"Cache": "dangling", "Code Cache": True})
+        self.assertTrue(s["ram_active"], s)
+        self.assertEqual(os.path.realpath(s["cache_dir"]),
+                         os.path.realpath(os.path.join(ram, "Code Cache")))
+
+
+class TestChromeDuplicateMountGuard(unittest.TestCase):
+    """逐实例验证 chrome_ram_disk.sh 同路径重复挂载检测与挂载入口防护。"""
+
+    SCRIPT = os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")
+
+    def _run_guard(self, mount_lines):
+        import subprocess
+        tmp = tempfile.mkdtemp(prefix="wb_chrome_guard_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        fake_mount = os.path.join(bindir, "mount")
+        with open(fake_mount, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\ncat <<'EOF'\n" + "\n".join(mount_lines) + "\nEOF\n")
+        os.chmod(fake_mount, 0o755)
+        env = os.environ.copy()
+        env["WB_RAM_HOME"] = os.path.join(tmp, "home")
+        env["WB_RAM_MNT"] = "/Volumes/TestRAMCache"
+        env["PATH"] = bindir + ":" + env.get("PATH", "")
+        code = ('SRC="$1"; set -- testonly; source "$SRC" "$@"; '
+                'echo "count=$(duplicate_mount_count)"; '
+                'guard_duplicate_mounts; echo "guard=$?"')
+        r = subprocess.run(["bash", "-c", code, "_", self.SCRIPT],
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        log_path = os.path.join(env["WB_RAM_HOME"], "logs", "chrome_ram_disk.log")
+        log_text = open(log_path, encoding="utf-8").read() if os.path.isfile(log_path) else ""
+        return int(out["count"]), int(out["guard"]), log_text
+
+    def test_guard_each_mount_count_instance(self):
+        other = "/dev/disk9 on /Volumes/OtherRAM (hfs, local, nodev)"
+        one = "/dev/disk1 on /Volumes/TestRAMCache (hfs, local, nodev)"
+        two = "/dev/disk2 on /Volumes/TestRAMCache (hfs, local, nodev)"
+        three = "/dev/disk3 on /Volumes/TestRAMCache (hfs, local, nodev)"
+        for lines, want_count, want_guard in [
+            ([], 0, 0),
+            ([other], 0, 0),
+            ([other, one], 1, 0),
+            ([one, two], 2, 1),
+            ([other, one, two, three], 3, 1),
+        ]:
+            with self.subTest(lines=lines):
+                count, guard, log_text = self._run_guard(lines)
+                self.assertEqual(count, want_count)
+                self.assertEqual(guard, want_guard)
+                if want_count > 1:
+                    self.assertIn("同路径挂载", log_text)
+                else:
+                    self.assertNotIn("同路径挂载", log_text)
+
+    def test_mount_entrypoints_call_duplicate_guard(self):
+        src = open(self.SCRIPT, encoding="utf-8").read()
+        for fn in ("mount_ram", "resize_ram"):
+            with self.subTest(fn=fn):
+                body = src.split("%s() {" % fn, 1)[1].split("\n}\n", 1)[0]
+                self.assertIn("guard_duplicate_mounts || return 1", body)
 
 
 if __name__ == "__main__":

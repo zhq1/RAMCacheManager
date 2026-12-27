@@ -628,6 +628,20 @@ detach_ram() {
   detach_dev "$dev"
 }
 
+# 同路径重复挂载检测：多套守护并行时 hdiutil attach 可能把新卷叠在同一挂载点，
+# 上层卷遮蔽下层卷内容与 Chrome 缓存软链目标；检测后拒绝继续换卷/扩容，避免问题扩大。
+duplicate_mount_count() {
+  mount | awk -v m=" on $MNT " 'index($0, m) > 0 { n++ } END { print n + 0 }'
+}
+
+guard_duplicate_mounts() {
+  local n
+  n="$(duplicate_mount_count)"
+  if [ "$n" -le 1 ]; then return 0; fi
+  log "警告：检测到 ${n} 重同路径挂载 ${MNT}，拒绝换卷/扩容（上层卷会遮蔽下层缓存）；请先停用并行守护并整理重复卷"
+  return 1
+}
+
 # 挂载为 nobrowse：仅 /Volumes 下供程序使用，不在 Finder 桌面/侧边栏显示图标
 remount_nobrowse() {
   local dev="$1" mp="$2"
@@ -648,6 +662,7 @@ remount_nobrowse() {
 
 mount_ram() {
   local tier="$1" dev sectors real_mnt
+  guard_duplicate_mounts || return 1
   sectors=$((tier * 2048))
   dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
   if [ -z "$dev" ]; then
@@ -683,6 +698,7 @@ mount_ram() {
 resize_ram() {
   local old_tier="$1" new_tier="$2" new_vol="${VOL}New" new_mnt="/Volumes/${VOL}New"
   local dev old_dev sectors old_kb new_kb floor_kb p
+  guard_duplicate_mounts || return 1
   # 清理历史遗留 New 卷（实际挂载点可能是 "...New 1"）：否则桌面显示图标且 ditto 目标错位
   for p in /Volumes/"${VOL}"New*; do
     [ -e "$p" ] || continue

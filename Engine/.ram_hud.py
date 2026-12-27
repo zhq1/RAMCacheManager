@@ -200,7 +200,8 @@ def _profile_ram_cache_dir():
             tgt = os.path.realpath(hc)
         except OSError:
             tgt = ""
-        return tgt if tgt and _under_mnt(tgt) else ""
+        # 悬空链（内存盘被重建/遮蔽后目标不存在）不算已启用，避免状态假阳性
+        return tgt if tgt and os.path.isdir(tgt) and _under_mnt(tgt) else ""
     if os.path.isdir(hc):
         return ""  # 真实磁盘目录：HTTP 缓存写 SSD，未启用内存盘
     linked = []
@@ -212,7 +213,7 @@ def _profile_ram_cache_dir():
             tgt = os.path.realpath(p)
         except OSError:
             continue
-        if _under_mnt(tgt):
+        if os.path.isdir(tgt) and _under_mnt(tgt):
             linked.append((sub, tgt))
     if not linked:
         return ""
