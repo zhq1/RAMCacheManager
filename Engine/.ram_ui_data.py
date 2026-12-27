@@ -2327,8 +2327,9 @@ def identities_data():
                                    "部分子目录已纳入内存盘" if linked_count > 0 else
                                    "已关闭，仅留物理盘" if not identity_enabled else
                                    "无启用的可纳管子目录" if total == 0 else
-                                   "%s 运行中，退出后可切换" % r["app"] if running else
-                                   "社交卷未挂载" if not mounted else "可开启该账户缓存"),
+                                   "%s 运行中，退出后自动切换" % r["app"] if running else
+                                   "待机（%s 启动后自动挂载）" % r["app"] if not mounted else
+                                   "已挂载，等待自动切换"),
                         "auto_clean": _effective_auto_clean(
                             cfg.get("auto_clean", _auto_clean_cfg()), "social:" + key_acct),
                         "project": (S.effective(cfg, "social:" + key_acct) if S else

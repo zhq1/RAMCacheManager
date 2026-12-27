@@ -223,7 +223,13 @@ class TestSocialBehavior(unittest.TestCase):
         m.BACK_ROOT = os.path.join(base, "backing")
         m.STATE = os.path.join(base, "state.json")
         m.LOG = os.path.join(base, "social.log")
+        m.SUSPENDED_PATH = os.path.join(base, "social_suspended.json")
+        m.SUB_STATE = os.path.join(base, "social_subfolders.disabled")
+        m.ACCOUNT_STATE = os.path.join(base, "social_accounts.disabled")
         m.ARCHIVE_PARENT = os.path.join(base, "archive")
+        m._SOCIAL_SUSPENDED.clear()
+        m._SOCIAL_IDLE_ROUNDS.clear()
+        m._SOCIAL_SIGNATURES.clear()
         m.MIN_BYTES = 1
         m.MAX_INTERVAL = 0
         m.mounted = lambda mp: os.path.isdir(mp)
@@ -1050,51 +1056,100 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertGreaterEqual(src.count("limit = volume_capacity_bytes(r)"), 3)
 
     def test_c14_identity_running_per_wid(self):
-        """P67：按身份识别微信进程，单一身份运行不阻塞其它已退出身份释放。"""
+        """P67/C41：按身份动态 bundle/data_root 识别，不硬编码微信前缀；任意分身通用。"""
         m = self.m
+        def ident(key, bundle, root):
+            return {"key": key, "app": "CustomApp", "kind": "wechat",
+                    "bundle": bundle, "data_root": root}
         def fake_run(argv, timeout=30):
             if argv[:2] == ["pgrep", "-fl"]:
                 needle = argv[2]
-                if needle == "com.tencent.xinWeChat.alpha":
+                if needle in ("com.tencent.xinWeChat.alpha", "/tmp/data-alpha"):
                     return 0, "28145 WeChatHelper --base-bundle-id=5A4RE8SF68.com.tencent.xinWeChat.alpha\n", ""
+                if needle in ("com.example.vendor.custom9", "/tmp/data-custom9"):
+                    return 0, "31001 Helper --bundle=com.example.vendor.custom9 --path=/tmp/data-custom9\n", ""
                 return 1, "", ""
             return 0, "", ""
-        with mock.patch.object(m, "_run", fake_run):
+        class FakePM:
+            def match_identity(self, ident, all_identities=None):
+                return {"running": False, "confidence": "exact_idle"}
+        with mock.patch.object(m, "_proc_map", lambda: FakePM()), \
+             mock.patch.object(m, "_run", fake_run):
             for wid in ("beta", "bravo", "gamma"):
-                self.assertFalse(m.identity_running({"key": "wechat-" + wid, "app": "WeChat", "kind": "wechat"}))
-            self.assertTrue(m.identity_running({"key": "wechat-alpha", "app": "WeChat", "kind": "wechat"}))
-            with mock.patch.object(m, "app_running", lambda app: True):
-                self.assertTrue(m.identity_running({"key": "qq-main", "app": "QQ", "kind": "qq"}))
+                self.assertFalse(m.identity_running(ident(
+                    "wechat-" + wid, "com.tencent.xinWeChat." + wid, "/tmp/data-" + wid)))
+            self.assertTrue(m.identity_running(ident(
+                "wechat-alpha", "com.tencent.xinWeChat.alpha", "/tmp/data-alpha")))
+            # 非微信前缀的任意克隆实例同样精确识别，证明未绑定本机容器命名
+            self.assertTrue(m.identity_running(ident(
+                "wechat-custom9", "com.example.vendor.custom9", "/tmp/data-custom9")))
+            self.assertFalse(m.identity_running(ident(
+                "wechat-other", "com.example.vendor.other", "/tmp/data-other")))
+            src = read("Engine/.ram_social.py")
+            fn = src[src.index("def identity_running(r):"):src.index("def identity_running_map", src.index("def identity_running(r):"))]
+            self.assertNotIn("com.tencent.xinWeChat", fn,
+                             "identity_running 不得再硬编码微信容器前缀")
+            self.assertNotIn("wxid_", fn)
 
     def test_c15_reclaim_idle_roots_mtime_and_three_rounds(self):
-        """P68：身份退出 + 连续 3 轮低占用 → 回写并卸载释放社交卷。"""
+        """P68/C43：身份退出低载 3 轮→默认缩到最小常驻保持挂载；内存紧张才卸载并挂起。"""
         m, r = self.m, self.root
         r["key"] = "wechat-beta"
         m._SOCIAL_IDLE_ROUNDS.clear()
         m._SOCIAL_SIGNATURES.clear()
         m._SOCIAL_SUSPENDED.clear()
-        f = os.path.join(r["mount"], "cold.dat")
-        with open(f, "wb") as fp:
-            fp.write(b"cold")
-        old = time.time() - 300
-        os.utime(f, (old, old))
-        detached = []
-        with mock.patch.object(m, "mounted_stats", lambda _mp: (96, 1)), \
-             mock.patch.object(m, "_volume_fingerprint", lambda _mp: (300.0, "COLD-SIG")), \
-             mock.patch.object(m, "flush_root", lambda _r, force=False: None), \
-             mock.patch.object(m, "unmount_root", lambda _r: (detached.append(_r["key"]), True)[1]):
-            r1 = m.reclaim_idle_roots(apply=True)
-            self.assertEqual(r1[0]["rounds"], 1)
-            self.assertFalse(r1[0]["reclaimed"])
-            m.reclaim_idle_roots(apply=True)
-            r3 = m.reclaim_idle_roots(apply=True)  # 连续 3 轮
-            self.assertTrue(r3[0]["reclaimed"])
-            self.assertEqual(r3[0]["freed_mib"], 96)
-            self.assertGreaterEqual(r3[0]["idle_sec"], 120)
-            self.assertEqual(detached, ["wechat-beta"])
-            self.assertIn("wechat-beta", m._SOCIAL_SUSPENDED)
-            m.reclaim_idle_roots(apply=True)  # 已释放，不重复卸载
-            self.assertEqual(detached, ["wechat-beta"])
+        m.SOCIAL_IDLE_KEEP_MOUNTED = True
+        stats = {"cap": 96, "used": 1}
+        calls = []
+        m.mounted_stats = lambda mp: (stats["cap"], stats["used"])
+        m.identity_running = lambda rr: False
+        m._growth_gate = lambda delta: (True, {"reason": ""})
+        m._volume_fingerprint = lambda mp: (300.0, "COLD-SIG")
+        m.flush_root = lambda rr, force=False: 0
+        m.relink_ram_links = lambda rr: 0
+        m._restore_from_backing = lambda rr: 0
+        m._ensure_cache_dirs = lambda rr: 0
+        def fake_unmount(rr):
+            calls.append(("unmount", rr["key"]))
+            stats["cap"] = 0
+            return True
+        def fake_mount(rr, size_mib=None, gate=True):
+            calls.append(("mount", rr["key"], size_mib))
+            stats["cap"] = int(size_mib or 32)
+            return True, "mock"
+        m.unmount_root = fake_unmount
+        m.mount_root = fake_mount
+        r1 = m.reclaim_idle_roots(apply=True)
+        self.assertEqual(r1[0]["rounds"], 1)
+        self.assertFalse(r1[0]["reclaimed"])
+        self.assertFalse(r1[0]["shrunk"])
+        m.reclaim_idle_roots(apply=True)
+        r3 = m.reclaim_idle_roots(apply=True)  # 连续 3 轮
+        self.assertTrue(r3[0]["shrunk"], r3)
+        self.assertFalse(r3[0]["reclaimed"])
+        self.assertEqual(r3[0]["freed_mib"], 96 - 32)
+        self.assertEqual(calls, [("unmount", "wechat-beta"), ("mount", "wechat-beta", 32)])
+        self.assertNotIn("wechat-beta", m._SOCIAL_SUSPENDED, "缩容常驻不得挂起")
+        self.assertEqual(m._SOCIAL_IDLE_ROUNDS.get("wechat-beta"), None)
+        # 已到最小卷后再次轮询：不卸载、不回写、不再重复动作
+        m._SOCIAL_IDLE_ROUNDS.clear()
+        stats.update({"cap": 32, "used": 1})
+        calls.clear()
+        for _ in range(4):
+            res = m.reclaim_idle_roots(apply=True)
+        self.assertEqual(calls, [])
+        self.assertFalse(any(x.get("reclaimed") or x.get("shrunk") for x in res))
+        # 内存压力/关闭常驻开关：卸载并挂起释放真实内存
+        stats.update({"cap": 96, "used": 1})
+        m._growth_gate = lambda delta: (False, {"reason": "低内存"})
+        m._SOCIAL_IDLE_ROUNDS.clear()
+        calls.clear()
+        for _ in range(3):
+            rp = m.reclaim_idle_roots(apply=True)
+        self.assertTrue(rp[0]["reclaimed"])
+        self.assertEqual(rp[0]["freed_mib"], 96)
+        self.assertIn("wechat-beta", m._SOCIAL_SUSPENDED)
+        self.assertIn(("unmount", "wechat-beta"), calls)
 
     def test_c17_empty_volume_fingerprint_is_idle(self):
         """P70：空卷 mtime 指纹返回极大静默值，避免 0 导致永不释放。"""
@@ -1559,6 +1614,167 @@ class TestSocialBehavior(unittest.TestCase):
         m.mounted = lambda mp: False
         self.assertEqual(m.relink_backing_targets(r), 0)
         self.assertTrue(os.path.islink(src))
+
+
+    def test_c41_generic_discovery_any_clone_and_account_layout(self):
+        """C41：任意容器名/副本命名/新账号目录结构均可动态发现，不绑定本机账号或固定前缀。"""
+        m = load_mod("wb_ram_social_discover")
+        tmp = tempfile.mkdtemp(prefix="wb-social-discover-")
+        old_home = m.HOME
+        env_keys = ("WB_SOCIAL_DISABLE_WECHAT", "WB_SOCIAL_QQ_DISABLE")
+        bak = {k: os.environ.get(k) for k in env_keys}
+        try:
+            m.HOME = tmp
+            os.environ.pop("WB_SOCIAL_DISABLE_WECHAT", None)
+            os.environ.pop("WB_SOCIAL_QQ_DISABLE", None)
+            containers = os.path.join(tmp, "Library", "Containers")
+
+            def mk(path):
+                os.makedirs(path, exist_ok=True)
+
+            # 1) 标准前缀但任意后缀分身 + 任意新 wxid 账号（含未来新增账号）
+            wx2 = os.path.join(containers, "com.tencent.xinWeChat.machine2",
+                               "Data/Documents/xwechat_files")
+            mk(os.path.join(wx2, "wxid_brandnew_777", "msg/attach"))
+            mk(os.path.join(wx2, "wxid_brandnew_777", "db_storage"))
+            # 2) 非标准 bundle 名称但拥有真实 xwechat_files 布局（其他电脑/改名容器）
+            wxc = os.path.join(containers, "com.example.wechat.clone",
+                               "Data/Documents/xwechat_files")
+            mk(os.path.join(wxc, "custom_account_42", "db_storage"))
+            mk(os.path.join(wxc, "custom_account_42", "msg/video"))
+            mk(os.path.join(wxc, "all_users", "config"))
+            mk(os.path.join(wxc, "Backup", "x"))
+            # 3) 辅助扩展容器不得生成独立卷
+            mk(os.path.join(containers, "com.tencent.xinWeChat.WeChatFileProviderExtension", "Data"))
+            # 4) QQ 标准/自定义副本：账号可按 nt_qq_ 或结构布局发现
+            qq2 = os.path.join(containers, "com.tencent.qq.work",
+                               "Data/Library/Application Support/QQ")
+            mk(os.path.join(qq2, "nt_qq_newwork_123/nt_data/Pic"))
+            mk(os.path.join(qq2, "nt_qq_newwork_123/nt_db"))
+            qqc = os.path.join(containers, "com.example.qq.clone",
+                               "Data/Library/Application Support/QQ")
+            mk(os.path.join(qqc, "nt_qq_custom_9/nt_data/Pic"))
+            mk(os.path.join(qqc, "nt_qq_custom_9/nt_db"))
+            roots = {r["key"]: r for r in m.roots()}
+            self.assertIn("wechat-machine2", roots)
+            self.assertIn("wechat-x-com-example-wechat-clone", roots)
+            self.assertNotIn("wechat-x-com-tencent-xinWeChat-WeChatFileProviderExtension", roots)
+            self.assertIn("qq-work", roots)
+            self.assertIn("qq-x-com-example-qq-clone", roots)
+            # 账号按目录结构发现：新 wxid、自定义账号都在；内部目录不在
+            wx2_accs = m.user_dirs(roots["wechat-machine2"])
+            self.assertEqual(wx2_accs, ["wxid_brandnew_777"])
+            wxc_accs = m.user_dirs(roots["wechat-x-com-example-wechat-clone"])
+            self.assertEqual(wxc_accs, ["custom_account_42"])
+            self.assertEqual(m.user_dirs(roots["qq-work"]), ["nt_qq_newwork_123"])
+            self.assertEqual(m.user_dirs(roots["qq-x-com-example-qq-clone"]), ["nt_qq_custom_9"])
+            # 全部字段自包含：bundle 为真实容器名，挂载点派生自数据根
+            self.assertEqual(roots["wechat-x-com-example-wechat-clone"]["bundle"],
+                             "com.example.wechat.clone")
+            self.assertTrue(roots["wechat-x-com-example-wechat-clone"]["mount"].endswith(".wx_ramdisk"))
+            # 无本机旧账号/旧路径参与
+            for r in roots.values():
+                self.assertNotIn("tang", r["key"])
+                self.assertNotIn("zhq", r["key"])
+        finally:
+            m.HOME = old_home
+            for k, v in bak.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_c42_disabled_dangling_link_healed_to_physical(self):
+        """C42：设置已关闭的子目录即使残留 .wx_ramdisk 悬空软链，卸载/自愈也必须还原真实物理目录。"""
+        m, r = self.m, self.root
+        rel = self.user + "/cache/2026-12/Message"
+        src = os.path.join(r["data_root"], rel)
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(m.rel_symlink(rel), src)  # 指向未挂载 .wx_ramdisk 的悬空托管链
+        with open(m.SUB_STATE, "w", encoding="utf-8") as f:
+            f.write("%s:%s\n" % (r["key"], rel))
+        self.assertFalse(os.path.exists(src))
+        self.assertIn(src, m.dangling_links(r))
+        self.assertEqual(m.heal_dangling_links(r), 1)
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isdir(src))
+        self.assertEqual(m.dangling_links(r), [])
+        # 再次自愈幂等
+        self.assertEqual(m.heal_dangling_links(r), 0)
+
+    def test_c43_restore_disabled_targets_from_ram_without_loss(self):
+        """C43：关闭已迁入内存盘的子目录→未运行时还原为物理真实目录，内容不丢、内存盘副本释放。"""
+        m, r = self.m, self.root
+        rel = self.user + "/cache/2026-12/Message"
+        src = os.path.join(r["data_root"], rel)
+        ram = m.ram_of(r, rel)
+        os.makedirs(ram, exist_ok=True)
+        with open(os.path.join(ram, "keep.dat"), "wb") as f:
+            f.write(b"KEEP-DATA")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(m.rel_symlink(rel), src)
+        with open(m.SUB_STATE, "w", encoding="utf-8") as f:
+            f.write("%s:%s\n" % (r["key"], rel))
+        m.identity_running = lambda rr: False
+        self.assertEqual(m.restore_disabled_targets(r), 1)
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isdir(src))
+        with open(os.path.join(src, "keep.dat"), "rb") as f:
+            self.assertEqual(f.read(), b"KEEP-DATA")
+        self.assertFalse(os.path.exists(ram), "还原物理目录后需清理内存盘副本")
+        self.assertEqual(m.dangling_links(r), [])
+
+    def test_c44_premount_idle_root_memory_aware_budget(self):
+        """C44：未运行分身也按内存门控预热挂载；内存压力/预算不足时跳过并保持挂起。"""
+        m, r = self.m, self.root
+        r["key"] = "wechat-idle-standby"
+        m.roots = lambda: [r]
+        m.mounted = lambda mp: False
+        m.SOCIAL_PREMOUNT = True
+        m._SOCIAL_SUSPENDED.clear()
+        restored = []
+        m.restore_root = lambda rr: (restored.append(rr["key"]), True)[1]
+        # 正常内存：挂起态也会被恢复，按最小容量预热
+        m.suspend_key(r["key"])
+        m._growth_gate = lambda delta: (True, {"reason": ""})
+        res = m.premount_roots(apply=True, budget_mib=64)
+        self.assertEqual(restored, ["wechat-idle-standby"])
+        self.assertTrue(res[0]["mounted"])
+        self.assertEqual(res[0]["mib"], 32)
+        self.assertNotIn(r["key"], m._SOCIAL_SUSPENDED)
+        # 内存压力：跳过且不得清除挂起
+        restored.clear()
+        m._SOCIAL_SUSPENDED.clear()
+        m.suspend_key(r["key"])
+        m._growth_gate = lambda delta: (False, {"reason": "可用内存偏低"})
+        res2 = m.premount_roots(apply=True, budget_mib=64)
+        self.assertEqual(restored, [])
+        self.assertFalse(res2[0]["mounted"])
+        self.assertIn("memory pressure", res2[0]["reason"])
+        self.assertIn(r["key"], m._SOCIAL_SUSPENDED)
+        # 预算不足：跳过，不触碰挂起态
+        m._growth_gate = lambda delta: (True, {"reason": ""})
+        res3 = m.premount_roots(apply=True, budget_mib=0)
+        self.assertEqual(restored, [])
+        self.assertEqual(res3[0]["reason"], "premount budget")
+        self.assertIn(r["key"], m._SOCIAL_SUSPENDED)
+
+    def test_c45_prune_stale_suspended_and_no_real_state_pollution(self):
+        """C45：未知挂起键自动清理；测试隔离路径不与真实运行态互相覆盖。"""
+        m = self.m
+        m.SUSPENDED_PATH = os.path.join(self.tmp.name, "susp.json")
+        m._SOCIAL_SUSPENDED.clear()
+        m.suspend_key("wechat-ghost-legacy")
+        m.suspend_key("wechat-keep")
+        stale = m.prune_suspended({"wechat-keep"})
+        self.assertEqual(stale, ["wechat-ghost-legacy"])
+        self.assertEqual(sorted(m._SOCIAL_SUSPENDED), ["wechat-keep"])
+        with open(m.SUSPENDED_PATH, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), ["wechat-keep"])
+        self.assertNotEqual(os.path.realpath(m.SUSPENDED_PATH),
+                            os.path.realpath(os.path.join(os.path.expanduser("~"),
+                                                          "Library/Application Support/RAMCacheManager/日志/social_suspended.json")))
 
 
 if __name__ == "__main__":

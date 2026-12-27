@@ -40,6 +40,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -173,58 +174,114 @@ def mark_daily(today=None):
         pass
 
 
-def roots(include_wechat=None):
-    """逐身份枚举独立内存盘数据根：动态发现任意数量微信（仅 msg/attach、msg/video）+ QQ。
+_HELPER_ROLE_TOKENS = ("Extension", "Share", "Helper", "Widget", "Action", "Service")
 
-    微信仅纳管聊天图片/视频缓存并回写磁盘；cache（本地化资源）、xweb、temp、配置等不动，
-    避免 2026-12-23 的语言回退英文与共享卷 SIGBUS 崩溃。
-    如需临时禁用微信，可设 WB_SOCIAL_DISABLE_WECHAT=1。
+
+def _looks_helper_bundle(name):
+    """扩展/分享/小组件等辅助容器不生成独立社交卷（大小写不敏感，覆盖 .share/.helper 等）。"""
+    tail = name.rsplit(".", 1)[-1].lower()
+    return any(tok.lower() in tail for tok in _HELPER_ROLE_TOKENS)
+
+
+def _clone_token(name, base_bundle):
+    """从容器 bundle 标识派生稳定身份 token：标准分身保留原后缀，未知布局用脱敏全名。"""
+    if name == base_bundle:
+        return "default"
+    if name.startswith(base_bundle + "."):
+        suffix = name[len(base_bundle) + 1:]
+        if suffix and not _looks_helper_bundle(name):
+            return suffix
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-").lower()
+    return "x-" + (safe[:48] or "instance")
+
+
+def _container_layout(cdir, rel):
+    """检查容器 Data 下的数据布局是否存在（结构发现不依赖容器/账号固定名称）。"""
+    try:
+        return os.path.isdir(os.path.join(cdir, "Data", rel))
+    except OSError:
+        return False
+
+
+def roots(include_wechat=None):
+    """跨机通用发现任意数量微信/QQ 分身与账号目录（结构+标识混合算法）。
+
+    不绑定本机账户、容器别名或安装数量：
+      1) 以真实容器布局为主线索：任意 `~/Library/Containers/<bundle>/Data/Documents/xwechat_files`
+         或 `<bundle>/Data/Library/Application Support/QQ` 存在即识别为该应用实例；
+      2) 兼容新装尚无数据的官方/分身容器：bundle 属于对应应用家族前缀（扩展/分享等辅助角色除外）；
+      3) 实例 key 由真实 bundle 稳定派生，新分身加入/旧分身移除会在下次枚举自动反映；
+         每个实例下具体账号由 `user_dirs()` 按数据目录结构实时枚举，账号增减无需改代码。
+    微信仅纳管缓存/图片/视频子集；QQ 按白名单纳管。未安装时不生成空卷。
     """
     if include_wechat is None:
         include_wechat = os.environ.get("WB_SOCIAL_DISABLE_WECHAT", "0") != "1"
+    containers = os.path.join(HOME, "Library", "Containers")
+    try:
+        names = sorted(os.listdir(containers))
+    except OSError:
+        names = []
     out = []
     if include_wechat:
-        wids = set()
-        # 跨机动态发现：任意数量/任意容器后缀的微信，0 个时不额外生成
-        try:
-            for name in os.listdir(os.path.join(HOME, "Library/Containers")):
-                if name == "com.tencent.xinWeChat":
-                    wids.add("default")
-                elif name.startswith("com.tencent.xinWeChat."):
-                    suffix = name[len("com.tencent.xinWeChat."):]
-                    if not any(k in suffix for k in ("Extension", "Share", "Helper", "Widget", "Action", "Service")):
-                        wids.add(suffix)
-        except OSError:
-            pass
-        for wid in sorted(wids):
-            bundle = ("com.tencent.xinWeChat" if wid == "default"
-                      else "com.tencent.xinWeChat." + wid)
-            base = os.path.join(HOME, "Library/Containers", bundle, "Data")
+        for name in names:
+            if name.startswith("."):
+                continue
+            cdir = os.path.join(containers, name)
+            if not os.path.isdir(cdir):
+                continue
+            layout = _container_layout(cdir, os.path.join("Documents", "xwechat_files"))
+            family = name == "com.tencent.xinWeChat" or name.startswith("com.tencent.xinWeChat.")
+            if not (layout or (family and not _looks_helper_bundle(name))):
+                continue
+            # 有真实 xwechat_files 布局的任意命名容器也接管（其他机器改过 bundle/容器名）；
+            # 辅助角色容器即使存在同名壳目录也不建卷。
+            if _looks_helper_bundle(name) and not layout:
+                continue
+            tok = _clone_token(name, "com.tencent.xinWeChat")
+            if tok == "default":
+                key = "wechat-default"
+            elif tok.startswith("x-"):
+                key = "wechat-" + tok
+            else:
+                key = "wechat-" + tok
+            base = os.path.join(cdir, "Data")
             out.append({
-                "key": "wechat-" + wid,
+                "key": key,
                 "app": "WeChat",
                 "kind": "wechat",
-                "bundle": bundle,
-                "wxid": wid,
+                "bundle": name,
+                "wxid": tok,
                 "mib": int(os.environ.get("WB_SOCIAL_WECHAT_MIB", "192")),
                 "data_root": os.path.join(base, "Documents", "xwechat_files"),
                 "mount": os.path.join(base, "Documents", "xwechat_files", MOUNT_NAME),
                 # 公共数据目录（xlog 日志 / radium web 缓存）不在 data_root 下，经 @appdata/ 前缀映射
                 "annex": {"appdata": os.path.join(base, "Documents", "app_data")},
             })
-    # QQ 同样按真实安装动态发现：未安装时不生成空卷，避免跨机预占真实内存
-    qq = os.path.join(HOME, "Library/Containers", "com.tencent.qq", "Data", "Library",
-                      "Application Support", "QQ")
-    if os.environ.get("WB_SOCIAL_QQ_DISABLE", "0") != "1" and os.path.isdir(qq):
-        out.append({
-            "key": "qq",
-            "app": "QQ",
-            "kind": "qq",
-            "bundle": "com.tencent.qq",
-            "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
-            "data_root": qq,
-            "mount": os.path.join(qq, MOUNT_NAME),
-        })
+    if os.environ.get("WB_SOCIAL_QQ_DISABLE", "0") != "1":
+        for name in names:
+            if name.startswith("."):
+                continue
+            cdir = os.path.join(containers, name)
+            if not os.path.isdir(cdir):
+                continue
+            qq_root = os.path.join(cdir, "Data", "Library", "Application Support", "QQ")
+            layout = os.path.isdir(qq_root)
+            family = name == "com.tencent.qq" or name.startswith("com.tencent.qq.")
+            if not (layout or (family and not _looks_helper_bundle(name))):
+                continue
+            if _looks_helper_bundle(name) and not layout:
+                continue
+            tok = _clone_token(name, "com.tencent.qq")
+            key = "qq" if tok == "default" else "qq-" + tok
+            out.append({
+                "key": key,
+                "app": "QQ",
+                "kind": "qq",
+                "bundle": name,
+                "mib": int(os.environ.get("WB_SOCIAL_QQ_MIB", "896")),
+                "data_root": qq_root,
+                "mount": os.path.join(qq_root, MOUNT_NAME),
+            })
     return out
 
 
@@ -325,19 +382,26 @@ def identity_running(r):
         return True
     if m["confidence"] != "exact_idle":
         return True  # ambiguous / unknown 一律保守
-    # 交叉验证：身份级 bundle pgrep，覆盖命令行形态差异与极端捕获失败
-    key = r.get("key") or ""
-    if r.get("kind") == "wechat" and key.startswith("wechat-"):
-        wid = key[len("wechat-"):]
-        needle = ("com.tencent.xinWeChat" if wid == "default"
-                  else "com.tencent.xinWeChat." + wid)
+    # 交叉验证：用该身份动态发现的 bundle/data_root/mount 线索 pgrep，覆盖命令行形态差异
+    # 与极端捕获失败；禁止硬编码应用名/本机容器前后缀，任意分身与新应用实例都通用。
+    needles = []
+    for key_name in ("bundle", "data_root", "mount", "path"):
+        val = r.get(key_name)
+        if isinstance(val, str) and val:
+            needles.append(val)
+    if not needles:
+        # 调用方仅提供 key/app 的兼容路径：不按硬编码账号推断，只回退应用级判定
+        return app_running(r.get("app") or "")
+    for needle in dict.fromkeys(needles):
         rc, out, _ = _run(["pgrep", "-fl", needle], timeout=3)
         if rc > 1:
             return True
         lines = [l for l in (out or "").splitlines()
-                 if not l.strip().split(" ", 1)[-1].lstrip().startswith(("pgrep", "/usr/bin/pgrep"))]
-        return bool(lines)
-    return app_running(r.get("app") or "")
+                 if l.strip() and not l.strip().split(" ", 1)[-1].lstrip().startswith(
+                     ("pgrep", "/usr/bin/pgrep"))]
+        if lines:
+            return True
+    return False
 
 
 def identity_running_map(items=None):
@@ -503,22 +567,83 @@ def _ram_device_for(mp):
     return ""
 
 
-def _link_targets(r):
-    """返回该身份全部托管软链 [(src, backing, ram)]，精确对应 plan_targets。"""
+def _rel_of_path(r, path):
+    """把真实路径映射回内部 rel（含 @appdata 前缀）；不在托管根下返回空。"""
+    base = r.get("data_root") or ""
+    for root, prefix in ((base, ""), ((r.get("annex") or {}).get("appdata") or "", APP_PREFIX)):
+        if not root:
+            continue
+        rp, rr = os.path.abspath(path), os.path.abspath(root)
+        if rp == rr:
+            return ""
+        if rp.startswith(rr.rstrip(os.sep) + os.sep):
+            return prefix + os.path.relpath(rp, rr)
+    return ""
+
+
+def _discover_managed_links(r):
+    """全量发现指向 .wx_ramdisk 的托管软链（含禁用/已移出计划的目录）。
+
+    返回 [(rel, src, back, ram, link)]。修复「禁用子目录在卷卸载后遗留悬空软链」
+    与状态/自愈只覆盖 plan_targets 的盲区。
+    """
     out = []
+    seen = set()
+    roots = [("data", r.get("data_root") or ""),
+             ("appdata", (r.get("annex") or {}).get("appdata") or "")]
+    for _tag, base in roots:
+        if not base or not os.path.isdir(base):
+            continue
+        for dp, dirs, files in os.walk(base, followlinks=False):
+            # 不进入内存盘挂载点、内部缓存与备份目录
+            dirs[:] = [d for d in dirs
+                       if d not in (MOUNT_NAME, ".wb_disk_cache", ".wb_ramtest")
+                       and not d.startswith(".wb_bak_")]
+            for name in list(dirs) + list(files):
+                p = os.path.join(dp, name)
+                if p in seen or not os.path.islink(p):
+                    continue
+                try:
+                    link = os.readlink(p)
+                except OSError:
+                    continue
+                if MOUNT_NAME not in link:
+                    continue
+                rel = _rel_of_path(r, p)
+                if not rel:
+                    continue
+                seen.add(p)
+                out.append((rel, p, backing_of(r, rel), ram_of(r, rel), link))
+    return out
+
+
+def _link_targets(r):
+    """返回该身份全部托管软链 [(src, backing, ram)]：计划目标 ∪ 实际遗留托管链。"""
+    out = []
+    seen = set()
     try:
         pairs = plan_targets(r)
     except Exception:
-        return out
+        pairs = []
     for rel, _kind in pairs:
         src = resolve_target(r, rel)
-        if os.path.islink(src):
+        if os.path.islink(src) and src not in seen:
+            seen.add(src)
             out.append((src, backing_of(r, rel), ram_of(r, rel)))
+    try:
+        extra = _discover_managed_links(r)
+    except Exception:
+        extra = []
+    for _rel, src, back, ram, _link in extra:
+        if src in seen:
+            continue
+        seen.add(src)
+        out.append((src, back, ram))
     return out
 
 
 def dangling_links(r):
-    """返回托管软链中悬空的路径（0 悬空不变量）。"""
+    """返回托管软链中悬空的路径（0 悬空不变量，含禁用/未规划遗留链）。"""
     out = []
     for src, _b, _ram in _link_targets(r):
         rp = os.path.realpath(src)
@@ -527,16 +652,73 @@ def dangling_links(r):
     return out
 
 
+def _restore_link_to_physical(r, rel, src, back, ram):
+    """把指向内存盘/backing 的托管软链只还原为原路径真实物理目录，复制失败保留软链。"""
+    srcdata = ""
+    if mounted(r["mount"]) and os.path.isdir(ram):
+        srcdata = ram
+    elif os.path.isdir(back):
+        srcdata = back
+    tmp = src + ".wb_restore_tmp_%d" % os.getpid()
+    try:
+        if os.path.lexists(tmp):
+            if os.path.isdir(tmp) and not os.path.islink(tmp):
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                os.unlink(tmp)
+        os.makedirs(tmp, exist_ok=True)
+        if srcdata:
+            rc, _, _ = _run(["/usr/bin/rsync", "-a", srcdata.rstrip(os.sep) + "/", tmp + "/"])
+            if rc != 0:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return False
+        os.unlink(src)  # 此时确认不再需要旧软链
+        os.rename(tmp, src)
+    except OSError:
+        if os.path.isdir(tmp) and not os.path.islink(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    # 数据已落到真实目录：清理内部副本释放内存/磁盘（失败无所谓，不丢数据）
+    if mounted(r["mount"]) and os.path.isdir(ram):
+        try:
+            rp_ram = os.path.realpath(ram)
+            rp_mnt = os.path.realpath(r["mount"])
+            if rp_ram.startswith(rp_mnt + os.sep):
+                shutil.rmtree(ram, ignore_errors=True)
+        except OSError:
+            pass
+    if back and os.path.isdir(back):
+        try:
+            rp_back = os.path.realpath(back)
+            rp_root = os.path.realpath(BACK_ROOT)
+            if rp_back.startswith(rp_root + os.sep):
+                shutil.rmtree(back, ignore_errors=True)
+        except OSError:
+            pass
+    return True
+
+
 def heal_dangling_links(r):
-    """自愈托管软链：挂载时指向内存盘，未挂载时回退物理 backing，杜绝悬空导致程序无法启动。"""
+    """自愈托管软链：挂载时指向内存盘，未挂载时回退物理 backing/真实目录，杜绝悬空。
+
+    覆盖所有遗留托管链（包括设置已关闭、不再出现在 plan_targets 的目录）：
+    禁用目录直接还原为原路径真实物理目录，避免永久指向 .wx_ramdisk 形成悬空。
+    """
     mp = r["mount"]
     on = mounted(mp)
     fixed = 0
-    for src, back, ram in _link_targets(r):
+    try:
+        planned = {rel for rel, _k in plan_targets(r)}
+    except Exception:
+        planned = set()
+    for rel, src, back, ram, link in _discover_managed_links(r):
         rp = os.path.realpath(src)
         if os.path.isdir(rp) or os.path.isfile(rp):
             continue
-        link = os.readlink(src)
+        if rel not in planned:
+            if _restore_link_to_physical(r, rel, src, back, ram):
+                fixed += 1
+            continue
         if MOUNT_NAME not in link:
             continue  # 非本程序托管软链，绝不接管
         dest = ram if (on and os.path.isdir(ram)) else back
@@ -555,6 +737,28 @@ def heal_dangling_links(r):
             fixed += 1
         except OSError:
             pass
+    return fixed
+
+
+def restore_disabled_targets(r):
+    """身份未运行时把设置已关闭的托管软链还原为物理目录（让开关真实生效、释放内存盘空间）。"""
+    if not os.path.isdir(r.get("data_root") or ""):
+        return 0
+    try:
+        if identity_running(r):
+            return 0
+    except Exception:
+        return 0
+    try:
+        planned = {rel for rel, _k in plan_targets(r)}
+    except Exception:
+        planned = set()
+    fixed = 0
+    for rel, src, back, ram, _link in _discover_managed_links(r):
+        if rel in planned or not os.path.islink(src):
+            continue
+        if _restore_link_to_physical(r, rel, src, back, ram):
+            fixed += 1
     return fixed
 
 
@@ -655,16 +859,70 @@ def unmount_root(r):
     return True
 
 
+_WX_NON_ACCOUNT_DIRS = frozenset((
+    "all_users", "backup", "cloudkit", "app_data", "config", "db_storage",
+    "msg", "cache", "temp", "resource", "business", "apm_record",
+))
+_QQ_NON_ACCOUNT_DIRS = frozenset((
+    "partitions", "global", "nt_data", "misc", "avatar", "config", "temp",
+    "crashinfo", "log", "ntsdk", "plugin", "miniapp", "qzone", "videoprocess",
+))
+
+
+def _looks_wechat_account(path):
+    """结构识别微信账号目录：不绑定 wxid_ 固定前缀，兼容未来/自定义账号 ID。"""
+    return (os.path.isdir(os.path.join(path, "db_storage"))
+            or (os.path.isdir(os.path.join(path, "msg"))
+                and os.path.isdir(os.path.join(path, "config"))))
+
+
+def _looks_qq_account(path):
+    """结构识别 QQ 账号目录：典型布局含 nt_data + nt_db。"""
+    return (os.path.isdir(os.path.join(path, "nt_data"))
+            and os.path.isdir(os.path.join(path, "nt_db")))
+
+
 def user_dirs(r):
-    """返回该数据根下需要扫描的用户/账号目录相对路径。"""
+    """返回该数据根下需要扫描的用户/账号目录相对路径。
+
+    结构优先：任意新账号/新分身/改名账号目录只要具备对应应用数据布局即纳管；
+    同时兼容已知前缀（wxid_ / nt_qq_）用于刚创建、尚未落盘布局的新账号。
+    """
     base = r["data_root"]
     if not os.path.isdir(base):
         return []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    out = []
     if r["kind"] == "wechat":
-        return sorted(d for d in os.listdir(base)
-                      if d.startswith("wxid_") and os.path.isdir(os.path.join(base, d)))
-    return sorted(d for d in os.listdir(base)
-                  if d.startswith("nt_qq_") and os.path.isdir(os.path.join(base, d)))
+        for d in names:
+            if not d or d.startswith(".") or "/" in d:
+                continue
+            p = os.path.join(base, d)
+            if not os.path.isdir(p) or os.path.islink(p):
+                continue
+            if d.startswith("wxid_"):
+                out.append(d)
+            elif d.lower() in _WX_NON_ACCOUNT_DIRS:
+                continue
+            elif _looks_wechat_account(p):
+                out.append(d)
+        return out
+    for d in names:
+        if not d or d.startswith(".") or "/" in d:
+            continue
+        p = os.path.join(base, d)
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        if d.startswith("nt_qq_"):
+            out.append(d)
+        elif d.lower() in _QQ_NON_ACCOUNT_DIRS:
+            continue
+        elif _looks_qq_account(p):
+            out.append(d)
+    return out
 
 
 def resolve_target(r, rel):
@@ -2236,6 +2494,12 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
 SOCIAL_IDLE_RATIO = float(os.environ.get("WB_SOCIAL_RECLAIM_IDLE_RATIO", "0.80"))
 SOCIAL_IDLE_MTIME_SEC = float(os.environ.get("WB_SOCIAL_RECLAIM_MTIME_IDLE_SEC", "120"))
 SOCIAL_IDLE_ROUNDS = max(1, int(os.environ.get("WB_SOCIAL_RECLAIM_IDLE_ROUNDS", "3")))
+# 退出后默认「缩到最小常驻」而不是整卷卸载：账号保持已加入/可读，避免 0 悬空与反复挂载振荡；
+# 仅内存门控不允许保留最小卷时才整卷卸载并挂起，待内存恢复/应用启动自动重挂。
+SOCIAL_IDLE_KEEP_MOUNTED = os.environ.get("WB_SOCIAL_IDLE_KEEP_MOUNTED", "1") != "0"
+# 空闲账号预热挂载（按需最小容量）：让未运行分身也提前加入内存盘；受内存门控与预算约束。
+SOCIAL_PREMOUNT = os.environ.get("WB_SOCIAL_PREMOUNT", "1") != "0"
+SOCIAL_PREMOUNT_BUDGET_MIB = float(os.environ.get("WB_SOCIAL_PREMOUNT_BUDGET_MIB", "192"))
 _SOCIAL_IDLE_ROUNDS = {}
 _SOCIAL_SIGNATURES = {}
 _SOCIAL_SUSPENDED = set()
@@ -2277,6 +2541,15 @@ def resume_key(key):
         save_suspended()
 
 
+def prune_suspended(known_keys):
+    """移除已不存在的身份挂起键（防旧版本/测试遗留污染真实状态），返回被清理键。"""
+    stale = sorted(set(_SOCIAL_SUSPENDED) - set(known_keys))
+    if stale:
+        _SOCIAL_SUSPENDED.difference_update(stale)
+        save_suspended()
+    return stale
+
+
 load_suspended()
 
 
@@ -2308,10 +2581,44 @@ def _volume_fingerprint(path, max_files=300):
     return round(max(0.0, now - latest), 1), sig
 
 
-def reclaim_idle_roots(apply=False):
-    """应用退出后按 mtime 静默 + 3 轮低载释放社交卷，回写 media 并卸载 ram 设备。
+def _shrink_idle_root(r, want):
+    """离线把已退出身份的卷缩到目标容量（保持挂载与软链，0 数据丢失、失败回滚旧卷）。"""
+    mp = r["mount"]
+    cur, used = mounted_stats(mp)
+    if want >= cur:
+        return True, "noop"
+    flush_root(r, force=True)
+    media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
+    back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
+    ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+    if back_bytes + 1048576 < ram_media:
+        return False, "backing incomplete"
+    if not unmount_root(r):
+        return False, "umount failed"
+    ok, why = mount_root(r, size_mib=want)
+    if not ok:
+        if mount_root(r, size_mib=cur, gate=False)[0]:
+            relink_ram_links(r)
+            _restore_from_backing(r)
+        return False, "mount failed: %s" % why
+    relink_ram_links(r)
+    _restore_from_backing(r)
+    _ensure_cache_dirs(r)
+    now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
+    if now_media + 1048576 < back_bytes:
+        unmount_root(r)
+        if mount_root(r, size_mib=cur, gate=False)[0]:
+            relink_ram_links(r)
+            _restore_from_backing(r)
+        return False, "verify failed, rolled back"
+    log("IDLE_SHRINK %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
+    return True, "shrunk"
 
-    释放后卷进入 suspended，直到该身份再次运行才恢复挂载，避免反复重建振荡。
+
+def reclaim_idle_roots(apply=False):
+    """身份退出后低载处理：默认缩到最小常驻（保持已加入内存盘）；内存紧张才整卷释放挂起。
+
+    连续 3 轮确认 + media backing 完整校验；运行中身份仅 0 活跃引用在线缩容。
     """
     out = []
     for r in roots():
@@ -2339,16 +2646,35 @@ def reclaim_idle_roots(apply=False):
             _SOCIAL_IDLE_ROUNDS.pop(key, None)
             _SOCIAL_SIGNATURES.pop(key, None)
             continue
+        want = target_mib(r, used_mib=used)
+        # 已缩到最小常驻：保持挂载不卸载、不重复回写，避免 mount/unmount 振荡
+        if SOCIAL_IDLE_KEEP_MOUNTED and want >= cur and _growth_gate(SIZE_MIN_MIB)[0]:
+            _SOCIAL_IDLE_ROUNDS.pop(key, None)
+            _SOCIAL_SIGNATURES.pop(key, None)
+            continue
         idle_sec, sig = _volume_fingerprint(mp)
         _SOCIAL_SIGNATURES[key] = sig
         rounds = _SOCIAL_IDLE_ROUNDS.get(key, 0) + 1
         _SOCIAL_IDLE_ROUNDS[key] = rounds
         item = {"key": key, "current_mib": cur, "used_mib": used,
-                "idle_sec": idle_sec, "rounds": rounds, "reclaimed": False}
+                "idle_sec": idle_sec, "rounds": rounds, "reclaimed": False,
+                "shrunk": False}
         if rounds < SOCIAL_IDLE_ROUNDS:
             out.append(item)
             continue
         if apply:
+            keep = SOCIAL_IDLE_KEEP_MOUNTED and _growth_gate(SIZE_MIN_MIB)[0]
+            if keep and want < cur:
+                ok, why = _shrink_idle_root(r, want)
+                if ok:
+                    item["shrunk"] = True
+                    item["freed_mib"] = cur - want
+                    _SOCIAL_IDLE_ROUNDS.pop(key, None)
+                    _SOCIAL_SIGNATURES.pop(key, None)
+                else:
+                    item["error"] = why
+                out.append(item)
+                continue
             flush_root(r, force=True)
             media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
             back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
@@ -2369,6 +2695,52 @@ def reclaim_idle_roots(apply=False):
                 heal_dangling_links(r)
                 item["error"] = "unmount blocked or dangling"
         out.append(item)
+    return out
+
+
+def premount_roots(apply=True, budget_mib=None):
+    """内存感知预热挂载：让已启用但尚未运行的分身账号也提前加入内存盘。
+
+    仅挂载有实际账号/启用目标且不在内存压力下的卷；每次最多新增 budget_mib 容量；
+    默认按最小目标容量（32MiB 起）挂载，应用运行后再按真实占用在线扩容。
+    """
+    if not SOCIAL_PREMOUNT:
+        return []
+    rs = roots()
+    out = []
+    budget = SOCIAL_PREMOUNT_BUDGET_MIB if budget_mib is None else float(budget_mib)
+    for r in rs:
+        mp = r["mount"]
+        if mounted(mp):
+            continue
+        if not os.path.isdir(r.get("data_root") or ""):
+            continue
+        try:
+            if not user_dirs(r) or not plan_targets(r):
+                continue
+            want = max(SIZE_MIN_MIB, int(target_mib(r)))
+        except Exception:
+            continue
+        if budget >= 0 and want > budget:
+            out.append({"key": r["key"], "mounted": False, "mib": want, "reason": "premount budget"})
+            continue
+        ok, info = _growth_gate(want)
+        if not ok:
+            out.append({"key": r["key"], "mounted": False, "mib": want,
+                        "reason": "memory pressure: %s" % (info.get("reason") or "")})
+            continue
+        if not apply:
+            out.append({"key": r["key"], "mounted": False, "mib": want, "would_mount": True})
+            continue
+        if r["key"] in _SOCIAL_SUSPENDED:
+            resume_key(r["key"])
+        if restore_root(r):
+            budget -= want
+            log("SOCIAL_PREMOUNT %s %dMiB" % (r["key"], want))
+            out.append({"key": r["key"], "mounted": True, "mib": want})
+        else:
+            out.append({"key": r["key"], "mounted": False, "mib": want,
+                        "reason": "mount failed"})
     return out
 
 
@@ -2448,10 +2820,13 @@ def daemon():
     last_daily = ""
     last_reclaim = 0.0
     last_rebalance = 0.0
+    last_premount = 0.0
     while running[0]:
         try:
             load_suspended()
             rs = roots()
+            # 清理历史/测试遗留的未知 suspended 键，避免污染真实运行态判断
+            prune_suspended({r["key"] for r in rs})
             exact_run = exact_running_map(rs)
             # 已释放身份再次精确运行：按精确多进程判据恢复挂载，避免反复重建振荡
             for r in rs:
@@ -2467,6 +2842,9 @@ def daemon():
                     if n:
                         log("HEAL_DANGLING %s %d" % (r["key"], n))
                     if not exact_run.get(r["key"]):
+                        n4 = restore_disabled_targets(r)
+                        if n4:
+                            log("RESTORE_DISABLED %s %d -> physical" % (r["key"], n4))
                         n2 = reconcile_unmanaged(r)
                         if n2:
                             log("UNMANAGED_FALLBACK %s %d -> backing" % (r["key"], n2))
@@ -2525,6 +2903,11 @@ def daemon():
                         if time.time() - _LIVE_DETACH_AT.get(r["key"], 0) < LIVE_DETACH_COOLDOWN_SEC:
                             continue
                         restore_root(r)
+            # 内存感知预热：让已启用的空闲分身也加入内存盘（最小容量，受门控/预算约束）；
+            # 内存不足自动跳过，待内存恢复或应用启动时再挂载，避免高内存压力下雪上加霜。
+            if time.time() - last_premount >= 60:
+                last_premount = time.time()
+                premount_roots(apply=True)
             for r in rs:
                 if mounted(r["mount"]) and FLUSH_MODE == "writeback":
                     # manual（默认）不回写，仅写入内存盘；关机/手动 flush 强制回写
