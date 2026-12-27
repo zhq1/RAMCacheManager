@@ -2875,6 +2875,94 @@ struct RingGauge: View {
     }
 }
 
+/// 统一图标磁贴：所有状态视图共用（图标 + 标题 + 主数值 + 明细 + 可选进度条）
+struct MetricTile: View {
+    let icon: String
+    let title: String
+    let value: String
+    let detail: String
+    let tint: Color
+    var progress: Double? = nil
+    var warn: Bool = false
+    var id: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(tint)
+                    .frame(width: 15, height: 15)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.20)))
+                Text(title)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(cSub)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 0)
+            }
+            Text(value)
+                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                .foregroundColor(warn ? cAmber : cText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.62)
+            Text(detail)
+                .font(.system(size: 8.5, design: .monospaced))
+                .foregroundColor(cSub)
+                .lineLimit(3)
+                .minimumScaleFactor(0.68)
+                .fixedSize(horizontal: false, vertical: true)
+            if let p = progress {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.10))
+                        Capsule().fill(tint)
+                            .frame(width: max(1.5, g.size.width * CGFloat(max(0, min(1, p)))))
+                    }
+                }
+                .frame(height: 3)
+                .padding(.top, 1)
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.25), lineWidth: 1))
+        .accessibilityIdentifier(id.isEmpty ? "metricTile" : id)
+    }
+}
+
+/// 状态胶囊：借调/调度/待加载等明细状态统一图标格式
+struct StatusChip: View {
+    let icon: String
+    let label: String
+    let value: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(tint)
+            Text(label)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(cText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundColor(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(tint.opacity(0.12)))
+        .overlay(Capsule().stroke(tint.opacity(0.24), lineWidth: 1))
+    }
+}
+
 struct VolumeBar: View {
     let v: VolumeStat
 
@@ -3143,6 +3231,7 @@ struct WidgetView: View {
     @ObservedObject var metricsState: MetricsState
     @ObservedObject var cache: CacheState
     @ObservedObject private var appearance = AppAppearance.shared
+    @ObservedObject private var vramVol = VramVolumeModel.shared
     var onCleanAll: () -> Void
     var onOpenShared: () -> Void
     var onRestart: () -> Void
@@ -3178,82 +3267,53 @@ struct WidgetView: View {
 
     private func heroCard(_ m: Metrics) -> some View {
         let ratio = m.totalMiB > 0 ? m.usedMiB / m.totalMiB : 0
-        let freeRatio = m.totalMiB > 0 ? m.freeMiB / m.totalMiB : 0
         let vmRatio = m.swapTotalMiB > 0 ? m.swapUsedMiB / m.swapTotalMiB : 0
         let physRatio = m.physMiB > 0 ? m.physUsedMiB / m.physMiB : 0
-        return SectionCard(title: "内存盘", subtitle: String(format: "%.0f 卷", Double(m.volumes.count)),
+        let v = vramVol
+        let vramRatio: Double = (v.enabled && v.quotaMiB > 0) ? max(0, min(1, v.usedMiB / Double(v.quotaMiB))) : 0
+        let vramValue: String = v.mounted ? String(format: "%.1f / %d MiB", v.usedMiB, v.quotaMiB)
+            : (v.enabled ? "启动中…" : "未开启")
+        let vramDetail: String = v.mounted
+            ? "↑ \(VramVolumeModel.rate(v.readBps)) · ↓ \(VramVolumeModel.rate(v.writeBps))\nGPU 已用 \(String(format: "%.0f", v.gpuInUseMiB)) MiB · 已分配 \(String(format: "%.0f", v.allocatedMiB)) MiB"
+            : (v.enabled ? "等待守护挂载…\n\(v.stateSummary)" : "按默认内存盘规则运行\n设备 \(v.device.isEmpty ? "未探测" : v.device)")
+        return SectionCard(title: "内存盘", subtitle: "\(m.volumes.count) 卷 · 智能调度",
                            icon: "gauge", tint: cBlue) {
-            VStack(spacing: 5) {
-                HStack(alignment: .center, spacing: 12) {
-                    RingGauge(ratio: ratio, color: usageColor(ratio),
-                              title: m.totalMiB > 0 ? String(format: "%d%%", Int((ratio * 100).rounded())) : "--",
-                              subtitle: "已用")
-                        .frame(width: 64, height: 64)
-                    // 组 1：内存盘（左侧既有样式）
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("已用").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
-                            Text(fmtMiB(m.usedMiB))
-                                .font(.system(size: 21, weight: .heavy, design: .rounded))
-                                .foregroundColor(cText).lineLimit(1).minimumScaleFactor(0.72)
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("剩余").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
-                            Text(fmtMiB(m.freeMiB))
-                                .font(.system(size: 13, weight: .bold, design: .rounded))
-                                .foregroundColor(freeColor(freeRatio)).lineLimit(1).minimumScaleFactor(0.78)
-                        }
+            VStack(spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(spacing: 2) {
+                        RingGauge(ratio: ratio, color: usageColor(ratio),
+                                  title: m.totalMiB > 0 ? String(format: "%d%%", Int((ratio * 100).rounded())) : "--",
+                                  subtitle: "已用")
+                            .frame(width: 62, height: 62)
                         Text("总计 " + fmtMiB(m.totalMiB))
-                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundColor(cSub)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                     }
-                    Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 54)
-                    // 组 2：虚拟内存（同规格大字，含真实 Swap 实时读/写速率）
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("Swap").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
-                            Text(m.vmOK ? fmtMiB(m.swapUsedMiB) : "--")
-                                .font(.system(size: 21, weight: .heavy, design: .rounded))
-                                .foregroundColor(vmRatio > 0.5 ? cAmber : cText)
-                                .lineLimit(1).minimumScaleFactor(0.72)
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text("读 " + fmtRate(m.swapReadRateMiBps))
-                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                                .foregroundColor(m.swapReadRateMiBps > 0.01 ? cAmber : freeColor(0.5))
-                            Text("写 " + fmtRate(m.swapWriteRateMiBps))
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundColor(cSub)
-                        }
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        Text("总 " + fmtMiB(m.swapTotalMiB) + " · 压缩 " + fmtCompact(m.compressorMiB))
-                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                            .lineLimit(1).minimumScaleFactor(0.72)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
+                                        GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                        MetricTile(icon: "memorychip.fill", title: "内存盘 · 已用",
+                                   value: fmtMiB(m.usedMiB),
+                                   detail: "剩余 \(fmtMiB(m.freeMiB)) · 总计 \(fmtMiB(m.totalMiB))",
+                                   tint: cBlue, progress: ratio, id: "heroTileMem")
+                        MetricTile(icon: "arrow.left.arrow.right", title: "Swap · 占用",
+                                   value: m.vmOK ? fmtMiB(m.swapUsedMiB) : "--",
+                                   detail: "读 \(fmtRate(m.swapReadRateMiBps)) · 写 \(fmtRate(m.swapWriteRateMiBps))\n总 \(fmtMiB(m.swapTotalMiB)) · 压缩 \(fmtCompact(m.compressorMiB))",
+                                   tint: cAmber, progress: vmRatio, warn: vmRatio > 0.5, id: "heroTileSwap")
+                        MetricTile(icon: "cpu", title: "物理内存 · 占用",
+                                   value: fmtMiB(m.physUsedMiB),
+                                   detail: "内存盘 \(fmtMiB(m.totalMiB)) · 可用 \(fmtMiB(m.memAvailMiB)) / \(fmtMiB(m.physMiB))",
+                                   tint: cGreen, progress: physRatio, warn: physRatio > 0.85, id: "heroTilePhys")
+                        MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存卷",
+                                   value: vramValue, detail: vramDetail,
+                                   tint: cPurple, progress: vramRatio, id: "heroTileVram")
                     }
-                    Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 54)
-                    // 组 3：真实物理内存（占用=扣除可回收缓存；可用=空闲+非活跃可回收缓存）
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("占用").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
-                            Text(fmtMiB(m.physUsedMiB))
-                                .font(.system(size: 21, weight: .heavy, design: .rounded))
-                                .foregroundColor(physRatio > 0.85 ? cAmber : cText)
-                                .lineLimit(1).minimumScaleFactor(0.72)
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("内存盘").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
-                            Text(fmtMiB(m.totalMiB))
-                                .font(.system(size: 13, weight: .bold, design: .rounded))
-                                .foregroundColor(cBlue).lineLimit(1).minimumScaleFactor(0.78)
-                        }
-                        Text("可用 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))
-                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                            .lineLimit(1).minimumScaleFactor(0.72)
-                    }
-                    Spacer(minLength: 0)
                 }
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.swap")
+                        .font(.system(size: 8.5, weight: .bold)).foregroundColor(cAmber)
                     Text("Swap 排行")
                         .font(.system(size: 9, weight: .bold)).foregroundColor(cSub).lineLimit(1)
                     if metricsState.swapTop.isEmpty {
@@ -3275,7 +3335,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64)；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
+        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n显存卷：\(v.stateSummary)；已用 \(String(format: "%.1f", v.usedMiB)) / 配额 \(v.quotaMiB) MiB；读写实时 读 \(VramVolumeModel.rate(v.readBps)) 写 \(VramVolumeModel.rate(v.writeBps))；GPU 系统口径已用 \(String(format: "%.1f", v.gpuInUseMiB)) MiB / 空闲 \(String(format: "%.1f", v.gpuFreeMiB)) MiB；显存卷关闭或无 GPU 时按默认内存盘规则运行。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64) + ioreg IOAccelerator；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {
@@ -3390,23 +3450,35 @@ struct WidgetView: View {
     }
 
     private func volumesCard(_ m: Metrics) -> some View {
-        SectionCard(title: "存储卷", subtitle: "已用/总量", icon: "internaldrive.fill", tint: cAmber) {
-            if m.volumes.isEmpty {
-                Text("内存盘未挂载")
+        let v = vramVol
+        var vols = m.volumes
+        if v.mounted && v.quotaMiB > 0 {
+            vols.append(VolumeStat(id: "vram-volume", name: "显存卷",
+                                   path: v.mountPoint, totalMiB: Double(v.quotaMiB),
+                                   usedMiB: v.usedMiB,
+                                   freeMiB: max(0, Double(v.quotaMiB) - v.usedMiB),
+                                   isShared: false))
+        }
+        return SectionCard(title: "存储卷", subtitle: "\(vols.count) 卷 · 已用/总量", icon: "internaldrive.fill", tint: cAmber) {
+            if vols.isEmpty {
+                Text(v.enabled ? "内存盘未挂载（等待加载…）" : "内存盘未挂载")
                     .font(.system(size: 10.5))
                     .foregroundColor(cSub)
                     .padding(.vertical, 2)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
                                     GridItem(.flexible(), spacing: 8)], spacing: 5) {
-                    ForEach(m.volumes) { v in VolumeBar(v: v) }
+                    ForEach(vols) { vol in VolumeBar(v: vol) }
+                }
+                if v.enabled && !v.mounted {
+                    StatusChip(icon: "hourglass", label: "显存卷", value: "等待守护挂载…", tint: cPurple)
                 }
             }
         }
         .help({
-            let list = m.volumes.map { "\($0.name) \(fmtPair($0.usedMiB, $0.totalMiB))" }
+            let list = vols.map { "\($0.name) \(fmtPair($0.usedMiB, $0.totalMiB))" }
                 .joined(separator: "、")
-            return "存储卷逐卷占用（当前 \(m.volumes.count) 卷：\(list)）：共享卷承载 Chrome/应用/系统缓存，微信/QQ 为各自容器内独立内存卷；每行显示已用/总容量与占用率，颜色随占用率变化（≥88% 红、≥70% 琥珀、其余绿）。"
+            return "存储卷逐卷占用（当前 \(vols.count) 卷：\(list)）：共享卷与程序卷承载 Chrome/应用/系统缓存，微信/QQ 为各自容器内独立内存卷；显存卷开启并挂载时也纳入同一网格（配额/已用），关闭/未挂载不显示。每行显示已用/总容量与占用率，颜色随占用率变化（≥88% 红、≥70% 琥珀、其余绿）。"
         }())
     }
 
@@ -3486,6 +3558,85 @@ struct WidgetView: View {
             let logical = p.logical.map { "\($0.name)（\($0.onRam)/\($0.targetTotal)）" }.joined(separator: "、")
             return "统一内存盘：每个程序只看到自己的固定目录与稳定软链，不需要知道底层分了几块卷。调度层在内部自动扩容（剩余 <16 MiB +64 MiB）、缩容（使用率 <40% 且 ≥128 MiB，64 MiB 对齐）、RAM→RAM 复制迁移与跨卷借用/归还；任何程序卷独立伸缩，不依赖其它程序退出，运行中绝不触碰活目录，退出边沿自动切换。Finder 总目录：\(p.finderRoot.isEmpty ? "~/内存盘分卷" : p.finderRoot)（程序级入口）。当前程序：\(logical)。物理分块仅作内部诊断：\(p.volumes.count) 块，\(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))。"
         }())
+    }
+
+    private func schedulingCard(_ m: Metrics) -> some View {
+        let p = cache.partitions
+        let v = vramVol
+        let borrowedApps = p.apps.filter { !$0.borrowed.isEmpty }
+        let borrowedTargets = p.targets.filter { !$0.borrowedFrom.isEmpty }
+        let pendingLinks = cache.links.filter { $0.pending && $0.pendingWant }
+        let idleIdentities = cache.identities.filter { !$0.running && ($0.enabled || $0.linked) }
+        let waitingTotal = pendingLinks.count + cache.hiddenInactiveCount + idleIdentities.count
+        let borrowedTotal = p.borrowedCount + borrowedTargets.count
+        return SectionCard(title: "调度与缓存状态", subtitle: "借调 \(borrowedTotal) · 待加载 \(waitingTotal)",
+                           icon: "arrow.triangle.branch", tint: cOrange) {
+            VStack(alignment: .leading, spacing: 5) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
+                                    GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                    MetricTile(icon: "arrow.left.arrow.right.square", title: "智能调度 · 跨卷协同",
+                               value: "\(borrowedTotal) 项",
+                               detail: "\(p.autoCrossVolume ? "自动借调/归还" : "手动调度") · 空闲后自动归还\n借入 \(borrowedApps.count) 应用 · 借出 \(borrowedTargets.count) 目标",
+                               tint: cOrange, warn: borrowedTotal > 0, id: "schedTileBorrow")
+                    MetricTile(icon: "hourglass", title: "缓存待加载（应用未启动）",
+                               value: "\(waitingTotal) 项",
+                               detail: "待生效 \(pendingLinks.count) · 未启动隐藏 \(cache.hiddenInactiveCount) · 身份待机 \(idleIdentities.count)\n程序启动后自动加载，不丢配置",
+                               tint: cBlue, warn: waitingTotal > 0, id: "schedTileWait")
+                    MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存优先放置层",
+                               value: v.tierActive ? "显存 \(v.tierVramCount) · 回退 \(v.tierRamCount) · 物理 \(v.tierDiskCount)" : "未生效",
+                               detail: v.tierActive
+                                    ? "显存内 \(String(format: "%.1f", v.tierVramMiB)) MiB · 满/上限自动 LRU 回退内存盘\n\(v.tierNames.isEmpty ? "暂无纳管缓存" : v.tierNames.joined(separator: "、"))"
+                                    : "\(v.tierReason.isEmpty ? "显存卷未开启" : v.tierReason)；全部按默认内存盘规则",
+                               tint: cPurple, warn: v.tierActive, id: "schedTileTier")
+                    MetricTile(icon: "square.stack.3d.up.fill", title: "程序卷状态",
+                               value: "\(p.volumes.filter { $0.mounted }.count)/\(p.volumes.count) 卷挂载",
+                               detail: "\(p.logical.count) 程序 · \(p.identityCount) 身份\n运行中 \(p.apps.filter { $0.running }.count) · 有数据 \(p.apps.filter { $0.usedMiB > 0 }.count)",
+                               tint: cGreen, id: "schedTilePart")
+                }
+                if !borrowedTargets.isEmpty {
+                    ForEach(borrowedTargets.prefix(4)) { t in
+                        StatusChip(icon: "arrow.uturn.left",
+                                   label: "\(t.app) · \(t.name.isEmpty ? t.id : t.name)",
+                                   value: "借调自 \(t.borrowedFrom) · \(String(format: "%.1f", t.sizeMiB)) MiB",
+                                   tint: cOrange)
+                    }
+                }
+                if !borrowedApps.isEmpty {
+                    ForEach(borrowedApps.prefix(4)) { a in
+                        let names = a.borrowed.prefix(2).joined(separator: "、")
+                        StatusChip(icon: "arrow.uturn.right", label: a.id,
+                                   value: "借入 \(a.borrowed.count) 项\(names.isEmpty ? "" : "：\(names)")",
+                                   tint: cAmber)
+                    }
+                }
+                if borrowedTotal == 0 && p.autoCrossVolume {
+                    StatusChip(icon: "checkmark.circle", label: "智能调度",
+                               value: "无跨卷借调（空闲后自动归还已启用）", tint: cGreen)
+                }
+                if !pendingLinks.isEmpty {
+                    ForEach(pendingLinks.prefix(4)) { l in
+                        StatusChip(icon: "clock", label: l.title.isEmpty ? l.name : l.title,
+                                   value: "待生效（等待加载/扩容后纳入）", tint: cBlue)
+                    }
+                }
+                if !idleIdentities.isEmpty {
+                    ForEach(idleIdentities.prefix(3)) { id in
+                        StatusChip(icon: "pause.circle", label: id.title,
+                                   value: "已纳入内存盘 · 应用未启动，等待加载", tint: cSub)
+                    }
+                }
+                if waitingTotal == 0 {
+                    StatusChip(icon: "checkmark.circle", label: "缓存状态",
+                               value: "全部已加载 / 无待生效项", tint: cGreen)
+                }
+                if !v.tierActive {
+                    StatusChip(icon: "arrow.down.right.and.arrow.up.left", label: "显存优先放置层",
+                               value: v.tierReason.isEmpty ? "未生效 · 回退默认内存盘规则" : "\(v.tierReason) · 回退默认内存盘规则",
+                               tint: cSub)
+                }
+            }
+        }
+        .help("调度与缓存状态：跨卷协同（借调）来自统一分区调度器，逐项列出借入应用与借出目标及来源卷，空闲后自动归还；智能调度开关状态；缓存待加载包括待生效（等待应用退出/扩容后纳入）、未启动应用被隐藏的项、以及已纳入但应用未启动的身份，程序启动后自动加载；显存优先放置层展示当前显存卷内/回退内存盘/物理盘的纳管缓存项数与显存内占用，显存卷关闭或无 GPU 时自动全部回退，满/达上限按 LRU 淘汰回退，不阻塞程序。")
     }
 
     private func projectsCard(_ m: Metrics) -> some View {
@@ -3613,6 +3764,7 @@ struct WidgetView: View {
                         VramVolumeMetricsCard()
                         volumesCard(m)
                         partitionsCard(m)
+                        schedulingCard(m)
                         projectsCard(m)
                         cleanCard(m)
                     }

@@ -77,6 +77,15 @@ final class VramVolumeModel: ObservableObject {
     @Published private(set) var gpuInUseMiB: Double = 0
     @Published private(set) var gpuFreeMiB: Double = 0
 
+    // 显存优先智能缓存放置层状态（Engine/.ram_vram_tier.py 写入 vram_tier_status.json）
+    @Published private(set) var tierActive: Bool = false
+    @Published private(set) var tierReason: String = ""
+    @Published private(set) var tierVramCount: Int = 0
+    @Published private(set) var tierRamCount: Int = 0
+    @Published private(set) var tierDiskCount: Int = 0
+    @Published private(set) var tierVramMiB: Double = 0
+    @Published private(set) var tierNames: [String] = []
+
     @Published private(set) var busy: Bool = false
     @Published private(set) var installing: Bool = false
     @Published private(set) var message: String = ""
@@ -85,6 +94,7 @@ final class VramVolumeModel: ObservableObject {
     private var gpuTimer: Timer?
     private var manualWork: DispatchWorkItem?
     private var lastSignature: String = ""
+    private var lastTierSig: String = ""
     private var lastGpuFetch: TimeInterval = 0
     private var lastClientsFetch: TimeInterval = 0
     private var lastDesiredRaw: String = ""
@@ -265,8 +275,51 @@ final class VramVolumeModel: ObservableObject {
         (j[k] as? NSNumber)?.intValue ?? 0
     }
 
+    /// 读取显存优先放置层报告（不存在则显示未生效；解析失败保持默认不阻塞界面）
+    private func loadTierStatus() {
+        let path = Self.stateDir + "/vram_tier_status.json"
+        guard let data = FileManager.default.contents(atPath: path),
+              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            if lastTierSig != "none" {
+                lastTierSig = "none"
+                tierActive = false; tierReason = ""; tierVramCount = 0
+                tierRamCount = 0; tierDiskCount = 0; tierVramMiB = 0; tierNames = []
+            }
+            return
+        }
+        let active = (j["vram_active"] as? Bool) ?? false
+        let reason = (j["reason"] as? String) ?? ""
+        let counts = (j["counts"] as? [String: Any]) ?? [:]
+        let vc = (counts["vram"] as? NSNumber)?.intValue ?? 0
+        let rc = (counts["ram"] as? NSNumber)?.intValue ?? 0
+        let dc = (counts["disk"] as? NSNumber)?.intValue ?? 0
+        let entries = (j["entries"] as? [String: Any]) ?? [:]
+        var vramMiB = 0.0
+        var named: [(String, Double)] = []
+        for (k, v) in entries {
+            guard let e = v as? [String: Any] else { continue }
+            let b = (e["bytes"] as? NSNumber)?.doubleValue ?? 0
+            let tier = (e["tier"] as? String) ?? ""
+            named.append((k, b))
+            if tier == "vram" { vramMiB += b / 1048576.0 }
+        }
+        named.sort { $0.1 > $1.1 }
+        let names = named.prefix(4).map { $0.0 }
+        let sig = "\(active)|\(reason)|\(vc)|\(rc)|\(dc)|\(String(format: "%.2f", vramMiB))|\(names.joined(separator: ","))"
+        if sig == lastTierSig { return }
+        lastTierSig = sig
+        tierActive = active
+        tierReason = reason
+        tierVramCount = vc
+        tierRamCount = rc
+        tierDiskCount = dc
+        tierVramMiB = vramMiB
+        tierNames = names
+    }
+
     func refresh() {
         let now = Date().timeIntervalSince1970
+        loadTierStatus()
         syncDesiredFromDisk()
         guard let data = FileManager.default.contents(atPath: Self.statusPath),
               let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {

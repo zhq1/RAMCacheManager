@@ -6834,20 +6834,24 @@ class TestVirtualMemoryCards(unittest.TestCase):
     def test_v03_hero_card_display(self):
         src = read(SRC)
         card = src.split("private func heroCard(")[1].split("private func ")[0]
-        # 横排三组同规格大字：内存盘 / 虚拟内存 / 真实物理内存
-        self.assertIn("已用", card)
-        self.assertIn("剩余", card)
-        self.assertIn("总计 ", card)
-        self.assertIn("Swap", card)
-        self.assertIn('"读 " + fmtRate(m.swapReadRateMiBps)', card)
-        self.assertIn('"写 " + fmtRate(m.swapWriteRateMiBps)', card)
-        self.assertIn("压缩 ", card)
-        self.assertIn("占用", card)
-        self.assertIn("内存盘", card)
-        self.assertIn('Text("可用 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))', card)
-        self.assertIn("Swap 排行", card)
-        self.assertIn("metricsState.swapTop.prefix(4)", card)
-        self.assertIn("host_statistics64(HOST_VM_INFO64)", card)
+        # 统一图标磁贴四格：内存盘 / Swap / 物理内存 / 显存卷（含进度与状态）
+        for needle in ("已用", "剩余", "总计 ", "Swap", "压缩 ", "占用", "内存盘",
+                       "读 \(fmtRate(m.swapReadRateMiBps))", "写 \(fmtRate(m.swapWriteRateMiBps))",
+                       "可用 \(fmtMiB(m.memAvailMiB)) / \(fmtMiB(m.physMiB))",
+                       "MetricTile(", "heroTileMem", "heroTileSwap", "heroTilePhys", "heroTileVram",
+                       "显存卷", "vramValue", "vramDetail", "vramVol",
+                       "Swap 排行", "metricsState.swapTop.prefix(4)",
+                       "host_statistics64(HOST_VM_INFO64)"):
+            self.assertIn(needle, card, needle)
+        # 显存卷关闭/未挂载时必须显示明确状态，不伪造数值
+        self.assertIn("未开启", card)
+        self.assertIn("启动中…", card)
+        # 统一磁贴/状态胶囊组件存在，供所有状态视图复用
+        for needle in ("struct MetricTile: View", "struct StatusChip: View",
+                       "private func schedulingCard(", "schedTileBorrow", "schedTileWait",
+                       "schedTileTier", "schedTilePart", "借调自", "等待加载",
+                       "显存优先放置层", "tierActive", "tierVramCount"):
+            self.assertIn(needle, src, needle)
 
     def test_v05_swap_rate_diff(self):
         """V06：Swap 实时速率来自内核 Swapins/Swapouts 累计页数 Δt 差分。"""

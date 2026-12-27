@@ -664,17 +664,35 @@ struct VramVolumeMetricsCard: View {
     var body: some View {
         SectionCard(title: "显存卷（VRAM NFS）", subtitle: vol.stateSummary,
                     icon: "externaldrive.connected.to.line.below.fill", tint: cPurple) {
-            VStack(alignment: .leading, spacing: 4) {
-                ReadWriteRow(
-                    label: "显存卷读写",
-                    read: VramAccelerator.byteText(Int(vol.readBytes)),
-                    readSub: "实时 " + VramVolumeModel.rate(vol.readBps),
-                    readTint: cLightBlue,
-                    readHint: "从显存卷（NFSv3 挂载的显存文件系统）读取的累计字节与实时速率；由服务端按 NFS READ 实际返回字节统计，页面缓存命中时客户端可能不产生新的 NFS 读。",
-                    write: VramAccelerator.byteText(Int(vol.writeBytes)),
-                    writeSub: "实时 " + VramVolumeModel.rate(vol.writeBps),
-                    writeTint: cOrange,
-                    writeHint: "写入显存卷的累计字节与实时速率；数据实际写入 GPU 显存 cl_mem 块，不落 SSD。")
+            VStack(alignment: .leading, spacing: 5) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
+                                    GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                    MetricTile(icon: "externaldrive.connected.to.line.below.fill",
+                               title: "显存卷 · 已用 / 配额",
+                               value: vol.enabled && vol.quotaMiB > 0
+                                    ? String(format: "%.1f / %d MiB", vol.usedMiB, vol.quotaMiB)
+                                    : (vol.enabled ? "启动中…" : "未开启"),
+                               detail: vol.enabled
+                                    ? String(format: "已分配 %.1f MiB · 文件 %d 个\n%@", vol.allocatedMiB, vol.fileCount, vol.stateSummary)
+                                    : "打开开关后自动挂载\n按默认内存盘规则运行",
+                               tint: cPurple, progress: ratio, id: "vramTileUsage")
+                    MetricTile(icon: "arrow.up.arrow.down", title: "显存卷读写",
+                               value: "↑ \(VramVolumeModel.rate(vol.readBps)) · ↓ \(VramVolumeModel.rate(vol.writeBps))",
+                               detail: "累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))\n本次读 \(vol.reads) 次 · 写 \(vol.writes) 次",
+                               tint: cLightBlue, id: "vramTileRates")
+                    MetricTile(icon: "display", title: "GPU 显存 · 系统口径",
+                               value: String(format: "已用 %.1f · 空闲 %.1f MiB", vol.gpuInUseMiB, vol.gpuFreeMiB),
+                               detail: "\(vol.device.isEmpty ? "—" : vol.device)\n设备标记 \(vol.gpuGlobalMiB) MiB · \(vol.mounted ? vol.mountPoint : "未挂载")",
+                               tint: cGreen, id: "vramTileGpu")
+                    MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存优先放置层",
+                               value: vol.tierActive
+                                    ? "显存 \(vol.tierVramCount) · 回退 \(vol.tierRamCount) · 物理 \(vol.tierDiskCount)"
+                                    : "未生效",
+                               detail: vol.tierActive
+                                    ? "显存内 \(String(format: "%.1f", vol.tierVramMiB)) MiB · 满/上限按 LRU 回退\n\(vol.tierNames.isEmpty ? "暂无纳管缓存" : vol.tierNames.joined(separator: "、"))"
+                                    : "\(vol.tierReason.isEmpty ? "显存卷未开启" : vol.tierReason)；全部按默认内存盘规则",
+                               tint: cOrange, id: "vramTileTier")
+                }
                 HStack(spacing: 4) {
                     Text("显存卷占用").font(.system(size: 9.5, weight: .semibold)).foregroundColor(cSub)
                     Spacer(minLength: 4)
@@ -693,9 +711,6 @@ struct VramVolumeMetricsCard: View {
                 }
                 .frame(height: 5)
                 .accessibilityIdentifier("vramVolUsageBar")
-                Text("设备：\(vol.device.isEmpty ? "—" : vol.device)\(vol.gpuGlobalMiB > 0 ? " · \(vol.gpuGlobalMiB) MiB" : "") · 挂载：\(vol.mounted ? vol.mountPoint : "未挂载")")
-                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                    .fixedSize(horizontal: false, vertical: true)
                 Text(vol.gpuSummary)
                     .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
                     .fixedSize(horizontal: false, vertical: true)
@@ -752,7 +767,7 @@ struct VramVolumeMetricsCard: View {
                 }
             }
         }
-        .help("显存卷（VRAM NFS）：显存占用=按 1 MiB 块实际分配在 GPU 的容量；已用/配额/已分配均实时刷新；读写为服务端统计的累计字节与每秒速率；显卡显存来自 ioreg 系统口径；GPU 调用进程来自 ioreg IOUserClientCreator（客户端数，非按进程显存字节）；卷内占用按顶层目录聚合。显存易失，仅用于可重建缓存；关闭即卸载并归还显存。未安装/未开启/无 GPU 时不产生任何显存分配，按默认规则运行。")
+        .help("显存卷（VRAM NFS）：显存占用=按 1 MiB 块实际分配在 GPU 的容量；已用/配额/已分配均实时刷新；读写为服务端统计的累计字节与每秒速率；显卡显存来自 ioreg 系统口径；GPU 调用进程来自 ioreg IOUserClientCreator（客户端数，非按进程显存字节）；卷内占用按顶层目录聚合；显存优先放置层显示可重建缓存是否在显存/回退内存盘/物理盘。显存易失，仅用于可重建缓存；关闭即卸载并归还显存。未安装/未开启/无 GPU 时不产生任何显存分配，按默认规则运行。")
     }
 }
 

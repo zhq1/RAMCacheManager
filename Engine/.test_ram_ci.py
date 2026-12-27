@@ -137,6 +137,12 @@ class TestRetryWorkflowCapacityOnly(unittest.TestCase):
                           f.read())
         # 一次性切卷脚本已归档移除；保留卷名/核心脚本安全约束
         self.assertIn("RAMcache", open(os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh"), encoding="utf-8").read())
+        # cmd_ext 扩展 ID 必须按 Chrome 首选项动态解析，固定 ID 仅作无法匹配时的回退
+        ext_sh = open(os.path.join(ROOT, "Scripts", "内存盘.command"), encoding="utf-8").read()
+        seg = ext_sh.split("cmd_ext()", 1)[1].split("cmd_agent_hud()", 1)[0]
+        for marker in ("Secure Preferences", "pinned_extensions", "loaded_paths", "动态解析",
+                       "os.path.realpath(deploy_dir)", "print(fallback)"):
+            self.assertIn(marker, seg, marker)
 
     def test_build_date_display_converts_utc_to_local(self):
         """CI 写 UTC 编译时间，UI 展示层必须换算为本机时区（北京时间）。"""

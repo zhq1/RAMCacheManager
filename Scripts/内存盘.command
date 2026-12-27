@@ -131,6 +131,73 @@ PYEOF
   fi
   [ -f "$dir/manifest.json" ] || { echo "缺少扩展目录: $dir" >&2; exit 1; }
 
+  # 动态解析真实扩展 ID：扫描全部 Chrome profile 的 Preferences / Secure Preferences，
+  # 匹配已加载的同源未打包扩展（路径名与部署目录一致或来自 chrome_ext_variant.json.loaded_paths）；
+  # 无法匹配时才回退历史固定 ID。
+  ext_id="$("$PY" -I -B - "$dir" "$RAM_HOME/chrome_ext_variant.json" "$ext_id" <<'PY'
+import json, os, sys
+deploy_dir, variant_json, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
+base_name = os.path.basename(deploy_dir.rstrip("/"))
+loaded = []
+try:
+    v = json.load(open(variant_json, encoding="utf-8"))
+    loaded = [os.path.realpath(p) for p in (v.get("loaded_paths") or []) if p]
+except Exception:
+    pass
+base = os.path.expanduser("~/Library/Application Support/Google/Chrome")
+cands = []
+profiles = []
+try:
+    for name in sorted(os.listdir(base)):
+        d = os.path.join(base, name)
+        if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "Preferences")) or os.path.isfile(os.path.join(d, "Secure Preferences"))):
+            profiles.append((name, d))
+except Exception:
+    profiles = []
+for name, d in profiles:
+    for fname, prio in (("Preferences", 2), ("Secure Preferences", 1)):
+        p = os.path.join(d, fname)
+        if not os.path.isfile(p):
+            continue
+        try:
+            prefs = json.load(open(p, encoding="utf-8"))
+        except Exception:
+            continue
+        settings = (prefs.get("extensions") or {}).get("settings") or {}
+        for eid, ent in settings.items():
+            if not isinstance(ent, dict):
+                continue
+            path = ent.get("path") or ""
+            if not path:
+                continue
+            rp = os.path.realpath(path) if os.path.isabs(path) else ""
+            match = False
+            if os.path.basename(path.rstrip("/")) == base_name:
+                match = True
+            if rp and (rp == os.path.realpath(deploy_dir) or rp in loaded):
+                match = True
+            if not match:
+                continue
+            score = 0
+            if rp == os.path.realpath(deploy_dir):
+                score += 100
+            if rp in loaded:
+                score += 80
+            if os.path.isdir(path):
+                score += 20
+            if name == "Default":
+                score += 5
+            score += prio
+            cands.append((score, eid, path))
+if cands:
+    cands.sort(key=lambda x: (-x[0], x[1]))
+    print(cands[0][1])
+else:
+    print(fallback)
+PY
+)" || ext_id="enamknomooepoooohljcenimkmgkjadc"
+  [ -n "$ext_id" ] || ext_id="enamknomooepoooohljcenimkmgkjadc"
+
   # 确保本机指标服务在运行（HTTP 127.0.0.1:18923）
   local hud="$REPO/Engine/.ram_hud.py"
   if ! curl -s --max-time 2 http://127.0.0.1:18923/metrics >/dev/null 2>&1; then
@@ -175,6 +242,8 @@ PY
 ============================================================
 已复制扩展目录到剪贴板，并拉起 Chrome。
 $pin_msg
+扩展 ID：$ext_id（按 Chrome 首选项动态解析，未命中时回退固定 ID）
+已复制扩展目录到剪贴板，并拉起 Chrome。
 
 一次性加载步骤：
   1) 按 Cmd+L 输入 chrome://extensions 回车

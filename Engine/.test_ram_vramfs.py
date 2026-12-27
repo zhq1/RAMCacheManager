@@ -511,6 +511,84 @@ class VramfsTests(unittest.TestCase):
         q7, _ = dm.plan_auto({}, 10.0, 32, 32, 5000.0)
         self.assertGreaterEqual(q7, dm.AUTO_MIN_MIB)
 
+    def test_v19_chunk_zero_skip_only_on_full_overwrite(self):
+        """新块整块覆盖可跳过清零（写提速），但部分写/稀疏读仍必须读到 0。
+        FakeStore 模拟未清零显存块（zero=False 用 0xFF 污染），逐实例验证 4 种写入路径。"""
+        v = self.v
+
+        class FakeStore(object):
+            def __init__(self, cb):
+                self.cb = cb
+                self.chunk_bytes = cb
+                self.blocks = {}
+                self.zero_calls = []   # [(idx, zero_bool)]
+                self.n = 0
+
+            def alloc(self, zero=True):
+                i = self.n
+                self.n += 1
+                self.zero_calls.append((i, zero))
+                self.blocks[i] = bytearray(self.cb) if zero else bytearray(b"\xff" * self.cb)
+                return i
+
+            def free(self, i):
+                self.blocks.pop(i, None)
+
+            def write(self, idx, off, data):
+                b = self.blocks[idx]
+                b[off:off + len(data)] = bytes(data)
+
+            def read(self, idx, off, length):
+                return bytearray(self.blocks[idx][off:off + length])
+
+            @property
+            def used_bytes(self):
+                return len(self.blocks) * self.cb
+
+        fs = FakeStore(1024)
+        vfs = v.Vfs(fs)
+        root = vfs.nodes[1]
+        full = bytes(range(256)) * 4  # 1024B
+        # 路径 1：从块首整块覆盖 → 跳过清零，两次 1KiB 写均 zero=False
+        n1 = vfs.create(root, b"full.bin", "file", 0o644)
+        vfs.write(n1, 0, full + full)
+        self.assertEqual([z for _, z in fs.zero_calls], [False, False])
+        self.assertEqual(vfs.read(n1, 0, 2048), bytearray(full + full))
+        # 路径 2：从块首部分写（512B）→ 必须清零，剩余 512B 仍为 0 而非 0xFF
+        fs.zero_calls.clear()
+        n2 = vfs.create(root, b"part.bin", "file", 0o644)
+        vfs.write(n2, 0, full[:512])
+        self.assertEqual(fs.zero_calls, [(2, True)])
+        vfs.truncate(n2, 1024)  # 扩到整块但未写 512..1023：尾部空洞必须为 0
+        rd = vfs.read(n2, 0, 1024)
+        self.assertEqual(rd[:512], bytearray(full[:512]))
+        self.assertEqual(rd[512:], bytearray(512))
+        # 路径 3：非块首对齐跨块写（第 2 块从 0 开始但只写 256B）→ 两块都清零
+        fs.zero_calls.clear()
+        n3 = vfs.create(root, b"cross.bin", "file", 0o644)
+        vfs.write(n3, 512, full[:768])
+        # 首块 coff=512 不对齐块首 → 清零；第二块只写 256B（< 整块）→ 也清零
+        self.assertEqual(fs.zero_calls, [(3, True), (4, True)])
+        self.assertEqual(bytes(vfs.read(n3, 0, 512)), b"\0" * 512)
+        vfs.truncate(n3, 2048)
+        tail = bytes(vfs.read(n3, 1024, 1024))
+        self.assertEqual(tail[:256], full[512:768])
+        self.assertEqual(tail[256:], b"\0" * 768)
+        # 路径 4：覆盖已有块 → 不重新 alloc，zero_calls 不变
+        fs.zero_calls.clear()
+        vfs.write(n1, 0, full)
+        self.assertEqual(fs.zero_calls, [])
+
+    def test_v20_socket_buffers_and_read_fast_path_contract(self):
+        """1MiB NFS 回复依赖 4MiB 套接字缓冲；读路径单块直返且不破坏尾部 0。"""
+        src = open(os.path.join(HERE, ".ram_vramfs.py"), encoding="utf-8").read()
+        self.assertIn("SOCK_BUF = 4 << 20", src)
+        self.assertIn("socket.SO_SNDBUF, socket.SO_RCVBUF", src)
+        # 单块直返分支必须保留多块预分配分支，避免只优化首个/单块而丢稀疏 0
+        rd = src.split("def read(self, n, off, count):", 1)[1].split("def write(self, n, off, data):", 1)[0]
+        for marker in ("单块读", "out = bytearray(total)", "out[pos_out:pos_out + take] = b\"\\0\" * take"):
+            self.assertIn(marker, rd, marker)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
