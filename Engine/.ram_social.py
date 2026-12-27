@@ -418,17 +418,35 @@ def target_mib(r, used_mib=None):
     return right_size_mib(used_mib, r["mib"])
 
 
-def mount_root(r, size_mib=None):
+def _growth_gate(delta_mib):
+    """新增/扩容社交卷前过内存压力门控：活跃 swap 或可用内存偏低时拒绝，避免 RAM 盘挤占内存。"""
+    p = os.path.join(HERE, ".ram_memguard.py")
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_social_memguard", p)
+        mg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mg)
+        ok, info = mg.allow_grow(float(delta_mib))
+        return bool(ok), info
+    except Exception as e:
+        return True, {"reason": "memguard unavailable: %r" % (e,)}
+
+
+def mount_root(r, size_mib=None, gate=True):
     """创建并挂载容器内独立 ram 设备；已挂载则复用。
 
     默认按 backing 实际数据量 + 余量动态定容（Redis 式按需渐进扩容），
-    禁止挂载即预占 r["mib"] 全部标称物理内存。
+    禁止挂载即预占 r["mib"] 全部标称物理内存；gate=False 仅用于回滚恢复旧卷。
     """
     mp = r["mount"]
     if mounted(mp):
         return True, "already mounted"
     os.makedirs(mp, exist_ok=True)
     size = int(size_mib or target_mib(r))
+    if gate:
+        ok_gate, ginfo = _growth_gate(size)
+        if not ok_gate:
+            return False, "memory pressure blocked create: %s" % (
+                ginfo.get("reason") or "insufficient memory headroom")
     sectors = size * 2048
     rc, out, err = _run(["/usr/bin/hdiutil", "attach", "-nomount", "ram://%d" % sectors])
     dev = ""
@@ -2000,6 +2018,11 @@ def live_resize_root(r, want_mib):
         return False, "out of range"
     if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < LIVE_RESIZE_COOLDOWN_SEC:
         return False, "cooldown"
+    if want > cur:
+        ok_gate, ginfo = _growth_gate(want - cur)
+        if not ok_gate:
+            return False, "memory pressure blocked grow: %s" % (
+                ginfo.get("reason") or "insufficient memory headroom")
     refs, pids = live_open_refs(mp)
     if refs is None:
         return False, "lsof unavailable"
@@ -2137,7 +2160,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             continue
         ok, why = mount_root(r, size_mib=want)
         if not ok:
-            if mount_root(r, size_mib=cur)[0]:
+            if mount_root(r, size_mib=cur, gate=False)[0]:
                 relink_ram_links(r)
                 _restore_from_backing(r)
             item["error"] = "mount failed: %s" % why
@@ -2151,7 +2174,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
         if now_media + 1048576 < back_bytes:
             unmount_root(r)
-            if mount_root(r, size_mib=cur)[0]:
+            if mount_root(r, size_mib=cur, gate=False)[0]:
                 relink_ram_links(r)
                 _restore_from_backing(r)
             item["error"] = "verify failed, rolled back"

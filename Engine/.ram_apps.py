@@ -2231,7 +2231,7 @@ def _reclaim_flow(idx, pm, pol, reclaimed):
                         "idle_rounds": RECLAIM_IDLE_ROUNDS},
              "volumes": {}}
     for key, rec in list(idx["volumes"].items()):
-        if rec.get("status") != "active" or rec.get("kind") == "shared" or not pm.is_mounted(rec["mount"]):
+        if rec.get("status") != "active" or rec.get("kind") in ("shared", "micro") or not pm.is_mounted(rec["mount"]):
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
             _MTIME_SIGNATURE.pop(key, None)
             continue
@@ -2314,6 +2314,7 @@ def partition_tick():
     sync = pm.reconcile_links(idx)
     sh = pm.ensure_shared_volume(idx)
     orphans = pm.reclaim_orphan_ram_images(idx)
+    micro = pm.micro_pool_tick(idx)
     pool = pm.pool_rebalance(idx)
     scale = pm.auto_scale_volumes(idx)
     bal = pm.auto_balance(idx)
@@ -2326,7 +2327,7 @@ def partition_tick():
     now_ts = time.time()
     mnt_active_guard = 300.0  # 刚重建/扩容的卷给足迁移与挂载窗口，防止「重建→判空→释放」振荡
     for key, rec in list(idx["volumes"].items()):
-        if "__resize" in key or rec.get("status") != "active" or rec.get("kind") == "shared":
+        if "__resize" in key or rec.get("status") != "active" or rec.get("kind") in ("shared", "micro"):
             continue
         mnt = os.path.realpath(rec["mount"])
         # 真实软链落点优先于索引 vol_key，避免索引漂移把活卷误判为空卷
@@ -2347,8 +2348,10 @@ def partition_tick():
                 continue
         if pm.detach_volume(key, idx, force=True).get("ok"):
             released.append(key)
-    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered") or orphans.get("ejected") or pool.get("moved") or pool.get("released"):
-        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s orphans=%s pool=%s"
+    micro_active = (micro.get("pooled") or micro.get("moved") or micro.get("released")
+                    or micro.get("created"))
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered") or orphans.get("ejected") or pool.get("moved") or pool.get("released") or micro_active:
+        log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s orphans=%s pool=%s micro=%s"
             % (",".join(res.get("returned") or []), ",".join(released),
                json.dumps(scale.get("events") or [], ensure_ascii=False),
                json.dumps(bal.get("borrowed") or [], ensure_ascii=False),
@@ -2356,11 +2359,17 @@ def partition_tick():
                ",".join((sync.get("fixed") or []) + (sync.get("added") or [])),
                json.dumps(orphans.get("ejected") or [], ensure_ascii=False),
                json.dumps({"moved": pool.get("moved") or [], "released": pool.get("released") or []},
-                          ensure_ascii=False)))
+                          ensure_ascii=False),
+               json.dumps({"pooled": micro.get("pooled") or [], "moved": micro.get("moved") or [],
+                           "released": micro.get("released") or [],
+                           "created": micro.get("created") or []}, ensure_ascii=False)))
     return {"ok": True, "returned": res.get("returned") or [], "released": released,
             "scaled": scale.get("events") or [], "borrowed": bal.get("borrowed") or [],
             "orphans": orphans.get("ejected") or [],
             "pool": {"moved": pool.get("moved") or [], "released": pool.get("released") or []},
+            "micro": {"pooled": micro.get("pooled") or [], "moved": micro.get("moved") or [],
+                      "released": micro.get("released") or [],
+                      "created": micro.get("created") or []},
             "healed": healed.get("healed") or [], "reclaimed": reclaimed,
             "synced": (sync.get("fixed") or []) + (sync.get("added") or []),
             "shared": sh.get("registered", False)}
@@ -2387,6 +2396,9 @@ def _partition_needs_switch(app, tgs, idx, pm):
         e = idx["targets"].get(t["key"]) or {}
         if (pm.linked_partition(src, idx) and e.get("vol_key") == key
                 and not e.get("borrowed_from")):
+            continue
+        # 已池化且可见分片视图完好：属于微块池托管，不再反复触发整目标切换
+        if e.get("pool") and pm.linked_partition(src, idx):
             continue
         return True
     return False

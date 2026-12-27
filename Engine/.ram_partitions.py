@@ -736,7 +736,7 @@ def _donor_candidates(idx, own_key, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
     for k, rec in idx["volumes"].items():
         if k == own_key or k in excluded or "__resize" in k:
             continue
-        if rec.get("status") != "active" or rec.get("kind") == "shared":
+        if rec.get("status") != "active" or rec.get("kind") in ("shared", "micro"):
             continue
         mnt = rec.get("mount") or ""
         if not is_mounted(mnt):
@@ -901,19 +901,48 @@ def heal_missing_volumes(idx=None):
         r = create_volume(key, int(rec.get("size_mib") or 64), idx)
         if r.get("ok"):
             idx["volumes"][key]["app"] = rec.get("app") or key
+            # 保留微块卷类型/标记，避免重建后退化为普通卷被通用调度误搬
+            for meta in ("kind", "pool_block"):
+                if rec.get(meta):
+                    idx["volumes"][key][meta] = rec[meta]
             idx["volumes"][key]["auto_rebuild_at"] = time.time()
             # 重建卷内目标目录，恢复原有软链；writeback 目标从 backing 回灌
+            mnt_rec = idx["volumes"][key]
+            mounted_ok = is_mounted(mnt_rec.get("mount") or "")
             for tkey, e in idx["targets"].items():
                 if e.get("vol_key") != key:
                     continue
+                if e.get("pool"):
+                    if mounted_ok:
+                        _rebuild_pool_view(e)
+                    continue
                 dest = e.get("dest") or ""
-                if not dest.startswith(rec["mount"].rstrip("/") + "/"):
+                if not dest.startswith(mnt_rec["mount"].rstrip("/") + "/"):
                     continue
                 os.makedirs(dest, exist_ok=True)
                 back = e.get("backing") or os.path.join(BACK_ROOT, tkey)
                 if os.path.isdir(back) and not os.listdir(dest):
                     for entry in os.listdir(back):
                         _merge_move(os.path.join(back, entry), os.path.join(dest, entry))
+            if mounted_ok:
+                # 重建的是分片存储块：为缺失的分片目标建占位空壳，保持 0 悬空
+                for e in idx["targets"].values():
+                    if not e.get("pool"):
+                        continue
+                    for sh in e.get("pool_shards") or []:
+                        if sh.get("vol_key") != key:
+                            continue
+                        d = sh.get("dest") or ""
+                        if not d or os.path.lexists(d):
+                            continue
+                        try:
+                            if sh.get("is_dir"):
+                                os.makedirs(d, exist_ok=True)
+                            else:
+                                os.makedirs(os.path.dirname(d), exist_ok=True)
+                                open(d, "ab").close()
+                        except OSError:
+                            pass
             save_index(idx)
             healed.append(key)
         else:
@@ -933,6 +962,8 @@ def reclaim_idle_volume(key, idx=None, flush=None):
     rec = idx["volumes"].get(key)
     if not rec or rec.get("status") != "active" or rec.get("kind") == "shared" or not is_mounted(rec["mount"]):
         return {"ok": False, "error": "volume not active", "key": key}
+    if rec.get("kind") == "micro":
+        return {"ok": False, "error": "micro block managed by micro pool", "key": key}
     size = float(rec["size_mib"])
     used = max(0.0, size - free_mib(rec["mount"]))
     if used / max(1.0, size) >= 0.05:
@@ -1004,6 +1035,13 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             sizes[str(t["key"])] = sz
             need_mib += sz
     vol_key = pol["vol_key"]
+    # 大目录分片池化：超过阈值的目录散放到微块池，不占专用大卷；其余才走借调/自有卷
+    mcfg = _micro_cfg()
+    pool_sizes = {tk: sz for tk, sz in sizes.items()
+                  if mcfg["enabled"] and sz >= mcfg["threshold"] and sz > 0}
+    for tk in pool_sizes:
+        sizes.pop(tk, None)
+    need_mib = sum(sizes.values())
     # 创建阶段多区借调：先填自有卷余量 → 借静默卷空闲区 → 放不下才建/扩自有卷
     placement = plan_creation_placement(idx, vol_key, sizes) if sizes else {}
     own_need = sum(sizes[tk] for tk, vk in placement.items() if vk == vol_key)
@@ -1017,16 +1055,17 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             if rp == part_real or rp.startswith(part_real + os.sep):
                 any_linked_part = True
                 break
-    rec = idx["volumes"].get(vol_key)
-    # 全部已在独立小卷（含借用卷）时幂等返回，不再空建一个自有卷
-    if not all_borrowed and (placement or not any_linked_part):
+    rec_c = idx["volumes"].get(vol_key) or {}
+    rec = rec_c if rec_c.get("status") == "active" and is_mounted(rec_c.get("mount") or "") else None
+    # 仅当仍有未池化的目标需要放置时，才创建/扩容自有卷；全部池化时不得空建专用卷
+    if not all_borrowed and sizes:
         rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow,
-                                      need_mib=own_need if sizes else need_mib)
+                                      need_mib=own_need)
         if not rec:
             return {"ok": False, "error": "volume prepare failed: %s" % err, "app": app,
                     "vol_key": vol_key}
     results, switched, already, skipped, failed = [], [], [], [], []
-    borrowed = []
+    borrowed, pooled = [], []
     for t in targets:
         tkey = str(t["key"])
         if t.get("volatile_volume"):
@@ -1039,6 +1078,26 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             continue
         src = t["src"]
         e = idx["targets"].get(tkey) or {}
+        if tkey in pool_sizes:
+            pr = pool_target(t, idx)
+            if pr.get("ok"):
+                switched.append(tkey)
+                pooled.append({"key": tkey, "vol_key": pr.get("vol_key"),
+                               "blocks": pr.get("blocks") or [], "shards": pr.get("shards", 0)})
+                results.append({"key": tkey, "status": "pooled", "vol_key": pr.get("vol_key"),
+                                "blocks": pr.get("blocks") or [], "shards": pr.get("shards", 0),
+                                "size_mib": pr.get("size_mib", 0)})
+                continue
+            # 池化失败（如内存门控/单文件超微块/活跃冲突）回退原专用卷/借调流程，不丢目标
+            if not (rec and rec.get("status") == "active" and is_mounted(rec.get("mount") or "")):
+                rp0 = os.path.realpath(src) if os.path.islink(src) else src
+                rec, err = _ensure_app_volume(app, pol, idx, auto_grow=auto_grow,
+                                              need_mib=max(0.0, pool_sizes.get(tkey, 0.0)))
+                if not rec:
+                    failed.append(tkey)
+                    results.append({"key": tkey, "status": "error",
+                                    "error": "volume prepare failed: %s" % err})
+                    continue
         target_vol = placement.get(tkey)
         if target_vol and target_vol != vol_key:
             rb = borrow_target(t, target_vol, idx)
@@ -1107,7 +1166,7 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     sync_finder_root(idx)
     return {"ok": not failed, "app": app, "vol_key": vol_key, "results": results,
             "switched": switched, "already": already, "skipped": skipped, "failed": failed,
-            "borrowed": borrowed,
+            "borrowed": borrowed, "pooled": pooled,
             "size_mib": rec["size_mib"] if rec else 0,
             "free_mib": (round(free_mib(rec["mount"]), 2)
                          if rec and is_mounted(rec.get("mount") or "") else 0.0)}
@@ -1533,6 +1592,826 @@ def _swap_pressure():
         return _swap_used_mib(), False
 
 
+
+# ---------------------------------------------------------------------------
+# 微块池化分片（DB sharding 思路）：把大目录拆成多份散放到多个固定微块卷
+# - 每个微块卷固定 MICRO_BLOCK_MIB（默认 32MiB），按需创建并经过内存压力门控；
+# - 目标目录保留一个可见目录（anchor 微块上的真实目录），其下每个条目都是
+#   指向某个微块存储路径的软链；单个条目仍放不下时继续建真实子目录并下沉一层
+#   软链（层层软链），应用按原路径透明读取；
+# - 放置使用 Best-Fit Decreasing（按体积降序选最贴合的空闲微块），尽量填满
+#   已有块再开新块；高水位块由 micro_balance 把静默分片迁走，低水位块清空后
+#   整卷卸载归还物理内存。
+# ---------------------------------------------------------------------------
+MICRO_PREFIX = "mb"
+MICRO_POOL_DIR = "_pool"
+
+
+class _PoolPlanError(Exception):
+    pass
+
+
+def _micro_cfg():
+    def _f(name, default):
+        try:
+            return float(os.environ.get(name, str(default)))
+        except (TypeError, ValueError):
+            return float(default)
+    try:
+        block = int(float(os.environ.get("WB_RAM_MICRO_BLOCK_MIB", "32")))
+    except (TypeError, ValueError):
+        block = 32
+    block = max(1, min(1024, block))
+    high = min(0.95, max(0.50, _f("WB_RAM_MICRO_HIGH_WATER", 0.85)))
+    low = min(high - 0.05, max(0.05, _f("WB_RAM_MICRO_LOW_WATER", 0.25)))
+    reserve = max(0.05, block * max(0.10, 1.0 - high))
+    overhead = max(0.002, min(0.05, block * 0.0015))
+    threshold = max(0.0, _f("WB_RAM_MICRO_POOL_THRESHOLD_MIB", 32))
+    try:
+        max_blocks = int(os.environ.get("WB_RAM_MICRO_MAX_BLOCKS", "64"))
+    except (TypeError, ValueError):
+        max_blocks = 64
+    enabled = os.environ.get("WB_RAM_MICRO_POOL", "1") != "0"
+    return {"block": float(block), "high": high, "low": low, "reserve": reserve,
+            "overhead": overhead, "threshold": threshold, "max_blocks": max(1, max_blocks),
+            "enabled": enabled}
+
+
+def _micro_blocks(idx):
+    out = {}
+    for k in sorted(idx["volumes"]):
+        rec = idx["volumes"][k]
+        if rec.get("status") == "active" and rec.get("kind") == "micro" \
+                and is_mounted(rec.get("mount") or ""):
+            out[k] = rec
+    return out
+
+
+def _micro_usable_free(idx, rec, cfg=None):
+    cfg = cfg or _micro_cfg()
+    return max(0.0, free_mib(rec.get("mount") or "") - cfg["reserve"])
+
+
+def _micro_new_block(idx):
+    """按需创建一个固定微块卷；必须通过内存压力门控，失败不留半成品。"""
+    cfg = _micro_cfg()
+    active = _micro_blocks(idx)
+    if len(active) >= cfg["max_blocks"]:
+        return None, "micro block limit reached (%d)" % cfg["max_blocks"]
+    i = 1
+    while i <= 999:
+        key = "%s%02d" % (MICRO_PREFIX, i)
+        old = idx["volumes"].get(key)
+        busy = (old and old.get("status") == "active") or is_mounted(mount_path(key))
+        if not busy:
+            break
+        i += 1
+    else:
+        return None, "no free micro block key"
+    ok, info = _growth_gate(cfg["block"])
+    if not ok:
+        return None, "memory pressure blocked micro block: %s" % (
+            info.get("reason") or "insufficient memory headroom")
+    r = create_volume(key, int(cfg["block"]), idx, label_prefix="WBMicro")
+    if not r.get("ok"):
+        return None, r.get("error") or "create micro block failed"
+    rec = idx["volumes"][key]
+    rec["kind"] = "micro"
+    rec["app"] = "MicroPool"
+    rec["pool_block"] = True
+    save_index(idx)
+    return rec, None
+
+
+def _micro_release_created(idx, keys):
+    """回滚本次事务新建的空微块卷，避免失败后残留预占物理内存。"""
+    for key in list(keys):
+        rec = idx["volumes"].get(key)
+        if not rec or rec.get("kind") != "micro":
+            continue
+        mnt = rec.get("mount") or ""
+        try:
+            pdir = os.path.join(mnt, MICRO_POOL_DIR)
+            if os.path.isdir(pdir):
+                shutil.rmtree(pdir, ignore_errors=True)
+        except OSError:
+            pass
+        detach_volume(key, idx, force=True)
+    return True
+
+
+def _entry_size_mib(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0.0
+    if os.path.islink(path):
+        return 0.0
+    if os.path.isdir(path):
+        return float(_tree_mib(path))
+    return st.st_size / 1048576.0
+
+
+def _tree_stats(path):
+    """统计真实文件字节与条目数（不跟随软链），用于分片前后完整性校验。"""
+    if os.path.islink(path):
+        return 0, 1
+    if os.path.isfile(path):
+        try:
+            return os.lstat(path).st_size, 1
+        except OSError:
+            return 0, 1
+    total = 0
+    count = 0
+    if os.path.isdir(path):
+        for dp, dirs, files in os.walk(path, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in _FS_NOISE
+                       and not os.path.islink(os.path.join(dp, d))]
+            for fn in files:
+                if fn in _FS_NOISE:
+                    continue
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if os.path.islink(p):
+                    count += 1
+                else:
+                    total += st.st_size
+                    count += 1
+    return total, count
+
+
+def _pool_usage_mib(e):
+    """池化目标总占用 = 可见目录真实字节（软链本身）+ 全部分片存储字节。"""
+    total = _tree_mib(e.get("dest") or "")
+    for sh in e.get("pool_shards") or []:
+        d = sh.get("dest") or ""
+        if os.path.isdir(d):
+            total += _tree_mib(d)
+        elif os.path.isfile(d) and not os.path.islink(d):
+            try:
+                total += os.lstat(d).st_size / 1048576.0
+            except OSError:
+                pass
+    return round(total, 2)
+
+
+def _item_age_sec(path):
+    """文件或目录最近写入距今秒数；目录沿用 path_max_age（截断保守判活跃）。"""
+    if os.path.isdir(path) and not os.path.islink(path):
+        return path_max_age(path)
+    try:
+        return max(0.0, round(time.time() - os.lstat(path).st_mtime, 1))
+    except OSError:
+        return 0.0
+
+
+def _contains_symlink(path):
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    for dp, dirs, files in os.walk(path, followlinks=False):
+        for name in list(dirs) + list(files):
+            if os.path.islink(os.path.join(dp, name)):
+                return True
+    return False
+
+
+def _plan_pool_children(src_dir, rel, state, cfg, created, plan_nodes, tkey):
+    """按 Best-Fit Decreasing 把 src_dir 下的条目分配到微块（只规划，不落盘）。"""
+    try:
+        names = sorted(os.listdir(src_dir))
+    except OSError as e:
+        raise _PoolPlanError("listdir failed: %s" % e)
+    items = []
+    for name in names:
+        if name in _FS_NOISE:
+            continue
+        p = os.path.join(src_dir, name)
+        is_dir = os.path.isdir(p) and not os.path.islink(p)
+        items.append((name, p, _entry_size_mib(p), is_dir))
+    items.sort(key=lambda x: (-x[2], x[0]))
+    fresh = cfg["block"] - cfg["reserve"]
+    for name, p, size, is_dir in items:
+        need = size + (cfg["overhead"] if is_dir else 0.0)
+        crel = os.path.join(rel, name) if rel else name
+        cands = [k for k, v in state["free"].items() if v + 1e-9 >= need]
+        if cands:
+            blk = min(cands, key=lambda k: (state["free"][k] - need, k))
+            state["free"][blk] -= need
+            plan_nodes.append({
+                "kind": "shard", "rel": crel, "src": p, "block": blk, "size": size,
+                "is_dir": is_dir,
+                "dest": os.path.join(state["blocks"][blk]["mount"], MICRO_POOL_DIR, tkey, "_store", crel),
+            })
+            continue
+        if need <= fresh + 1e-9:
+            blk, err = _micro_create_for_plan(state, created)
+            if not blk:
+                raise _PoolPlanError(err or "create micro block failed")
+            if state["free"][blk] + 1e-9 < need:
+                raise _PoolPlanError("micro block capacity mismatch")
+            state["free"][blk] -= need
+            plan_nodes.append({
+                "kind": "shard", "rel": crel, "src": p, "block": blk, "size": size,
+                "is_dir": is_dir,
+                "dest": os.path.join(state["blocks"][blk]["mount"], MICRO_POOL_DIR, tkey, "_store", crel),
+            })
+            continue
+        if is_dir:
+            anchor = state["anchor"]
+            if state["free"][anchor] + 1e-9 < cfg["overhead"]:
+                raise _PoolPlanError("anchor block lacks room for shard view dirs")
+            state["free"][anchor] -= cfg["overhead"]
+            plan_nodes.append({"kind": "dir", "rel": crel})
+            _plan_pool_children(p, crel, state, cfg, created, plan_nodes, tkey)
+            continue
+        raise _PoolPlanError("entry too large for micro block: %s (%.2f MiB)" % (name, size))
+
+
+def _micro_create_for_plan(state, created):
+    idx = state["idx"]
+    rec, err = _micro_new_block(idx)
+    if not rec:
+        return None, err
+    cfg = state["cfg"]
+    state["blocks"][rec["key"]] = rec
+    state["free"][rec["key"]] = _micro_usable_free(idx, rec, cfg)
+    created.append(rec["key"])
+    return rec["key"], None
+
+
+def _pool_view_path(block_rec, tkey):
+    return os.path.join(block_rec["mount"], MICRO_POOL_DIR, tkey)
+
+
+def _cleanup_pool_store(idx, tkey, block_keys=None):
+    """清理某目标在各微块上的存储目录与可见目录（仅用于回滚/重建前）。"""
+    for k in (block_keys if block_keys is not None else list(idx["volumes"])):
+        rec = idx["volumes"].get(k) or {}
+        mnt = rec.get("mount") or ""
+        if mnt:
+            shutil.rmtree(os.path.join(mnt, MICRO_POOL_DIR, tkey), ignore_errors=True)
+    for rec in idx["volumes"].values():
+        if rec.get("kind") == "micro" and rec.get("mount"):
+            shutil.rmtree(os.path.join(rec["mount"], MICRO_POOL_DIR, tkey), ignore_errors=True)
+
+
+def pool_target(t, idx=None, force=False):
+    """把单个目标目录树分片散放到微块池；原路径保持透明可读。
+
+    流程：规划（B.F.D. 选块，必要时按内存压力门控建新微块）→ 复制到存储分片 →
+    完整字节/条目校验 → 原子切换原路径软链到可见目录 → 清理旧副本。
+    任意步骤失败均回滚：原目录/旧卷原样保留，新建空微块卸载，0 数据丢失、0 悬空。
+    """
+    idx = idx if idx is not None else load_index()
+    cfg = _micro_cfg()
+    tkey = str(t.get("key") or "")
+    src = t.get("src") or ""
+    if not tkey or not src:
+        return {"ok": False, "error": "missing key/src"}
+    e_old = idx["targets"].get(tkey) or {}
+    if e_old.get("pool"):
+        if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(e_old.get("dest") or ""):
+            return {"ok": True, "already_pooled": True, "src": src, "dest": e_old.get("dest"),
+                    "vol_key": e_old.get("vol_key")}
+        return {"ok": False, "error": "existing pool state mismatch", "key": tkey}
+    was_link = os.path.islink(src)
+    if was_link:
+        content = os.path.realpath(src)
+        if not _under(content, _managed_roots(t)):
+            return {"ok": False, "error": "external symlink refused", "src": src, "target": content}
+    else:
+        content = src
+    if not os.path.isdir(content):
+        return {"ok": False, "error": "source missing", "src": content}
+    # 根目录/卷挂载点本身不可被池化（否则切换后清理旧位置会误删整卷/整个状态根）
+    c_real = os.path.realpath(content)
+    root_guards = [os.path.realpath(x) for x in (
+        part_root(), os.environ.get("WB_RAM_MNT", SHARED_MNT), BACK_ROOT, RAM_HOME) if x]
+    if c_real in root_guards:
+        return {"ok": False, "error": "refuse to pool volume root", "src": src}
+    # 同卷内池化也允许（force=True 可跳过活跃检查；自动调度由调用方先做静默门控）
+    blocks = _micro_blocks(idx)
+    state = {"idx": idx, "cfg": cfg,
+             "blocks": dict(blocks),
+             "free": {k: _micro_usable_free(idx, r, cfg) for k, r in blocks.items()},
+             "anchor": None}
+    created = []
+    visible_root = ""
+    switched = False
+    old_tmp = ""
+    old_real = content
+    plan_nodes = []
+    try:
+        if not state["blocks"]:
+            ak, err = _micro_create_for_plan(state, created)
+            if not ak:
+                raise _PoolPlanError(err or "create anchor block failed")
+            state["anchor"] = ak
+        else:
+            ak = max(state["free"], key=lambda k: (state["free"][k], k))
+            if state["free"][ak] + 1e-9 < cfg["overhead"] * 2:
+                nk, err = _micro_create_for_plan(state, created)
+                if not nk:
+                    raise _PoolPlanError(err or "create anchor block failed")
+                ak = nk
+            state["anchor"] = ak
+        state["free"][ak] -= cfg["overhead"]
+        visible_root = os.path.join(state["blocks"][ak]["mount"], MICRO_POOL_DIR, tkey, "_view")
+        if os.path.lexists(visible_root):
+            raise _PoolPlanError("pool view already exists: %s" % visible_root)
+        _plan_pool_children(content, "", state, cfg, created, plan_nodes, tkey)
+        # 所有涉及的块上不得残留同名 store 目录（避免与历史失败数据混合）
+        for blk, rec in state["blocks"].items():
+            sp = os.path.join(rec["mount"], MICRO_POOL_DIR, tkey)
+            if os.path.lexists(sp):
+                raise _PoolPlanError("pool store already exists on %s" % blk)
+        os.makedirs(visible_root, exist_ok=False)
+        for node in plan_nodes:
+            if node["kind"] == "dir":
+                os.makedirs(os.path.join(visible_root, node["rel"]), exist_ok=True)
+                continue
+            dest = node["dest"]
+            if os.path.lexists(dest):
+                raise _PoolPlanError("shard destination exists: %s" % dest)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            _merge_copy(node["src"], dest)
+            link = os.path.join(visible_root, node["rel"])
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(dest, link)
+        # 完整性校验：原树真实字节/条目数 == 全部分片之和，不等则整体回滚
+        src_bytes, src_count = _tree_stats(content)
+        pool_bytes, pool_count = 0, 0
+        for node in plan_nodes:
+            if node["kind"] != "shard":
+                continue
+            b, n = _tree_stats(node["dest"])
+            pool_bytes += b
+            pool_count += n
+        if (src_bytes, src_count) != (pool_bytes, pool_count):
+            raise _PoolPlanError("verify mismatch src=%d/%d pool=%d/%d"
+                                 % (src_bytes, src_count, pool_bytes, pool_count))
+        shards = [{"rel": n["rel"], "link": os.path.join(visible_root, n["rel"]),
+                   "dest": n["dest"], "vol_key": n["block"],
+                   "size_mib": round(n["size"], 2), "is_dir": bool(n["is_dir"])}
+                  for n in plan_nodes if n["kind"] == "shard"]
+        if not shards:
+            # 空目录：保留可见空目录即可（也占一个微块上的目录，便于后续写入）
+            pass
+        if was_link:
+            old_real = os.path.realpath(src)
+            _relink(src, visible_root)
+        else:
+            old_tmp = src + ".wbpool_tmp_%d" % os.getpid()
+            os.rename(src, old_tmp)
+            try:
+                os.symlink(visible_root, src)
+            except OSError:
+                os.rename(old_tmp, src)
+                raise
+        switched = True
+        owner = e_old.get("owner_key")
+        entry = {
+            "src": src, "dest": visible_root, "vol_key": ak,
+            "app_key": t.get("app") or e_old.get("app_key") or ak,
+            "name": t.get("name") or e_old.get("name") or tkey,
+            "size_mib": 0.0, "borrowed_from": None, "pool": True,
+            "pool_shards": shards, "ts": int(time.time()),
+        }
+        if owner:
+            entry["owner_key"] = owner
+        idx["targets"][tkey] = entry
+        entry["size_mib"] = _pool_usage_mib(entry)
+        save_index(idx)
+    except (OSError, shutil.Error, _PoolPlanError) as e:
+        # 回滚：恢复原路径 -> 删除可见目录/分片存储 -> 卸载本次新建空微块
+        if switched:
+            try:
+                if was_link:
+                    _relink(src, old_real)
+                else:
+                    if os.path.islink(src):
+                        os.unlink(src)
+                    if old_tmp and os.path.isdir(old_tmp):
+                        os.rename(old_tmp, src)
+            except OSError:
+                pass
+        try:
+            if visible_root:
+                shutil.rmtree(visible_root, ignore_errors=True)
+            _cleanup_pool_store(idx, tkey, list(state["blocks"].keys()))
+        except OSError:
+            pass
+        _micro_release_created(idx, created)
+        if tkey not in idx["targets"] or e_old:
+            if e_old:
+                idx["targets"][tkey] = e_old
+        return {"ok": False, "error": str(e), "key": tkey, "rolled_back": True,
+                "released_blocks": created}
+    # 成功提交后清理旧位置副本（RAM 旧卷/共享卷/旧物理目录），释放旧卷空间
+    if was_link:
+        try:
+            if old_real and os.path.realpath(old_real) != os.path.realpath(visible_root) \
+                    and _under(old_real, [part_root(), os.environ.get("WB_RAM_MNT", SHARED_MNT), BACK_ROOT]):
+                if os.path.isdir(old_real) and not os.path.islink(old_real):
+                    shutil.rmtree(old_real, ignore_errors=True)
+                elif os.path.isfile(old_real):
+                    os.unlink(old_real)
+        except OSError:
+            pass
+        old_cleanup = "done"
+    else:
+        try:
+            if old_tmp and os.path.isdir(old_tmp):
+                shutil.rmtree(old_tmp, ignore_errors=True)
+        except OSError:
+            pass
+        old_cleanup = "done"
+    e = idx["targets"][tkey]
+    return {"ok": True, "pooled": True, "src": src, "dest": visible_root, "vol_key": ak,
+            "blocks": sorted({sh["vol_key"] for sh in e["pool_shards"]} | {ak}),
+            "shards": len(e["pool_shards"]), "size_mib": e["size_mib"],
+            "created_blocks": created, "old_cleanup": old_cleanup}
+
+
+def _pool_items_on_block(idx, key):
+    """枚举位于指定微块上的可迁移单元：锚点可见目录里的直写真实文件 + 其它块上的分片。"""
+    rec = idx["volumes"].get(key) or {}
+    root = os.path.realpath(rec.get("mount") or "")
+    out = []
+    if not root:
+        return out
+    for tkey, e in idx["targets"].items():
+        if not e.get("pool"):
+            continue
+        vis = e.get("dest") or ""
+        vis_real = os.path.realpath(vis) if vis else ""
+        if e.get("vol_key") == key and os.path.isdir(vis):
+            for dp, dirs, files in os.walk(vis, followlinks=False):
+                dirs[:] = [d for d in dirs if d not in _FS_NOISE
+                           and not os.path.islink(os.path.join(dp, d))]
+                for fn in files:
+                    if fn in _FS_NOISE:
+                        continue
+                    p = os.path.join(dp, fn)
+                    if os.path.islink(p):
+                        continue
+                    rel = os.path.relpath(p, vis)
+                    out.append({"type": "direct", "tkey": tkey, "rel": rel,
+                                "link": p, "real": p, "vol_key": key,
+                                "size": _entry_size_mib(p), "age": _item_age_sec(p)})
+        for i, sh in enumerate(e.get("pool_shards") or []):
+            if sh.get("vol_key") != key:
+                continue
+            dest = sh.get("dest") or ""
+            link = sh.get("link") or ""
+            if not dest:
+                continue
+            rp = os.path.realpath(dest)
+            if not (rp == root or rp.startswith(root + os.sep)):
+                continue
+            if not (os.path.isdir(dest) or os.path.isfile(dest)) or os.path.islink(dest):
+                continue
+            if os.path.isdir(dest) and _contains_symlink(dest):
+                continue
+            out.append({"type": "shard", "tkey": tkey, "rel": sh.get("rel") or os.path.basename(dest),
+                        "link": link, "real": dest, "vol_key": key, "shard_idx": i,
+                        "size": _entry_size_mib(dest), "age": _item_age_sec(dest),
+                        "is_dir": bool(sh.get("is_dir", os.path.isdir(dest)))})
+    return out
+
+
+def _rebase_shard_links(e, old_prefix, new_prefix):
+    """存储目录整体搬迁后，修正嵌套在其中的子分片软链记录路径。"""
+    if not old_prefix or not new_prefix or old_prefix == new_prefix:
+        return
+    for sh in e.get("pool_shards") or []:
+        link = sh.get("link") or ""
+        if link == old_prefix or link.startswith(old_prefix + os.sep):
+            sh["link"] = new_prefix + link[len(old_prefix):]
+
+
+def _move_pool_item(idx, item, dest_block, cfg):
+    """把一个直写文件/分片存储目录搬到目标微块，并维护透明软链与索引。"""
+    e = idx["targets"][item["tkey"]]
+    drec = idx["volumes"][dest_block]
+    old_real = item["real"]
+    old_link = item["link"]
+    rel = item["rel"]
+    new_dest = os.path.join(drec["mount"], MICRO_POOL_DIR, item["tkey"], "_store", rel)
+    if os.path.lexists(new_dest):
+        base_rel = rel
+        n = 1
+        while os.path.lexists(new_dest):
+            rel = "%s.m%d" % (base_rel, n)
+            new_dest = os.path.join(drec["mount"], MICRO_POOL_DIR, item["tkey"], "_store", rel)
+            n += 1
+    os.makedirs(os.path.dirname(new_dest), exist_ok=True)
+    _merge_move(old_real, new_dest)
+    if item["type"] == "shard":
+        sh = e["pool_shards"][item["shard_idx"]]
+        sh.update({"dest": new_dest, "vol_key": dest_block, "rel": rel,
+                   "size_mib": round(_entry_size_mib(new_dest), 2)})
+        _rebase_shard_links(e, old_real, new_dest)
+        if old_link and os.path.islink(old_link):
+            try:
+                os.unlink(old_link)
+                os.symlink(new_dest, old_link)
+            except OSError:
+                pass
+    else:
+        try:
+            if os.path.lexists(old_link):
+                os.unlink(old_link)
+            os.symlink(new_dest, old_link)
+        except OSError:
+            pass
+        e.setdefault("pool_shards", []).append({
+            "rel": rel, "link": old_link, "dest": new_dest, "vol_key": dest_block,
+            "size_mib": round(_entry_size_mib(new_dest), 2),
+            "is_dir": bool(item.get("is_dir", os.path.isdir(new_dest))),
+        })
+    e["size_mib"] = _pool_usage_mib(e)
+    return True
+
+
+def _gc_orphan_pool_shards(idx):
+    """回收应用经可见路径删除/替换后遗留的孤立分片存储，避免微块空间泄漏。"""
+    removed = []
+    dirty = False
+    for tkey, e in idx["targets"].items():
+        if not e.get("pool"):
+            continue
+        keep = []
+        for sh in e.get("pool_shards") or []:
+            link = sh.get("link") or ""
+            dest = sh.get("dest") or ""
+            if not dest or not os.path.lexists(dest):
+                dirty = True
+                continue
+            link_ok = os.path.islink(link) and os.path.realpath(link) == os.path.realpath(dest)
+            if not link_ok:
+                try:
+                    if os.path.isdir(dest) and not os.path.islink(dest):
+                        shutil.rmtree(dest, ignore_errors=True)
+                    else:
+                        os.unlink(dest)
+                    removed.append({"key": tkey, "rel": sh.get("rel"), "vol_key": sh.get("vol_key")})
+                    dirty = True
+                    continue
+                except OSError:
+                    keep.append(sh)
+                    continue
+            keep.append(sh)
+        e["pool_shards"] = keep
+        e["size_mib"] = _pool_usage_mib(e)
+    if dirty:
+        save_index(idx)
+    return removed
+
+
+def micro_balance(idx=None, idle_sec=120, max_moves=32):
+    """微块池智能再平衡：孤立分片回收 + 高水位迁出 + 低水位合并卸载（仅静默分片，RAM→RAM）。"""
+    idx = idx if idx is not None else load_index()
+    cfg = _micro_cfg()
+    moved, released, created, blocked = [], [], [], []
+    gc = _gc_orphan_pool_shards(idx)
+    blocks = _micro_blocks(idx)
+    if not blocks:
+        return {"ok": True, "moved": moved, "released": released, "created": created,
+                "blocked": blocked, "gc": gc}
+    # 1) 高水位 / 余量不足：迁出静默单元到其它有空间微块，没有空间才按门控建新块
+    order = sorted(blocks, key=lambda k: (free_mib(blocks[k]["mount"]) / max(1.0, float(blocks[k].get("size_mib") or cfg["block"])), k))
+    for key in order:
+        if len(moved) >= max_moves:
+            break
+        rec = idx["volumes"].get(key)
+        if not rec or rec.get("status") != "active" or not is_mounted(rec.get("mount") or ""):
+            continue
+        size = float(rec.get("size_mib") or cfg["block"])
+        used = max(0.0, size - free_mib(rec["mount"]))
+        ratio = used / max(1.0, size)
+        usable = _micro_usable_free(idx, rec, cfg)
+        if ratio <= cfg["high"] + 1e-9 and usable > cfg["overhead"] * 4:
+            continue
+        items = [it for it in _pool_items_on_block(idx, key) if it["age"] >= float(idle_sec)]
+        items.sort(key=lambda x: (-x["size"], x["tkey"], x["rel"]))
+        for item in items:
+            if len(moved) >= max_moves:
+                break
+            other = [(k, _micro_usable_free(idx, idx["volumes"][k], cfg))
+                     for k in _micro_blocks(idx) if k != key]
+            fit = [(u, k) for k, u in other if u + 1e-9 >= item["size"]]
+            dest_key = None
+            if fit:
+                # 选最贴合（剩余空间最小）的块，保持其它块有整块空闲便于卸载
+                fit.sort(key=lambda x: (x[0] - item["size"], x[1]))
+                dest_key = fit[0][1]
+            elif len(_micro_blocks(idx)) < cfg["max_blocks"]:
+                nrec, err = _micro_new_block(idx)
+                if nrec:
+                    created.append(nrec["key"])
+                    dest_key = nrec["key"]
+                else:
+                    blocked.append({"vol": key, "item": item["rel"], "reason": err})
+            if not dest_key:
+                blocked.append({"vol": key, "item": item["rel"], "reason": "no free micro block"})
+                break
+            try:
+                _move_pool_item(idx, item, dest_key, cfg)
+                moved.append({"key": item["tkey"], "from": key, "to": dest_key,
+                              "unit": item["rel"], "size_mib": round(item["size"], 2)})
+                save_index(idx)
+            except (OSError, shutil.Error) as e:
+                blocked.append({"vol": key, "item": item["rel"], "reason": str(e)})
+                continue
+            # 迁出后重新评估本块压力：一旦低于高水位且余量恢复即停止搬迁本块
+            rec_now = idx["volumes"].get(key) or {}
+            if rec_now.get("status") == "active" and is_mounted(rec_now.get("mount") or ""):
+                sz_now = float(rec_now.get("size_mib") or cfg["block"])
+                u_now = max(0.0, sz_now - free_mib(rec_now["mount"]))
+                if u_now / max(1.0, sz_now) <= cfg["high"] + 1e-9 \
+                        and _micro_usable_free(idx, rec_now, cfg) > cfg["overhead"] * 4:
+                    break
+    # 2) 低水位数据块：清空全部分片后整卷卸载归还真实内存（保留锚点块）
+    anchors = {e.get("vol_key") for e in idx["targets"].values() if e.get("pool")}
+    for _round in range(4):
+        progressed = False
+        low_with_items = []
+        for key, rec in _micro_blocks(idx).items():
+            if key in anchors:
+                continue
+            size = float(rec.get("size_mib") or cfg["block"])
+            used = max(0.0, size - free_mib(rec["mount"]))
+            if used / max(1.0, size) > cfg["low"] + 1e-9:
+                continue
+            items = _pool_items_on_block(idx, key)
+            if items:
+                low_with_items.append((used, key, items))
+        for used, key, items in sorted(low_with_items):
+            if key not in _micro_blocks(idx):
+                continue
+            if any(it["age"] < float(idle_sec) for it in items):
+                continue  # 块上仍有活跃写入：不强行搬动，避免干扰运行中的应用
+            for item in sorted(items, key=lambda x: -x["size"]):
+                others = []
+                for k in _micro_blocks(idx):
+                    if k == key:
+                        continue
+                    u = _micro_usable_free(idx, idx["volumes"][k], cfg)
+                    if u + 1e-9 >= item["size"]:
+                        krec = idx["volumes"][k]
+                        kused = max(0.0, float(krec.get("size_mib") or cfg["block"])
+                                    - free_mib(krec["mount"]))
+                        # 锚点块优先长期保留；其次选已用较多的块，避免搬进空块后又反复搬
+                        others.append(((0 if k in anchors else 1, -kused, k), k))
+                if not others:
+                    break
+                others.sort()
+                dk = others[0][1]
+                try:
+                    _move_pool_item(idx, item, dk, cfg)
+                    moved.append({"key": item["tkey"], "from": key, "to": dk,
+                                  "unit": item["rel"], "size_mib": round(item["size"], 2)})
+                    save_index(idx)
+                    progressed = True
+                except (OSError, shutil.Error):
+                    break
+        # 卸载已清空的非锚点微块（确认无任何软链指向该块挂载点）
+        for key in sorted(list(_micro_blocks(idx)),
+                          key=lambda k: (free_mib(_micro_blocks(idx)[k]["mount"]), k), reverse=True):
+            if key in anchors or key not in _micro_blocks(idx):
+                continue
+            rec = idx["volumes"][key]
+            if _pool_items_on_block(idx, key):
+                continue
+            root = os.path.realpath(rec["mount"])
+            refs = 0
+            for e in idx["targets"].values():
+                if not e.get("pool"):
+                    continue
+                for p in [e.get("dest")] + [s.get("link") for s in (e.get("pool_shards") or [])]:
+                    if p and os.path.islink(p):
+                        rp = os.path.realpath(p)
+                        if rp == root or rp.startswith(root + os.sep):
+                            refs += 1
+            if refs:
+                continue
+            d = detach_volume(key, idx, force=True)
+            if d.get("ok"):
+                released.append({"key": key, "mib": int(rec.get("size_mib") or cfg["block"])})
+                progressed = True
+        if not progressed:
+            break
+    if moved or released:
+        for e in idx["targets"].values():
+            if e.get("pool"):
+                e["size_mib"] = _pool_usage_mib(e)
+        save_index(idx)
+    return {"ok": True, "moved": moved, "released": released, "created": created,
+            "blocked": blocked, "gc": gc}
+
+
+def micro_status(idx=None):
+    idx = idx if idx is not None else load_index()
+    cfg = _micro_cfg()
+    blocks = {}
+    for k, rec in _micro_blocks(idx).items():
+        size = float(rec.get("size_mib") or cfg["block"])
+        used = max(0.0, size - free_mib(rec["mount"]))
+        blocks[k] = {"size_mib": size, "used_mib": round(used, 2),
+                     "used_ratio": round(used / max(1.0, size), 3),
+                     "targets_anchored": [tk for tk, e in idx["targets"].items()
+                                          if e.get("pool") and e.get("vol_key") == k],
+                     "shards": sum(1 for e in idx["targets"].values()
+                                   for s in (e.get("pool_shards") or []) if s.get("vol_key") == k)}
+    pools = {tk: {"dest": e.get("dest"), "vol_key": e.get("vol_key"),
+                  "shards": len(e.get("pool_shards") or []), "size_mib": e.get("size_mib")}
+             for tk, e in idx["targets"].items() if e.get("pool")}
+    return {"ok": True, "block_mib": cfg["block"], "blocks": blocks, "pools": pools}
+
+
+def _rebuild_pool_view(e):
+    """卷重建后按索引分片记录重建可见目录与软链，避免悬空。"""
+    vis = e.get("dest") or ""
+    if not vis:
+        return 0
+    os.makedirs(vis, exist_ok=True)
+    n = 0
+    for sh in e.get("pool_shards") or []:
+        dest = sh.get("dest") or ""
+        link = sh.get("link") or ""
+        if not dest or not link:
+            continue
+        try:
+            if not os.path.lexists(dest):
+                if sh.get("is_dir"):
+                    os.makedirs(dest, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    open(dest, "ab").close()
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            if os.path.lexists(link) and not os.path.islink(link):
+                continue
+            if os.path.islink(link):
+                if os.readlink(link) == dest:
+                    continue
+                os.unlink(link)
+            os.symlink(dest, link)
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
+def micro_pool_tick(idx=None, idle_sec=120):
+    """守护周期：把静默的大目标池化为微块分片，再执行微块再平衡/回收。"""
+    idx = idx if idx is not None else load_index()
+    cfg = _micro_cfg()
+    if not cfg["enabled"]:
+        return {"ok": True, "pooled": [], "failed": [], "moved": [], "released": [],
+                "created": [], "blocked": []}
+    pooled, failed = [], []
+    part_real = os.path.realpath(part_root())
+    for tkey, e in list(idx["targets"].items()):
+        if e.get("pool"):
+            continue
+        src = e.get("src") or ""
+        if not src or not os.path.islink(src):
+            continue
+        rp = os.path.realpath(src)
+        dest = e.get("dest") or ""
+        if not dest or rp != os.path.realpath(dest):
+            continue
+        # 仅处理挂载内存盘上的静默目录，物理 backing/空闲卷回退不自动池化
+        # 共享卷为多程序共用大池、不能单独缩容：从中迁出会新增微块而旧卷仍占内存，不自动池化
+        if (e.get("vol_key") or "shared") == "shared":
+            continue
+        mounted_ram = _under(rp, [part_real, os.environ.get("WB_RAM_MNT", SHARED_MNT)])
+        if not mounted_ram or not os.path.isdir(rp):
+            continue
+        size = _entry_size_mib(rp)
+        if size < cfg["threshold"] or size <= 0:
+            continue
+        if path_max_age(rp) < float(idle_sec):
+            continue
+        t = {"key": tkey, "src": src, "backing": os.path.join(BACK_ROOT, tkey),
+             "app": e.get("app_key") or "", "name": e.get("name") or tkey}
+        r = pool_target(t, idx)
+        if r.get("ok"):
+            pooled.append({"key": tkey, "vol_key": r.get("vol_key"),
+                           "blocks": r.get("blocks") or [], "shards": r.get("shards", 0),
+                           "size_mib": r.get("size_mib", 0)})
+        else:
+            failed.append({"key": tkey, "error": r.get("error")})
+    bal = micro_balance(idx, idle_sec=idle_sec)
+    return {"ok": True, "pooled": pooled, "failed": failed, "moved": bal.get("moved") or [],
+            "released": bal.get("released") or [], "created": bal.get("created") or [],
+            "blocked": bal.get("blocked") or []}
+
+
 def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                    swap_mib=None, max_moves=16):
     """全卷池化智能调度：所有分区统一视作可借用/承接的内存池。
@@ -1551,7 +2430,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
     idle = min(float(idle_sec), 30.0) if anti_swap else float(idle_sec)
     vols = {}
     for k, rec in idx["volumes"].items():
-        if "__resize" in k or rec.get("status") != "active" or not is_mounted(rec["mount"]):
+        if "__resize" in k or rec.get("kind") == "micro" \
+                or rec.get("status") != "active" or not is_mounted(rec["mount"]):
             continue
         size = float(rec.get("size_mib") or 0)
         vols[k] = {"size": size, "free": free_mib(rec["mount"]), "mount": rec["mount"],
@@ -1667,7 +2547,8 @@ def auto_scale_volumes(idx=None, swap_mib=None):
     events = []
     now = time.time()
     for key, rec in list(idx["volumes"].items()):
-        if ("__resize" in key or rec.get("status") != "active" or rec.get("kind") == "shared"
+        if ("__resize" in key or rec.get("status") != "active"
+                or rec.get("kind") in ("shared", "micro")
                 or not is_mounted(rec["mount"])):
             continue
         if now - _RESIZE_FAIL_AT.get(key, 0) < _RESIZE_COOLDOWN_SEC:
@@ -1708,7 +2589,7 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120):
     moved = []
     vols = {k: free_mib(v["mount"]) for k, v in idx["volumes"].items()
             if "__resize" not in k and v.get("status") == "active"
-            and v.get("kind") != "shared" and is_mounted(v["mount"])}
+            and v.get("kind") not in ("shared", "micro") and is_mounted(v["mount"])}
     for app, p in pol.items():
         key = p["vol_key"]
         if key not in vols:
@@ -1861,6 +2742,8 @@ def reconcile_links(idx=None, targets=None):
         e.update({"src": src, "dest": rp, "vol_key": vol_key, "borrowed_from": None,
                   "app_key": t.get("app") or e.get("app_key") or "",
                   "size_mib": round(_tree_mib(rp), 2), "ts": int(time.time())})
+        e.pop("pool", None)
+        e.pop("pool_shards", None)
         fixed.append(tkey)
     if fixed or added:
         save_index(idx)
@@ -1941,6 +2824,11 @@ def main():
     sub.add_parser("scale")
     sub.add_parser("balance")
     sub.add_parser("pool")
+    mi = sub.add_parser("micro"); mi.add_argument("--idle", type=float, default=120.0)
+    ms = sub.add_parser("micro-status")
+    pt = sub.add_parser("pool-target"); pt.add_argument("--key", required=True)
+    pt.add_argument("--src", required=True); pt.add_argument("--app", default="")
+    pt.add_argument("--backing", default="")
     sub.add_parser("orphans")
     rc = sub.add_parser("reclaim")
     rc.add_argument("--key", required=True)
@@ -1964,6 +2852,12 @@ def main():
         res = auto_scale_volumes(idx)
     elif a.cmd == "pool":
         res = pool_rebalance(idx)
+    elif a.cmd == "micro":
+        res = micro_pool_tick(idx, idle_sec=a.idle)
+    elif a.cmd == "micro-status":
+        res = micro_status(idx)
+    elif a.cmd == "pool-target":
+        res = pool_target({"key": a.key, "src": a.src, "app": a.app, "backing": a.backing}, idx)
     elif a.cmd == "orphans":
         res = reclaim_orphan_ram_images(idx)
     elif a.cmd == "balance":

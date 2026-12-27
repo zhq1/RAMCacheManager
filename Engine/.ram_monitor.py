@@ -114,7 +114,8 @@ def sample():
     return {
         "ts": int(time.time()),
         "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "partVols": sum(1 for v in vols if v["mounted"] and v["kind"] != "shared"),
+        "partVols": sum(1 for v in vols if v["mounted"] and v["kind"] not in ("shared", "micro")),
+        "microBlocks": sum(1 for v in vols if v["mounted"] and v["kind"] == "micro"),
         "socialVols": len(social_vols),
         "socialDevs": social_vols,
         "volumes": vols,

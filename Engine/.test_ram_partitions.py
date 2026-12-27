@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A 方案独立小分区：卷创建/软链迁移/借用归还覆盖矩阵 P01-P09。"""
+import hashlib
 import importlib.util
 import json
 import os
@@ -1676,6 +1677,395 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 4 * 1024)
         finally:
             self.m.free_mib = orig_free
+
+
+    # ---------------- 微块池化分片（DB sharding 思路）P94-P104 ----------------
+    _MICRO_ENV_KEYS = ("WB_RAM_MICRO_BLOCK_MIB", "WB_RAM_MICRO_HIGH_WATER",
+                       "WB_RAM_MICRO_LOW_WATER", "WB_RAM_MICRO_POOL_THRESHOLD_MIB",
+                       "WB_RAM_MICRO_POOL", "WB_RAM_MICRO_MAX_BLOCKS")
+
+    def _micro_env(self, block=1, threshold=100.0, **extra):
+        bak = {k: os.environ.get(k) for k in self._MICRO_ENV_KEYS}
+        os.environ["WB_RAM_MICRO_BLOCK_MIB"] = str(block)
+        os.environ["WB_RAM_MICRO_HIGH_WATER"] = "0.85"
+        os.environ["WB_RAM_MICRO_LOW_WATER"] = "0.25"
+        os.environ["WB_RAM_MICRO_POOL_THRESHOLD_MIB"] = str(threshold)
+        os.environ["WB_RAM_MICRO_POOL"] = "1"
+        for k, v in extra.items():
+            os.environ[k] = str(v)
+        return bak
+
+    def _restore_env(self, bak):
+        for k, v in bak.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _fake_capacity_free(self):
+        """按卷标称容量与真实树占用计算剩余：让 1MiB 测试微块具有真实容量约束。"""
+        orig = self.m.free_mib
+
+        def fake(mnt):
+            rp = os.path.realpath(mnt or "")
+            for _k, rec in self.m.load_index()["volumes"].items():
+                m = rec.get("mount") or ""
+                if m and os.path.realpath(m) == rp:
+                    size = float(rec.get("size_mib") or 0)
+                    return max(0.0, size - self.m._tree_mib(m))
+            return orig(mnt)
+        return fake
+
+    def _mkfile(self, root, rel, kib, payload=b"Z"):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        chunk = payload * 1024
+        with open(p, "wb") as f:
+            for _ in range(int(kib)):
+                f.write(chunk)
+        return p
+
+    def _read_all(self, root):
+        out = {}
+        for dp, _dirs, files in os.walk(root, followlinks=True):
+            for fn in files:
+                p = os.path.join(dp, fn)
+                rel = os.path.relpath(p, root)
+                with open(p, "rb") as f:
+                    out[rel] = hashlib.sha256(f.read()).hexdigest()
+        return out
+
+    def test_p94_large_tree_sharded_across_micro_blocks_with_layered_symlinks(self):
+        """P94：大目录按 B.F.D. 拆散到多个微块，可见目录层层软链透明可读，0 丢失。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "big_target")
+            for i in range(5):
+                self._mkfile(src, "big/f%d.bin" % i, 300, bytes([65 + i]))
+            self._mkfile(src, "a.bin", 400, b"A")
+            before = self._read_all(src)
+            r = self.m.pool_target({"key": "big_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(len(r["blocks"]), 3, r)
+            self.assertEqual(r["shards"], 6)
+            self.assertTrue(os.path.islink(src))
+            vis = r["dest"]
+            self.assertEqual(os.path.realpath(src), os.path.realpath(vis))
+            self.assertIn(os.path.join(self.m.mount_path("mb01"), "_pool", "big_target"), vis)
+            # 层层软链：src -> 可见目录（锚点微块）；big 为可见层真实目录；条目软链到不同微块存储
+            self.assertTrue(os.path.isdir(os.path.join(src, "big")))
+            self.assertFalse(os.path.islink(os.path.join(src, "big")))
+            self.assertTrue(os.path.islink(os.path.join(src, "big", "f0.bin")))
+            self.assertTrue(os.path.islink(os.path.join(src, "a.bin")))
+            self.assertEqual(self._read_all(src), before)
+            idx = self.m.load_index()
+            e = idx["targets"]["big_target"]
+            self.assertTrue(e["pool"])
+            self.assertEqual(len(e["pool_shards"]), 6)
+            self.assertGreaterEqual(len({sh["vol_key"] for sh in e["pool_shards"]}), 3)
+            self.assertEqual(len(self.m._micro_blocks(idx)), 3)
+            for sh in e["pool_shards"]:
+                self.assertTrue(os.path.isdir(sh["dest"]) or os.path.isfile(sh["dest"]))
+                self.assertTrue(os.path.exists(sh["link"]))
+                self.assertNotIn("dangling", sh["link"])
+            st = self.m.micro_status(idx)
+            self.assertEqual(len(st["blocks"]), 3)
+            self.assertEqual(st["pools"]["big_target"]["shards"], 6)
+            # 无旧临时副本残留、原物理目录已替换为透明软链
+            parent_files = [n for n in os.listdir(os.path.dirname(src)) if ".wbpool_tmp" in n]
+            self.assertEqual(parent_files, [])
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p95_memory_pressure_blocks_micro_block_create(self):
+        """P95：可用内存偏低/活跃 swap 时禁止新建微块池，原目录保持不变。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "gate_target")
+            self._mkfile(src, "x.bin", 64, b"G")
+            before = self._read_all(src)
+            os.environ["WB_RAM_MEM_AVAIL_MIB"] = "200"
+            r = self.m.pool_target({"key": "gate_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertFalse(r["ok"])
+            self.assertIn("memory pressure", r["error"])
+            self.assertTrue(os.path.isdir(src) and not os.path.islink(src))
+            self.assertEqual(self._read_all(src), before)
+            self.assertEqual(self.m._micro_blocks(self.m.load_index()), {})
+            self.assertNotIn("gate_target", self.m.load_index()["targets"])
+            # 活跃 swap 写入同样拒绝
+            os.environ["WB_RAM_MEM_AVAIL_MIB"] = "8192"
+            os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "500"
+            r2 = self.m.pool_target({"key": "gate_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertFalse(r2["ok"])
+            self.assertIn("memory pressure", r2["error"])
+            self.assertEqual(self.m._micro_blocks(self.m.load_index()), {})
+        finally:
+            os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "0"
+            os.environ["WB_RAM_MEM_AVAIL_MIB"] = "8192"
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p96_pool_copy_failure_rolls_back_cleanly(self):
+        """P96：分片复制中途失败必须完整回滚：原目录/数据不变、无残留微块与存储。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        orig_copy = self.m._merge_copy
+        calls = [0]
+
+        def flaky(src, dst):
+            calls[0] += 1
+            if calls[0] >= 2:
+                raise OSError("injected shard copy failure")
+            return orig_copy(src, dst)
+        self.m._merge_copy = flaky
+        try:
+            src = os.path.join(self.tmp, "src", "rb_target")
+            self._mkfile(src, "x/a.bin", 300, b"X")
+            self._mkfile(src, "y/b.bin", 300, b"Y")
+            before = self._read_all(src)
+            r = self.m.pool_target({"key": "rb_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertFalse(r["ok"])
+            self.assertTrue(r.get("rolled_back"))
+            self.assertIn("injected shard copy failure", r["error"])
+            self.assertTrue(os.path.isdir(src) and not os.path.islink(src))
+            self.assertEqual(self._read_all(src), before)
+            idx = self.m.load_index()
+            self.assertNotIn("rb_target", idx["targets"])
+            self.assertEqual(self.m._micro_blocks(idx), {})
+            for rec in idx["volumes"].values():
+                m = rec.get("mount") or ""
+                if m:
+                    self.assertFalse(os.path.exists(os.path.join(m, "_pool", "rb_target")))
+        finally:
+            self.m._merge_copy = orig_copy
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p97_high_water_offloads_to_new_micro_block(self):
+        """P97：直写把锚点微块推过高水位时，自动迁出到新微块并保持透明可读。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "hot_target")
+            self._mkfile(src, "a.bin", 464, b"A")
+            self._mkfile(src, "b.bin", 464, b"B")
+            r = self.m.pool_target({"key": "hot_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertTrue(r["ok"], r)
+            before = self._read_all(src)
+            # 模拟应用向可见目录直写新文件（落在锚点微块真实目录）
+            self._mkfile(os.path.realpath(src), "new.bin", 464, b"N")
+            before["new.bin"] = hashlib.sha256(b"N" * 464 * 1024).hexdigest()
+            bal = self.m.micro_balance(idle_sec=0)
+            self.assertTrue(bal["ok"], bal)
+            self.assertGreaterEqual(len(bal["moved"]), 1, bal)
+            self.assertGreaterEqual(len(bal["created"]), 1, bal)
+            self.assertEqual(bal["blocked"], [])
+            self.assertEqual(self._read_all(src), before)
+            idx = self.m.load_index()
+            # 锚点块压力已恢复到高水位以下
+            rec = idx["volumes"]["mb01"]
+            size = float(rec["size_mib"])
+            used = size - self.m.free_mib(rec["mount"])
+            self.assertLessEqual(used / size, 0.85 + 1e-6)
+            e = idx["targets"]["hot_target"]
+            self.assertTrue(e["pool"])
+            for sh in e["pool_shards"]:
+                self.assertTrue(os.path.exists(sh["link"]))
+                self.assertTrue(os.path.lexists(sh["dest"]))
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p98_busy_shards_not_moved_by_balance(self):
+        """P98：仍有近期写入的分片/直写文件不得在再平衡中搬动（idle 门控）。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "busy_target")
+            self._mkfile(src, "a.bin", 464, b"A")
+            self.assertTrue(self.m.pool_target({"key": "busy_target", "src": src, "app": "QQ"},
+                                               self.m.load_index())["ok"])
+            self._mkfile(os.path.realpath(src), "new.bin", 464, b"N")
+            n_before = len(self.m._micro_blocks(self.m.load_index()))
+            bal = self.m.micro_balance(idle_sec=3600)
+            self.assertEqual(bal["moved"], [])
+            self.assertEqual(bal["created"], [])
+            self.assertEqual(len(self.m._micro_blocks(self.m.load_index())), n_before)
+            self.assertEqual(open(os.path.join(src, "new.bin"), "rb").read(), b"N" * 464 * 1024)
+            self.assertEqual(open(os.path.join(src, "a.bin"), "rb").read(), b"A" * 464 * 1024)
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p99_orphan_shard_gc_and_low_water_block_release(self):
+        """P99：应用经可见路径删除文件→孤立存储被回收；低水位/空微块清空后整卷卸载。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "gc_target")
+            self._mkfile(src, "big1.bin", 848, b"1")   # 0.828125 MiB -> mb01
+            self._mkfile(src, "big2.bin", 848, b"2")   # -> mb02
+            self._mkfile(src, "tiny.bin", 32, b"3")    # 0.03125 MiB -> mb03 低水位块
+            r = self.m.pool_target({"key": "gc_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(len(self.m._micro_blocks(self.m.load_index())), 3, r)
+            # 应用经可见路径删除 big2（删除软链）；对应微块存储成为孤立分片
+            os.unlink(os.path.join(src, "big2.bin"))
+            bal = self.m.micro_balance(idle_sec=0)
+            self.assertTrue(bal["ok"], bal)
+            self.assertEqual([g["rel"] for g in bal["gc"]], ["big2.bin"])
+            self.assertTrue(bal["released"], bal)
+            self.assertIn("mb03", [x["key"] for x in bal["released"]])
+            idx = self.m.load_index()
+            self.assertNotIn("mb03", self.m._micro_blocks(idx))
+            e = idx["targets"]["gc_target"]
+            self.assertEqual(sorted(sh["rel"] for sh in e["pool_shards"]),
+                             ["big1.bin", "tiny.bin"])
+            self.assertFalse(os.path.exists(os.path.join(src, "big2.bin")))
+            self.assertEqual(open(os.path.join(src, "big1.bin"), "rb").read(), b"1" * 848 * 1024)
+            self.assertEqual(open(os.path.join(src, "tiny.bin"), "rb").read(), b"3" * 32 * 1024)
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p100_heal_rebuilds_pool_view_from_index_shards(self):
+        """P100：锚点卷重建后按索引分片记录重建可见目录与软链，路径恢复可读。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "heal_target")
+            self._mkfile(src, "d/a.bin", 300, b"H")
+            self._mkfile(src, "b.bin", 300, b"I")
+            r = self.m.pool_target({"key": "heal_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertTrue(r["ok"], r)
+            before = self._read_all(src)
+            vis = r["dest"]
+            idx = self.m.load_index()
+            # 模拟锚点卷丢盘（索引仍 active、挂载消失）并丢失可见目录；分片存储仍在原路径下
+            dev = idx["volumes"]["mb01"]["dev"]
+            self.mounts.pop(dev, None)
+            self.assertFalse(self.m.is_mounted(idx["volumes"]["mb01"]["mount"]))
+            shutil.rmtree(vis, ignore_errors=True)
+            self.assertFalse(os.path.exists(src))
+            res = self.m.heal_missing_volumes(self.m.load_index())
+            self.assertTrue(res["ok"], res)
+            self.assertIn("mb01", res["healed"])
+            self.assertTrue(os.path.islink(src) and os.path.isdir(os.path.realpath(src)))
+            self.assertEqual(self._read_all(src), before)
+            idx2 = self.m.load_index()
+            self.assertEqual(idx2["volumes"]["mb01"].get("kind"), "micro")
+            self.assertIn("mb01", self.m._micro_blocks(idx2))
+            e = idx2["targets"]["heal_target"]
+            for sh in e["pool_shards"]:
+                self.assertTrue(os.path.islink(sh["link"]))
+                self.assertEqual(os.path.realpath(sh["link"]), os.path.realpath(sh["dest"]))
+            # 卷挂载点/状态根本身拒绝池化
+            guard = self.m.pool_target({"key": "root_guard", "src": self.m.part_root(), "app": "QQ"}, idx2)
+            self.assertFalse(guard["ok"])
+            self.assertIn("refuse to pool volume root", guard["error"])
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p101_switch_routes_large_target_to_micro_pool_and_is_idempotent(self):
+        """P101：switch_app_volume 对超阈值目标走微块分片，不建专用卷；重复调用幂等。"""
+        bak = self._micro_env(block=1, threshold=0.25)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            t = self._bulk_target("qq_big", "QQ", 400, "POOL")  # 400KiB ≈ 0.39MiB >= 0.25 阈值
+            before = self._read_all(os.path.realpath(t["src"]))
+            r = self.m.switch_app_volume("QQ", [t])
+            self.assertTrue(r["ok"], r)
+            self.assertEqual([x["key"] for x in r["pooled"]], ["qq_big"])
+            self.assertEqual(r["switched"], ["qq_big"])
+            idx = self.m.load_index()
+            self.assertNotIn("qq", idx["volumes"])
+            self.assertTrue(idx["targets"]["qq_big"]["pool"])
+            self.assertEqual(self._read_all(t["src"]), before)
+            self.assertIn("a.bin", before)
+            r2 = self.m.switch_app_volume("QQ", [t])
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["pooled"], [])
+            self.assertNotIn("qq", self.m.load_index()["volumes"])
+            self.assertEqual(self._read_all(t["src"]), before)
+            # 小目标仍走原有借调/专用卷逻辑，不被池化
+            small = self._bulk_target("qq_small", "QQ", 64, "SMALL")
+            self._make_vol("wechat", 128)
+            r3 = self.m.switch_app_volume("QQ", [small])
+            self.assertTrue(r3["ok"], r3)
+            self.assertEqual(r3["pooled"], [])
+            self.assertFalse((self.m.load_index()["targets"].get("qq_small") or {}).get("pool"))
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p102_oversized_file_and_empty_dir_pool_behaviour(self):
+        """P102：单文件超微块容量时拒绝并保持原样；空目录可池化且透明为空。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "huge_target")
+            self._mkfile(src, "huge.bin", 900, b"Q")  # 0.879MiB > 单微块可用 0.85MiB
+            before = self._read_all(src)
+            r = self.m.pool_target({"key": "huge_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertFalse(r["ok"])
+            self.assertIn("entry too large", r["error"])
+            self.assertTrue(os.path.isdir(src) and not os.path.islink(src))
+            self.assertEqual(self._read_all(src), before)
+            self.assertEqual(self.m._micro_blocks(self.m.load_index()), {})
+            # 空目录
+            empty = os.path.join(self.tmp, "src", "empty_target")
+            os.makedirs(empty)
+            r2 = self.m.pool_target({"key": "empty_target", "src": empty, "app": "QQ"},
+                                    self.m.load_index())
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["shards"], 0)
+            self.assertTrue(os.path.islink(empty) and os.path.isdir(os.path.realpath(empty)))
+            self.assertEqual(os.listdir(empty), [])
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
+    def test_p103_micro_blocks_excluded_from_generic_pool_scale_balance(self):
+        """P103：微块不参与通用整目录 pool_rebalance/auto_scale/auto_balance，避免破坏分片软链。"""
+        bak = self._micro_env(block=1)
+        orig_free = self.m.free_mib
+        self.m.free_mib = self._fake_capacity_free()
+        try:
+            src = os.path.join(self.tmp, "src", "iso_target")
+            self._mkfile(src, "x.bin", 400, b"X")
+            r = self.m.pool_target({"key": "iso_target", "src": src, "app": "QQ"}, self.m.load_index())
+            self.assertTrue(r["ok"], r)
+            before = self._read_all(src)
+            _ = self.m.pool_rebalance(swap_mib=0, idle_sec=0)
+            self.assertEqual(self.m.auto_scale_volumes(swap_mib=0), {"ok": True, "events": []})
+            self.assertEqual(self.m.auto_balance(idle_sec=0)["borrowed"], [])
+            idx = self.m.load_index()
+            self.assertIn("mb01", self.m._micro_blocks(idx))
+            self.assertEqual(self._read_all(src), before)
+            self.assertEqual(self.m.reclaim_idle_volume("mb01", idx).get("ok"), False)
+            # 守护通用释放循环必须跳过微块卷（只允许 micro_balance 自身回收），否则会强制卸载分片块丢数据
+            apps_src = open(os.path.join(HERE, ".ram_apps.py"), encoding="utf-8").read()
+            self.assertIn('rec.get("status") != "active" or rec.get("kind") in ("shared", "micro")', apps_src)
+            mon_src = open(os.path.join(HERE, ".ram_monitor.py"), encoding="utf-8").read()
+            self.assertIn('v["kind"] not in ("shared", "micro")', mon_src)
+            self.assertIn('"microBlocks"', mon_src)
+        finally:
+            self.m.free_mib = orig_free
+            self._restore_env(bak)
+
 
 
 if __name__ == "__main__":

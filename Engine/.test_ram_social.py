@@ -130,6 +130,56 @@ class TestSocialContracts(unittest.TestCase):
         self.assertIn("def _unlink_backing_copy(", s)
 
 
+    def test_c36_social_growth_gate_blocks_create_and_live_grow_but_not_shrink(self):
+        """C36：社交卷创建与在线扩容必须过内存门控；缩容/回滚不受门控阻塞。"""
+        m = load_mod("wb_ram_social_gate_test")
+        tmp = tempfile.mkdtemp(prefix="wb-social-gate-")
+        env_keys = ("WB_RAM_MEM_PHYS_MIB", "WB_RAM_MEM_AVAIL_MIB", "WB_RAM_MEM_SWAP_USED_MIB",
+                    "WB_RAM_MEM_SWAPOUT_PPS", "WB_RAM_MEM_SWAPIN_PPS")
+        bak = {k: os.environ.get(k) for k in env_keys}
+        try:
+            os.environ.update({"WB_RAM_MEM_PHYS_MIB": "16384", "WB_RAM_MEM_AVAIL_MIB": "200",
+                               "WB_RAM_MEM_SWAP_USED_MIB": "0", "WB_RAM_MEM_SWAPOUT_PPS": "0",
+                               "WB_RAM_MEM_SWAPIN_PPS": "0"})
+            r = {"key": "gate", "app": "WeChat", "kind": "wechat", "mib": 192,
+                 "mount": os.path.join(tmp, "mp"), "data_root": tmp,
+                 "annex": {"appdata": os.path.join(tmp, "appdata")}}
+            m.mounted = lambda p: False
+            with mock.patch.object(m, "_run", side_effect=AssertionError("must not attach under pressure")):
+                ok, why = m.mount_root(r)
+            self.assertFalse(ok)
+            self.assertIn("memory pressure blocked create", why)
+            # 在线扩容（grow）同样在 attach 之前被门控拦截
+            m.mounted = lambda p: True
+            m.mounted_stats = lambda p: (64, 10)
+            m.live_open_refs = lambda p: (0, set())
+            m.dangling_links = lambda rr: []
+            m._media_backing_complete = lambda rr: (True, 0)
+            m._LIVE_RESIZE_AT.clear()
+            with mock.patch.object(m, "_run", side_effect=AssertionError("must not attach on grow")):
+                ok2, why2 = m.live_resize_root(r, 128)
+            self.assertFalse(ok2)
+            self.assertIn("memory pressure blocked grow", why2)
+            self.assertNotIn(r["key"], m._LIVE_RESIZE_AT)
+            # 缩容不得被内存门控拦住：有活跃引用时应报 live refs 而非 memory pressure
+            m.live_open_refs = lambda p: (2, {"123"})
+            ok3, why3 = m.live_resize_root(r, 32)
+            self.assertFalse(ok3)
+            self.assertIn("live refs=2", why3)
+            self.assertNotIn("memory pressure", why3)
+            # 回滚恢复旧卷必须使用 gate=False，避免被同一门控挡住
+            src = read("Engine/.ram_social.py")
+            self.assertGreaterEqual(src.count("mount_root(r, size_mib=cur, gate=False)"), 2)
+            self.assertIn("def _growth_gate(delta_mib):", src)
+        finally:
+            for k, v in bak.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestSocialBehavior(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
