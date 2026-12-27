@@ -1980,7 +1980,8 @@ class TestSmartCleanAndPerfContracts(unittest.TestCase):
                        "var links: [LinkItem] { get { cache.links }",
                        "var isBusy: Bool { cache.isBusy }"):
             self.assertIn(needle, core, needle)
-        self.assertEqual(cv.count("@ObservedObject var cache: CacheState"), 1)
+        # 整页/卡片级视图观察 CacheState（VramSettingsCard / SettingsView / CacheLinksView），不得把整页绑定到 model
+        self.assertEqual(cv.count("@ObservedObject var cache: CacheState"), 3)
         self.assertNotIn("@ObservedObject var model: MonitorModel\n    @ObservedObject var cache: CacheState", cv)
 
 
@@ -2149,7 +2150,11 @@ class TestScrollAndCleanupContracts(unittest.TestCase):
 
     def test_u78_row_views_do_not_subscribe_cache_state(self):
         cv = read(CONTENTVIEW)
-        self.assertEqual(cv.count("@ObservedObject var cache: CacheState"), 1)
+        # 允许且仅允许 3 个整页/卡片级视图观察 CacheState（VramSettingsCard / SettingsView / CacheLinksView）；
+        # 行级 NSView/Cell 一律不得订阅，避免大列表逐行重绘。
+        self.assertEqual(cv.count("@ObservedObject var cache: CacheState"), 3)
+        for owner in ("struct VramSettingsCard: View", "struct SettingsView: View", "struct CacheLinksView: View"):
+            self.assertIn(owner, cv)
         self.assertIn("let cache: CacheState", cv)
         for cls in ("CacheSectionCell", "CacheRowCell", "Coordinator"):
             body = cv.split("class %s" % cls)[1].split("\n}\n")[0]
@@ -2976,7 +2981,7 @@ class TestDailySmartUpdate(unittest.TestCase):
         core = read(SRC)
         for needle in ('CacheCard(title: "每日智能更新"',
                        'AccentToggle(label: "每日分析真实写入（生成推荐）"',
-                       'Button(model.cache.smartUpdateBusy ? "处理中…" : "立即分析")',
+                       'Button(cache.smartUpdateBusy ? "处理中…" : "立即分析")',
                        'Button("应用今日推荐…")',
                        'Button("重置手动覆盖")', "smartUpdateSummary"):
             self.assertIn(needle, cv, needle)
@@ -5344,7 +5349,7 @@ class TestAppearanceCustomizationAndPerf(RamUiTestBase):
         # 性能：长列表改为惰性（设置页 22 行候选、桌面卡片项目分区/可清理项），切页只实例化可见行
         self.assertIn('LazyVStack(spacing: 4) {\n                    ForEach(m.projects)', core)
         self.assertIn("LazyVStack(alignment: .leading, spacing: 4) {\n                    ForEach(groups, id: \\.self)", core)
-        self.assertIn("LazyVStack(alignment: .leading, spacing: 14) {\n                            ForEach(model.cache.smartFolders)", cv)
+        self.assertIn("LazyVStack(alignment: .leading, spacing: 14) {\n                            ForEach(cache.smartFolders)", cv)
         # 缓存页仍使用 NSTableView（虚拟化），不退回 SwiftUI 列表
         cache_page = cv.split("struct CacheLinksView: View")[1]
         self.assertNotIn("LazyVStack", cache_page)
@@ -5458,8 +5463,8 @@ class TestVramAcceleration(RamUiTestBase):
             self.assertIn(needle, card, needle)
         # 挂载在设置页外观卡片之后、界面与显示之前；与外观卡片同组避免 ViewBuilder 10 子视图上限
         sv = cv.split("struct SettingsView: View")[1]
-        self.assertIn("Group {\n                    AppearanceSettingsCard()\n                    VramSettingsCard(model: model)\n                }", sv)
-        self.assertLess(sv.index("VramSettingsCard(model: model)"), sv.index('CacheCard(title: "界面与显示"'))
+        self.assertIn("Group {\n                    AppearanceSettingsCard()\n                    VramSettingsCard(model: model, cache: cache)\n                }", sv)
+        self.assertLess(sv.index("VramSettingsCard(model: model, cache: cache)"), sv.index('CacheCard(title: "界面与显示"'))
         # 明确不是显存盘/不提供目录映射
         self.assertNotIn("显存盘", vp)
         self.assertNotIn("显存盘", card)
@@ -5824,7 +5829,7 @@ finally:
         # 手动「立即分析」绕过夜间门控（--force 直接 run），并显示进度
         sm = read(os.path.join(ROOT, "Engine", ".ram_smart_update.py"))
         self.assertIn("elif a.run or a.force or a.dry_run:\n        d = run(force=a.force, dry_run=a.dry_run, apply=False)", sm)
-        self.assertIn('get: { model.cache.smartUpdateEnabled }', read(CONTENTVIEW))
+        self.assertIn('get: { cache.smartUpdateEnabled }', read(CONTENTVIEW))
 
     def test_u163_workbuddy_ai_and_mixed_directory_subdivision(self):
         kb = load_helper(".ram_dir_kb.py")
