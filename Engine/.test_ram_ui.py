@@ -52,8 +52,11 @@ class RamUiTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         global BIN
+        # 源码契约子集模式：只跑只读源码断言，不编译 Swift、不建临时目录。
+        if os.environ.get("WB_RAM_CONTRACT_ONLY") == "1":
+            return
         cls._tmp = tempfile.mkdtemp(prefix="ramcm-ui-")
-        BIN = os.path.join(cls._tmp, "RAMCacheManager")
+        bin_path = os.path.join(cls._tmp, "RAMCacheManager")
         swift_files = sorted(
             [os.path.join(SOURCES, "App", x) for x in os.listdir(os.path.join(SOURCES, "App"))
              if x.endswith(".swift")]
@@ -61,9 +64,13 @@ class RamUiTestBase(unittest.TestCase):
                if x.endswith(".swift")])
         r = subprocess.run(
             ["swiftc", "-O", "-framework", "Cocoa", "-framework", "SwiftUI"]
-            + swift_files + ["-o", BIN], capture_output=True, text=True, timeout=180)
+            + swift_files + ["-o", bin_path], capture_output=True, text=True, timeout=180)
         if r.returncode != 0:
+            import shutil
+            shutil.rmtree(cls._tmp, ignore_errors=True)
+            cls._tmp = None
             raise RuntimeError("SwiftUI 主 App 编译失败: " + r.stderr[-2000:])
+        BIN = bin_path
 
     @classmethod
     def tearDownClass(cls):
