@@ -42,6 +42,8 @@ final class DaemonSupervisor: ObservableObject {
     private let syncQueue = DispatchQueue(label: "wb.ram.supervisor.sync", qos: .utility)
     private var stopping = false
     private let lock = NSLock()
+    private var markers: [String: String] = [:]
+    private var pidFile: String { ramHome + "/supervised_pids.json" }
 
     lazy var repoRoot: String = {
         var roots: [String] = []
@@ -92,6 +94,9 @@ final class DaemonSupervisor: ObservableObject {
             lastMessage = "守护清单缺失"
             return
         }
+        // 上次进程被强杀/更新替换后遗留的子守护会继续运行；不清掉会形成双份采样与双份守护。
+        cleanupStaleDaemons(m)
+        for d in m.daemons { markers[d.id] = marker(for: d) }
         // startup 含 hdiutil 挂载/目录迁移，同步执行会阻塞主线程数十秒，
         // 导致开机后状态栏延迟出现与界面卡死；改为后台串行执行，主线程立即完成 UI 与守护托管。
         let startup = m.startup
@@ -199,6 +204,7 @@ final class DaemonSupervisor: ObservableObject {
             lock.lock()
             procs[d.id] = p
             retryAt.removeValue(forKey: d.id)
+            persistPidsLocked()
             lock.unlock()
         } catch {
             lock.lock()
@@ -229,6 +235,70 @@ final class DaemonSupervisor: ObservableObject {
         if ids != runningIDs { runningIDs = ids }
     }
 
+    // MARK: - 子守护孤儿清理（重启/更新后防止双份守护）
+
+    private func marker(for d: Entry) -> String {
+        let args = d.args.map(substitute)
+        if let a = args.first(where: {
+            $0.hasPrefix(repoRoot) && ($0.contains("/Engine/") || $0.contains("/Scripts/"))
+        }) {
+            return a
+        }
+        return substitute(d.program)
+    }
+
+    private func persistPidsLocked() {
+        var out: [String: [String: Any]] = [:]
+        for (id, p) in procs where p.isRunning {
+            out[id] = ["pid": Int(p.processIdentifier), "marker": markers[id] ?? ""]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: out) else { return }
+        try? data.write(to: URL(fileURLWithPath: pidFile), options: .atomic)
+    }
+
+    private func commandLine(of pid: Int32) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", "\(pid)", "-o", "command="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return nil
+        }
+    }
+
+    private func cleanupStaleDaemons(_ m: Manifest) {
+        guard let data = FileManager.default.contents(atPath: pidFile),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        for (id, rec) in obj {
+            guard let pidNum = (rec["pid"] as? NSNumber)?.int32Value else { continue }
+            let pid = Int32(pidNum)
+            guard pid > 0, pid != me, kill(pid, 0) == 0 else { continue }
+            var stored = rec["marker"] as? String
+            if stored == nil || stored!.isEmpty {
+                stored = m.daemons.first(where: { $0.id == id }).map { self.marker(for: $0) }
+            }
+            guard let mk = stored, !mk.isEmpty,
+                  let cmd = commandLine(of: pid), cmd.contains(mk) else {
+                continue  // PID 已被复用或命令行不匹配：绝不误杀
+            }
+            kill(pid, SIGTERM)
+            let deadline = Date().addingTimeInterval(0.6)
+            while kill(pid, 0) == 0 && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        }
+        try? FileManager.default.removeItem(atPath: pidFile)
+    }
+
     /// 仅由用户手动「退出」调用：先停子守护，再执行关机写盘，不留下孤儿进程。
     func stopAll() {
         lock.lock()
@@ -249,6 +319,7 @@ final class DaemonSupervisor: ObservableObject {
             Thread.sleep(forTimeInterval: 0.1)
         }
         for (_, p) in all where p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        try? FileManager.default.removeItem(atPath: pidFile)
         for cmd in (manifest?.shutdown ?? []) { _ = runSync(cmd.args, timeout: 45) }
     }
 

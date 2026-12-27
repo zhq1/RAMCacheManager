@@ -78,7 +78,7 @@ RAMCacheManager/
 3. 命令行入口：`Scripts/内存盘.command`（`status|plan|ensure|trim|volatile-switch|clear|port|agent|ext|cleanup|apps|social|learn|ui|nettop`）；`social rebalance` / `learn rebalance` 只读评估各卷目标容量与可回收物理内存。
 4. 技术选型说明：macOS 无原生 `mount_tmpfs` 等价于 Linux tmpfs 的用户态命令；本程序用 `hdiutil` + `diskutil` 挂载 `ram://` 卷，不依赖 `SoftPerfect TmpDisk` 等第三方驱动。
 5. 主要环境变量：`WB_RAM_HOME`（状态/日志/归档根）、`WB_RAM_MNT`、`WB_RAM_VOLUME_NAME`、`WB_RAM_PYTHON`、`WB_RAM_VOLATILE_MNT`、`WB_RAM_VOLATILE_LOG_MAX_MIB`、`WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS`。
-6. 同机若仍运行旧账户登录项目的 `local.wb.*` 守护，须先停用，避免两套守护操作同一内存盘。
+6. 同机若仍运行旧账户登录项目的 `local.wb.*` 守护，须先停用，避免两套守护操作同一内存盘；主程序 `DaemonSupervisor` 启动时按 `supervised_pids.json` 校验命令行后清理上次崩溃/更新遗留的子守护，防止重启后出现双份守护。
 
 ## 回归验证
 

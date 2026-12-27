@@ -196,6 +196,10 @@ class TestDirKnowledgeAndAppDelivery(unittest.TestCase):
         self.assertIn("FileHandle.nullDevice", sw)
         self.assertIn('environment["WB_RAM_SUPERVISED_LOG"] == "1"', sw)
         self.assertIn("seekToEndOfFile()", sw)
+        # 重启/更新后清理上次遗留子守护，防止双份守护；PID 复用时须命令行匹配才允许终止
+        for needle in ("supervised_pids.json", "cleanupStaleDaemons", "commandLine(of:",
+                       "cmd.contains(mk)", "persistPidsLocked", "removeItem(atPath: pidFile)"):
+            self.assertIn(needle, sw, needle)
 
     def test_f07_install_to_applications_and_autoupdate(self):
         sh = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
