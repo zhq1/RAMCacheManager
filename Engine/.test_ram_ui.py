@@ -6853,6 +6853,39 @@ class TestVirtualMemoryCards(unittest.TestCase):
                        "显存优先放置层", "tierActive", "tierVramCount"):
             self.assertIn(needle, src, needle)
 
+    def test_v21_gpu_scope_discrete_tier_ui_icons(self):
+        """V21：GPU 显存系统口径拆分为 活跃/可回收/空闲（非显存卷占用）、放置层预算/学习/发现逐项图标化、字号上调、仅用独显。"""
+        vol = read(os.path.join(SOURCES, "App", "VramVolume.swift"))
+        cv = read(CONTENTVIEW)
+        core = read(SRC)
+        vfs = read(os.path.join(ROOT, "Engine", ".ram_vramfs.py"))
+        dm = read(os.path.join(ROOT, "Engine", ".ram_vramfs_daemon.py"))
+        for needle in ("gpuReclaimMiB", "orphanedReusableVidMemoryBytes", "PerformanceStatistics",
+                       "活跃已用", "系统可回收", "非显存卷占用", "gpuTotalMiB",
+                       "tierEntries", "tierSkipped", "tierLearnCold", "tierLearnHot",
+                       "tierLearnRealtime", "tierDiscoverFound", "tierRamPressure",
+                       "tierRamBudgetSummary", "tierVramSummary", "tierLearnSummary"):
+            self.assertIn(needle, vol, needle)
+        for needle in ("vramVolGpuBar", "vramChipGpuIn", "vramChipGpuReclaim", "vramChipGpuFree",
+                       "vramVolGpuScope", "vramChipVramRoom", "vramChipRamBudget",
+                       "vramChipLearn", "vramChipDiscover", "vramVolTierRow", "vramVolSkipRow",
+                       "TierEntryRow(icon: tierSymbol(e.tier)", "口径说明：系统 GPU 显存为全部进程合计"):
+            self.assertIn(needle, cv, needle)
+        for needle in ("struct TierEntryRow: View", "func tierSymbol(", "func heatSymbol(",
+                       "schedChipVram", "schedChipRamBudget", "schedChipLearn", "schedChipDiscover",
+                       "schedTierEntry", "schedTierSkip", "v.tierLearnCold", "v.tierCapMiB",
+                       "size: 11.5, weight: .bold", "size: 16.5, weight: .heavy",
+                       "size: 11, weight: .semibold", "size: 10.5, weight: .semibold"):
+            self.assertIn(needle, core, needle)
+        # GPU 选择：仅独显；核显/统一内存 GPU 排除；硬上限按设备显存×可用比例，不再用 0.9×max_alloc（460 MiB）
+        for needle in ("VRAM_USABLE_RATIO", "INTEGRATED_NAME_HINTS", "is_integrated_device",
+                       "discrete_devices", "no discrete OpenCL GPU device available",
+                       "device_cap = int(d[\"global\"] * VRAM_USABLE_RATIO)",
+                       "devs = discrete_devices(self.cl.gpu_devices())"):
+            self.assertIn(needle, vfs, needle)
+        self.assertNotIn("d[\"max_alloc\"] * 0.9", vfs)
+        self.assertIn("AUTO_MAX_MIB = 2048", dm)
+
     def test_v05_swap_rate_diff(self):
         """V06：Swap 实时速率来自内核 Swapins/Swapouts 累计页数 Δt 差分。"""
         src = read(SRC)

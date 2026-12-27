@@ -43,6 +43,20 @@ from dataclasses import dataclass, field
 HOST = "127.0.0.1"
 CHUNK_BYTES = int(os.environ.get("WB_VRAM_CHUNK_BYTES", str(1 << 20)))
 DEFAULT_MAX_MIB = int(os.environ.get("WB_VRAM_MAX_MIB", "256"))
+# 独显可用比例：默认 50%（2048 MiB 设备 → 1024 MiB 上限），预留一半给系统/界面/其它程序，避免显存超卖被驱动回落到主机内存
+VRAM_USABLE_RATIO = float(os.environ.get("WB_VRAM_USABLE_RATIO", "0.5"))
+# 核显/共享内存设备（走系统 RAM，不走独显显存）：一律不使用
+INTEGRATED_NAME_HINTS = ("intel", "iris", "uhd", "hd graphics", "apple", "mali", "adreno", "videocore")
+
+
+def is_integrated_device(name):
+    n = (name or "").lower()
+    return any(h in n for h in INTEGRATED_NAME_HINTS)
+
+
+def discrete_devices(devs):
+    """仅保留独立显卡（排除核显/统一内存 GPU，避免把系统 RAM 当显存用）。"""
+    return [d for d in devs if not is_integrated_device(d.get("name", ""))]
 
 # ---------------------------------------------------------------------------
 # XDR
@@ -230,20 +244,27 @@ class VramStore(object):
         if chunk_bytes <= 0 or chunk_bytes % 4096:
             raise ValueError("chunk_bytes must be 4KiB aligned")
         self.cl = OpenCL()
-        devs = self.cl.gpu_devices()
+        # 只选独显：核显与统一内存 GPU 用的是主机内存，不能当显存用
+        devs = discrete_devices(self.cl.gpu_devices())
         if not devs:
-            raise RuntimeError("no OpenCL GPU device available")
+            raise RuntimeError("no discrete OpenCL GPU device available (integrated GPU excluded)")
         if prefer_name:
             hit = [d for d in devs if prefer_name.lower() in d["name"].lower()]
             devs = hit or devs
-        devs.sort(key=lambda d: -d["global"])
+        devs.sort(key=lambda d: (-d["global"], -d["max_alloc"]))
         d = devs[0]
         self.device = d
         self.chunk_bytes = int(chunk_bytes)
-        limit = min(int(max_bytes), int(d["max_alloc"] * 0.9) or int(max_bytes))
+        if self.chunk_bytes > int(d["max_alloc"]):
+            raise RuntimeError("chunk_bytes larger than device max_alloc")
+        # 总量上限 = 设备显存 × 可用比例（默认 50%，2048 → 1024 MiB；可用 WB_VRAM_USABLE_RATIO 调整）；
+        # 每个 1 MiB 块是独立 cl_mem，不受单次 max_alloc (512 MiB) 限制，旧实现误用 0.9×max_alloc 导致上限仅 460 MiB。
+        device_cap = int(d["global"] * VRAM_USABLE_RATIO)
+        limit = min(int(max_bytes), device_cap)
         if limit < self.chunk_bytes:
             raise RuntimeError("max_bytes smaller than chunk_bytes")
-        self.hard_limit = limit          # 设备允许的硬上限（max_alloc*0.9）
+        self.hard_limit = limit          # 设备允许的硬上限（geomem × 可用比例）
+        self.device_cap = device_cap
         self.max_bytes = limit           # 动态配额（可由 set_quota 调整，<= hard_limit）
         self.max_chunks = max(1, limit // self.chunk_bytes)
         err = ctypes.c_int(0)
@@ -1435,11 +1456,14 @@ def selftest(store):
 
 def probe():
     cl = OpenCL()
-    devs = cl.gpu_devices()
+    # 仅上报独显（核显/统一内存 GPU 使用主机内存，不纳入显存卷）
+    devs = discrete_devices(cl.gpu_devices())
     out = []
     for d in devs:
         out.append({"platform": d["platform"], "device": d["name"],
-                    "global_mib": d["global"] >> 20, "max_alloc_mib": d["max_alloc"] >> 20})
+                    "global_mib": d["global"] >> 20, "max_alloc_mib": d["max_alloc"] >> 20,
+                    "usable_mib": int(d["global"] * VRAM_USABLE_RATIO) >> 20,
+                    "integrated": False})
     return out
 
 

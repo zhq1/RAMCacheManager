@@ -23,6 +23,35 @@ struct GpuClientUsage: Identifiable, Equatable {
     var id: String { "\(pid)-\(name)" }
 }
 
+/// 显存优先放置层条目（来自 vram_tier_status.json entries）
+struct TierEntry: Identifiable, Equatable {
+    let key: String
+    let path: String
+    let name: String
+    let category: String
+    let tier: String        // vram / ram / disk
+    let status: String
+    let reason: String
+    let bytesMiB: Double
+    let heat: String        // cold / hot / unknown
+    let realtime: Bool
+    let vramFit: Double
+    let auto: Bool
+    let dominant: String
+    var id: String { key }
+}
+
+/// 显存优先放置层未纳入/跳过原因（来自 vram_tier_status.json skipped）
+struct TierSkipNote: Identifiable, Equatable {
+    let key: String
+    let name: String
+    let sizeMiB: Double
+    let reason: String
+    let heat: String
+    let realtime: Bool
+    var id: String { key + "|" + reason }
+}
+
 /// 显存卷（VRAM NFS）App 侧模型：
 /// - 读取后台 root 守护（local.wb.ram-vramfs）写入的 vramfs_status.json / vramfs_stats.json；
 /// - 把开关与容量写入 vramfs_desired.json（守护轮询执行，App 不再弹密码）；
@@ -73,8 +102,10 @@ final class VramVolumeModel: ObservableObject {
     @Published private(set) var vramTopFiles: [VramFileUsage] = []
     @Published private(set) var gpuClients: [GpuClientUsage] = []
 
-    // 系统口径 GPU 显存（ioreg IOAccelerator）
+    // 系统口径 GPU 显存（ioreg IOAccelerator · PerformanceStatistics，含全部进程）
+    // 总量 ≈ 活跃已用 + 系统可回收缓存 + 空闲；与显存卷自身占用（usedMiB）是两套口径。
     @Published private(set) var gpuInUseMiB: Double = 0
+    @Published private(set) var gpuReclaimMiB: Double = 0
     @Published private(set) var gpuFreeMiB: Double = 0
 
     // 显存优先智能缓存放置层状态（Engine/.ram_vram_tier.py 写入 vram_tier_status.json）
@@ -84,7 +115,24 @@ final class VramVolumeModel: ObservableObject {
     @Published private(set) var tierRamCount: Int = 0
     @Published private(set) var tierDiskCount: Int = 0
     @Published private(set) var tierVramMiB: Double = 0
+    @Published private(set) var tierRamMiB: Double = 0
+    @Published private(set) var tierDiskMiB: Double = 0
     @Published private(set) var tierNames: [String] = []
+    @Published private(set) var tierEntries: [TierEntry] = []
+    @Published private(set) var tierSkipped: [TierSkipNote] = []
+    @Published private(set) var tierCapMiB: Double = 0
+    @Published private(set) var tierVramFreeMiB: Double = 0
+    @Published private(set) var tierRamBudgetMiB: Double = 0
+    @Published private(set) var tierRamUsedMiB: Double = 0
+    @Published private(set) var tierMemAvailMiB: Double = 0
+    @Published private(set) var tierRamPressure: Bool = false
+    @Published private(set) var tierLearnCold: Int = 0
+    @Published private(set) var tierLearnHot: Int = 0
+    @Published private(set) var tierLearnRealtime: Int = 0
+    @Published private(set) var tierLearnUnknown: Int = 0
+    @Published private(set) var tierDiscoverEnabled: Bool = false
+    @Published private(set) var tierDiscoverFound: Int = 0
+    @Published private(set) var tierUpdatedAt: Double = 0
 
     @Published private(set) var busy: Bool = false
     @Published private(set) var installing: Bool = false
@@ -283,7 +331,12 @@ final class VramVolumeModel: ObservableObject {
             if lastTierSig != "none" {
                 lastTierSig = "none"
                 tierActive = false; tierReason = ""; tierVramCount = 0
-                tierRamCount = 0; tierDiskCount = 0; tierVramMiB = 0; tierNames = []
+                tierRamCount = 0; tierDiskCount = 0; tierVramMiB = 0; tierRamMiB = 0; tierDiskMiB = 0
+                tierNames = []; tierEntries = []; tierSkipped = []
+                tierCapMiB = 0; tierVramFreeMiB = 0; tierRamBudgetMiB = 0; tierRamUsedMiB = 0
+                tierMemAvailMiB = 0; tierRamPressure = false
+                tierLearnCold = 0; tierLearnHot = 0; tierLearnRealtime = 0; tierLearnUnknown = 0
+                tierDiscoverEnabled = false; tierDiscoverFound = 0; tierUpdatedAt = 0
             }
             return
         }
@@ -293,19 +346,66 @@ final class VramVolumeModel: ObservableObject {
         let vc = (counts["vram"] as? NSNumber)?.intValue ?? 0
         let rc = (counts["ram"] as? NSNumber)?.intValue ?? 0
         let dc = (counts["disk"] as? NSNumber)?.intValue ?? 0
+        let budgets = (j["budgets"] as? [String: Any]) ?? [:]
+        let cap = (budgets["vram_cap_mib"] as? NSNumber)?.doubleValue ?? 0
+        let vfree = (budgets["vram_free_mib"] as? NSNumber)?.doubleValue
+            ?? (j["vram_free_mib"] as? NSNumber)?.doubleValue ?? 0
+        let rbud = (budgets["ram_budget_mib"] as? NSNumber)?.doubleValue ?? 0
+        let rused = (budgets["ram_used_mib"] as? NSNumber)?.doubleValue ?? 0
+        let mavail = (budgets["mem_avail_mib"] as? NSNumber)?.doubleValue ?? 0
+        let pres = (budgets["ram_pressure"] as? Bool) ?? false
+        let learn = (j["learn"] as? [String: Any]) ?? [:]
+        let lCold = (learn["cold"] as? NSNumber)?.intValue ?? 0
+        let lHot = (learn["hot"] as? NSNumber)?.intValue ?? 0
+        let lRt = (learn["realtime"] as? NSNumber)?.intValue ?? 0
+        let lUnk = (learn["unknown"] as? NSNumber)?.intValue ?? 0
+        let disc = (j["discover"] as? [String: Any]) ?? [:]
+        let dEn = (disc["enabled"] as? Bool) ?? false
+        let dFound = (disc["found"] as? NSNumber)?.intValue ?? 0
+        let ts = (j["ts"] as? NSNumber)?.doubleValue ?? 0
+
+        var items: [TierEntry] = []
+        var sumV = 0.0, sumR = 0.0, sumD = 0.0
         let entries = (j["entries"] as? [String: Any]) ?? [:]
-        var vramMiB = 0.0
-        var named: [(String, Double)] = []
         for (k, v) in entries {
             guard let e = v as? [String: Any] else { continue }
-            let b = (e["bytes"] as? NSNumber)?.doubleValue ?? 0
+            let p = (e["path"] as? String) ?? k
             let tier = (e["tier"] as? String) ?? ""
-            named.append((k, b))
-            if tier == "vram" { vramMiB += b / 1048576.0 }
+            let b = (e["bytes"] as? NSNumber)?.doubleValue ?? 0
+            let mib = b / 1048576.0
+            if tier == "vram" { sumV += mib } else if tier == "ram" { sumR += mib } else { sumD += mib }
+            let base = URL(fileURLWithPath: p).lastPathComponent
+            items.append(TierEntry(
+                key: k, path: p, name: base.isEmpty ? k : base,
+                category: (e["category"] as? String) ?? "缓存",
+                tier: tier, status: (e["status"] as? String) ?? "",
+                reason: (e["reason"] as? String) ?? "",
+                bytesMiB: mib,
+                heat: (e["heat"] as? String) ?? "unknown",
+                realtime: (e["realtime"] as? Bool) ?? false,
+                vramFit: (e["vram_fit"] as? NSNumber)?.doubleValue ?? 0,
+                auto: (e["auto"] as? Bool) ?? false,
+                dominant: (e["dominant"] as? String) ?? ""))
         }
-        named.sort { $0.1 > $1.1 }
-        let names = named.prefix(4).map { $0.0 }
-        let sig = "\(active)|\(reason)|\(vc)|\(rc)|\(dc)|\(String(format: "%.2f", vramMiB))|\(names.joined(separator: ","))"
+        items.sort { $0.bytesMiB > $1.bytesMiB }
+        var skips: [TierSkipNote] = []
+        if let arr = j["skipped"] as? [[String: Any]] {
+            for s in arr {
+                let p = (s["path"] as? String) ?? ""
+                let base = URL(fileURLWithPath: p).lastPathComponent
+                skips.append(TierSkipNote(
+                    key: (s["key"] as? String) ?? base,
+                    name: base.isEmpty ? ((s["key"] as? String) ?? "—") : base,
+                    sizeMiB: (s["size_mib"] as? NSNumber)?.doubleValue ?? 0,
+                    reason: (s["reason"] as? String) ?? "",
+                    heat: (s["heat"] as? String) ?? "",
+                    realtime: (s["realtime"] as? Bool) ?? false))
+            }
+        }
+        let names = items.prefix(4).map { $0.name }
+        let detailSig = items.map { "\($0.key):\($0.tier):\($0.status):\($0.heat):\($0.reason)" }.joined(separator: "|")
+        let skipSig = skips.map { "\($0.key):\($0.reason)" }.joined(separator: "|")
+        let sig = "\(active)|\(reason)|\(vc)|\(rc)|\(dc)|\(String(format: "%.2f", sumV))|\(names.joined(separator: ","))|\(cap)|\(rbud)|\(rused)|\(pres)|\(lCold)|\(lHot)|\(lRt)|\(lUnk)|\(dEn)|\(dFound)|\(detailSig)|\(skipSig)"
         if sig == lastTierSig { return }
         lastTierSig = sig
         tierActive = active
@@ -313,8 +413,25 @@ final class VramVolumeModel: ObservableObject {
         tierVramCount = vc
         tierRamCount = rc
         tierDiskCount = dc
-        tierVramMiB = vramMiB
+        tierVramMiB = sumV
+        tierRamMiB = sumR
+        tierDiskMiB = sumD
         tierNames = names
+        tierEntries = items
+        tierSkipped = skips
+        tierCapMiB = cap
+        tierVramFreeMiB = vfree
+        tierRamBudgetMiB = rbud
+        tierRamUsedMiB = rused
+        tierMemAvailMiB = mavail
+        tierRamPressure = pres
+        tierLearnCold = lCold
+        tierLearnHot = lHot
+        tierLearnRealtime = lRt
+        tierLearnUnknown = lUnk
+        tierDiscoverEnabled = dEn
+        tierDiscoverFound = dFound
+        tierUpdatedAt = ts
     }
 
     func refresh() {
@@ -444,11 +561,15 @@ final class VramVolumeModel: ObservableObject {
                       m.numberOfRanges >= 2 else { return nil }
                 return Double(ns.substring(with: m.range(at: 1)))
             }
-            // 只取含 vramFreeBytes 的独显加速器条目，避免混入核显/其它条目
-            var used = 0.0, free = 0.0
+            // 只取含 vramFreeBytes 的独显加速器条目（避免混入核显/其它条目）；
+            // 数值来自顶层 PerformanceStatistics 行（整机口径，含全部进程；不是显存卷自身占用）。
+            var used = 0.0, free = 0.0, reclaim = 0.0
             for block in text.components(separatedBy: "+-o ") where block.contains("\"vramFreeBytes\"") {
-                if let u = val("\"inUseVidMemoryBytes\"=(\\d+)", in: block) { used = u / 1048576.0 }
-                if let f = val("\"vramFreeBytes\"=(\\d+)", in: block) { free = f / 1048576.0 }
+                let lines = block.components(separatedBy: "\n")
+                let statsLine = lines.first { $0.contains("\"PerformanceStatistics\" = {") } ?? block
+                if let u = val("\"inUseVidMemoryBytes\"=(\\d+)", in: statsLine) { used = u / 1048576.0 }
+                if let r = val("\"orphanedReusableVidMemoryBytes\"=(\\d+)", in: statsLine) { reclaim = r / 1048576.0 }
+                if let f = val("\"vramFreeBytes\"=(\\d+)", in: statsLine) { free = f / 1048576.0 }
                 break
             }
             // 显存卷内容明细（仅挂载时扫描；卷很小，跳过隐藏文件）
@@ -509,6 +630,7 @@ final class VramVolumeModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 self?.gpuInUseMiB = used
+                self?.gpuReclaimMiB = reclaim
                 self?.gpuFreeMiB = free
                 self?.vramDirs = mountedNow ? dirs : []
                 self?.vramTopFiles = mountedNow ? Array(topFiles) : []
@@ -562,13 +684,31 @@ final class VramVolumeModel: ObservableObject {
         return "\(s / 3600) 时 \((s % 3600) / 60) 分"
     }
 
+    /// 系统口径 GPU 显存总量 = 活跃已用 + 系统可回收缓存 + 空闲（设备总量近似）
+    var gpuTotalMiB: Double { gpuInUseMiB + gpuReclaimMiB + gpuFreeMiB }
+
+    /// 系统口径 GPU 显存说明：明确“含全部进程，不是显存卷自身占用”
     var gpuSummary: String {
-        let sysTotal = Int((gpuInUseMiB + gpuFreeMiB).rounded())
-        let total = sysTotal > 0 ? sysTotal : gpuGlobalMiB
+        let total = gpuTotalMiB
         if total <= 0 { return "显卡显存读取中…" }
-        let devTag = (gpuGlobalMiB > 0 && sysTotal > 0) ? "（系统可见 \(sysTotal) MiB · 设备标记 \(gpuGlobalMiB) MiB）" : ""
-        return String(format: "显卡显存：已用 %.1f MiB / 空闲 %.1f MiB / 合计 %d MiB%@（ioreg 系统口径）",
-                      gpuInUseMiB, gpuFreeMiB, total, devTag)
+        let devTag = gpuGlobalMiB > 0 ? " · 设备标记 \(gpuGlobalMiB) MiB" : ""
+        return String(format: "显卡显存（系统口径 · 全部进程合计，非显存卷占用）：活跃已用 %.1f · 系统可回收 %.1f · 空闲 %.1f / 合计 %.0f MiB%@；显存卷自身占用 %.1f MiB",
+                      gpuInUseMiB, gpuReclaimMiB, gpuFreeMiB, total, devTag, usedMiB)
+    }
+
+    var tierLearnSummary: String {
+        "冷缓存 \(tierLearnCold) · 热写 \(tierLearnHot) · 实时 \(tierLearnRealtime) · 未知 \(tierLearnUnknown)"
+    }
+
+    /// 内存盘回退预算（用于平衡展示）：预算为 0 或压力状态时明确提示，不再把回退项堆进内存盘
+    var tierRamBudgetSummary: String {
+        if tierRamPressure { return String(format: "压力 · 预算 %.0f MiB（余量不足不占真实内存）", tierRamBudgetMiB) }
+        let room = max(0, tierRamBudgetMiB - tierRamUsedMiB)
+        return String(format: "预算 %.0f MiB · 已用 %.0f · 余 %.0f", tierRamBudgetMiB, tierRamUsedMiB, room)
+    }
+
+    var tierVramSummary: String {
+        String(format: "可用 %.0f / 上限 %.0f MiB", tierVramFreeMiB, tierCapMiB)
     }
 
     var gpuClientSummary: String {

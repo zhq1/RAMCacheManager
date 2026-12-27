@@ -2887,30 +2887,30 @@ struct MetricTile: View {
     var id: String = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(tint)
-                    .frame(width: 15, height: 15)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.20)))
+                    .frame(width: 21, height: 21)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.22)))
                 Text(title)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(cSub)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .minimumScaleFactor(0.78)
                 Spacer(minLength: 0)
             }
             Text(value)
-                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                .font(.system(size: 16.5, weight: .heavy, design: .rounded))
                 .foregroundColor(warn ? cAmber : cText)
                 .lineLimit(1)
-                .minimumScaleFactor(0.62)
+                .minimumScaleFactor(0.6)
             Text(detail)
-                .font(.system(size: 8.5, design: .monospaced))
+                .font(.system(size: 9.5, design: .monospaced))
                 .foregroundColor(cSub)
-                .lineLimit(3)
-                .minimumScaleFactor(0.68)
+                .lineLimit(4)
+                .minimumScaleFactor(0.7)
                 .fixedSize(horizontal: false, vertical: true)
             if let p = progress {
                 GeometryReader { g in
@@ -2920,14 +2920,14 @@ struct MetricTile: View {
                             .frame(width: max(1.5, g.size.width * CGFloat(max(0, min(1, p)))))
                     }
                 }
-                .frame(height: 3)
+                .frame(height: 4)
                 .padding(.top, 1)
             }
         }
-        .padding(6)
+        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.045)))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.25), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.28), lineWidth: 1))
         .accessibilityIdentifier(id.isEmpty ? "metricTile" : id)
     }
 }
@@ -2938,28 +2938,113 @@ struct StatusChip: View {
     let label: String
     let value: String
     let tint: Color
+    var id: String = ""
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundColor(tint)
+                .frame(width: 14, alignment: .center)
             Text(label)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(cText)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.72)
             Spacer(minLength: 4)
             Text(value)
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(tint)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.72)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(tint.opacity(0.13)))
+        .overlay(Capsule().stroke(tint.opacity(0.26), lineWidth: 1))
+        .accessibilityIdentifier(id.isEmpty ? "statusChip" : id)
+    }
+}
+
+/// 显存优先放置层条目行：图标 + 名称 + 容量 + 原因（逐项展示，不再挤在一行文字里）
+struct TierEntryRow: View {
+    let icon: String
+    let name: String
+    let tag: String
+    let value: String
+    let reason: String
+    let tint: Color
+    var id: String = ""
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(tint)
+                .frame(width: 21, height: 21)
+                .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.2)))
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(cText)
+                        .lineLimit(1)
+                    Text(tag)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(cSub)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    Text(value)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(tint)
+                        .lineLimit(1)
+                }
+                if !reason.isEmpty {
+                    Text(reason)
+                        .font(.system(size: 10))
+                        .foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(tint.opacity(0.12)))
-        .overlay(Capsule().stroke(tint.opacity(0.24), lineWidth: 1))
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8).fill(tint.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.2), lineWidth: 1))
+        .accessibilityIdentifier(id.isEmpty ? "tierEntryRow" : id)
+    }
+}
+
+func tierSymbol(_ tier: String) -> String {
+    switch tier {
+    case "vram": return "memorychip.fill"
+    case "ram": return "memorychip"
+    default: return "internaldrive"
+    }
+}
+
+func tierTintColor(_ tier: String) -> Color {
+    switch tier {
+    case "vram": return cPurple
+    case "ram": return cBlue
+    default: return cSub
+    }
+}
+
+func heatSymbol(_ heat: String) -> String {
+    switch heat {
+    case "hot": return "flame.fill"
+    case "cold": return "snowflake"
+    default: return "questionmark.circle"
+    }
+}
+
+func heatTintColor(_ heat: String) -> Color {
+    switch heat {
+    case "hot": return cAmber
+    case "cold": return cLightBlue
+    default: return cSub
     }
 }
 
@@ -3274,7 +3359,7 @@ struct WidgetView: View {
         let vramValue: String = v.mounted ? String(format: "%.1f / %d MiB", v.usedMiB, v.quotaMiB)
             : (v.enabled ? "启动中…" : "未开启")
         let vramDetail: String = v.mounted
-            ? "↑ \(VramVolumeModel.rate(v.readBps)) · ↓ \(VramVolumeModel.rate(v.writeBps))\nGPU 已用 \(String(format: "%.0f", v.gpuInUseMiB)) MiB · 已分配 \(String(format: "%.0f", v.allocatedMiB)) MiB"
+            ? "↑ \(VramVolumeModel.rate(v.readBps)) · ↓ \(VramVolumeModel.rate(v.writeBps))\n系统 GPU 活跃已用 \(String(format: "%.0f", v.gpuInUseMiB)) · 可回收 \(String(format: "%.0f", v.gpuReclaimMiB)) MiB"
             : (v.enabled ? "等待守护挂载…\n\(v.stateSummary)" : "按默认内存盘规则运行\n设备 \(v.device.isEmpty ? "未探测" : v.device)")
         return SectionCard(title: "内存盘", subtitle: "\(m.volumes.count) 卷 · 智能调度",
                            icon: "gauge", tint: cBlue) {
@@ -3335,7 +3420,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n显存卷：\(v.stateSummary)；已用 \(String(format: "%.1f", v.usedMiB)) / 配额 \(v.quotaMiB) MiB；读写实时 读 \(VramVolumeModel.rate(v.readBps)) 写 \(VramVolumeModel.rate(v.writeBps))；GPU 系统口径已用 \(String(format: "%.1f", v.gpuInUseMiB)) MiB / 空闲 \(String(format: "%.1f", v.gpuFreeMiB)) MiB；显存卷关闭或无 GPU 时按默认内存盘规则运行。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64) + ioreg IOAccelerator；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
+        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n显存卷：\(v.stateSummary)；已用 \(String(format: "%.1f", v.usedMiB)) / 配额 \(v.quotaMiB) MiB；读写实时 读 \(VramVolumeModel.rate(v.readBps)) 写 \(VramVolumeModel.rate(v.writeBps))；GPU 系统口径（含全部进程，非显存卷占用）活跃已用 \(String(format: "%.1f", v.gpuInUseMiB)) MiB / 可回收 \(String(format: "%.1f", v.gpuReclaimMiB)) MiB / 空闲 \(String(format: "%.1f", v.gpuFreeMiB)) MiB；显存卷关闭或无 GPU 时按默认内存盘规则运行。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64) + ioreg IOAccelerator；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {
@@ -3437,7 +3522,7 @@ struct WidgetView: View {
                             .font(.system(size: 9.5)).foregroundColor(cSub)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveContext")
-                        Text("显存卷实时：读 \(fmtRate(vramR)) · 写 \(fmtRate(vramW)) · 配额 \(isVram || vramVol.quotaMiB > 0 ? "\(vramVol.quotaMiB) MiB" : "—") · 已分配 \(String(format: "%.1f", vramVol.allocatedMiB)) MiB · GPU 已用 \(String(format: "%.1f", vramVol.gpuInUseMiB)) MiB（\(vramVol.stateSummary)）")
+                        Text("显存卷实时：读 \(fmtRate(vramR)) · 写 \(fmtRate(vramW)) · 配额 \(isVram || vramVol.quotaMiB > 0 ? "\(vramVol.quotaMiB) MiB" : "—") · 已分配 \(String(format: "%.1f", vramVol.allocatedMiB)) MiB · 系统 GPU 活跃已用 \(String(format: "%.1f", vramVol.gpuInUseMiB)) MiB（含全部进程，非显存卷占用）（\(vramVol.stateSummary)）")
                             .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cLightBlue)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveVramSummary")
@@ -3583,15 +3668,47 @@ struct WidgetView: View {
                                detail: "待生效 \(pendingLinks.count) · 未启动隐藏 \(cache.hiddenInactiveCount) · 身份待机 \(idleIdentities.count)\n程序启动后自动加载，不丢配置",
                                tint: cBlue, warn: waitingTotal > 0, id: "schedTileWait")
                     MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存优先放置层",
-                               value: v.tierActive ? "显存 \(v.tierVramCount) · 回退 \(v.tierRamCount) · 物理 \(v.tierDiskCount)" : "未生效",
+                               value: v.tierActive ? "显存 \(v.tierVramCount) · 内存盘 \(v.tierRamCount) · 物理 \(v.tierDiskCount)" : "未生效",
                                detail: v.tierActive
-                                    ? "显存内 \(String(format: "%.1f", v.tierVramMiB)) MiB · 满/上限自动 LRU 回退内存盘\n\(v.tierNames.isEmpty ? "暂无纳管缓存" : v.tierNames.joined(separator: "、"))"
+                                    ? String(format: "显存 %.1f / 上限 %.0f MiB · 满按 LRU 回退\n学习：冷 %d · 热 %d · 实时 %d", v.tierVramMiB, v.tierCapMiB, v.tierLearnCold, v.tierLearnHot, v.tierLearnRealtime)
                                     : "\(v.tierReason.isEmpty ? "显存卷未开启" : v.tierReason)；全部按默认内存盘规则",
                                tint: cPurple, warn: v.tierActive, id: "schedTileTier")
                     MetricTile(icon: "square.stack.3d.up.fill", title: "程序卷状态",
                                value: "\(p.volumes.filter { $0.mounted }.count)/\(p.volumes.count) 卷挂载",
                                detail: "\(p.logical.count) 程序 · \(p.identityCount) 身份\n运行中 \(p.apps.filter { $0.running }.count) · 有数据 \(p.apps.filter { $0.usedMiB > 0 }.count)",
                                tint: cGreen, id: "schedTilePart")
+                }
+                if v.tierActive {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 5),
+                                        GridItem(.flexible(), spacing: 5)], spacing: 4) {
+                        StatusChip(icon: "memorychip.fill", label: "显存余量",
+                                   value: v.tierVramSummary, tint: cPurple, id: "schedChipVram")
+                        StatusChip(icon: "externaldrive.fill", label: "内存盘预算",
+                                   value: v.tierRamBudgetSummary,
+                                   tint: v.tierRamPressure ? cAmber : cBlue, id: "schedChipRamBudget")
+                        StatusChip(icon: "brain.head.profile", label: "读写学习",
+                                   value: v.tierLearnSummary, tint: cGreen, id: "schedChipLearn")
+                        StatusChip(icon: "magnifyingglass.circle.fill", label: "自动发现",
+                                   value: v.tierDiscoverEnabled ? "\(v.tierDiscoverFound) 项" : "已关闭",
+                                   tint: cLightBlue, id: "schedChipDiscover")
+                    }
+                    if !v.tierEntries.isEmpty {
+                        ForEach(Array(v.tierEntries.prefix(4))) { e in
+                            TierEntryRow(icon: tierSymbol(e.tier), name: e.name,
+                                         tag: "\(e.category) · \(e.tier == "vram" ? "显存" : (e.tier == "ram" ? "内存盘" : "物理盘"))",
+                                         value: String(format: "%.1f MiB", e.bytesMiB),
+                                         reason: e.reason.isEmpty ? e.status : e.reason,
+                                         tint: tierTintColor(e.tier), id: "schedTierEntry")
+                        }
+                    }
+                    if !v.tierSkipped.isEmpty {
+                        ForEach(Array(v.tierSkipped.prefix(2))) { s in
+                            TierEntryRow(icon: "exclamationmark.triangle.fill", name: s.name,
+                                         tag: "未纳入 · \(s.heat == "hot" ? "热写" : (s.realtime ? "实时" : "冷缓存"))",
+                                         value: String(format: "%.0f MiB", s.sizeMiB),
+                                         reason: s.reason, tint: cAmber, id: "schedTierSkip")
+                        }
+                    }
                 }
                 if !borrowedTargets.isEmpty {
                     ForEach(borrowedTargets.prefix(4)) { t in
@@ -3636,7 +3753,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("调度与缓存状态：跨卷协同（借调）来自统一分区调度器，逐项列出借入应用与借出目标及来源卷，空闲后自动归还；智能调度开关状态；缓存待加载包括待生效（等待应用退出/扩容后纳入）、未启动应用被隐藏的项、以及已纳入但应用未启动的身份，程序启动后自动加载；显存优先放置层展示当前显存卷内/回退内存盘/物理盘的纳管缓存项数与显存内占用，显存卷关闭或无 GPU 时自动全部回退，满/达上限按 LRU 淘汰回退，不阻塞程序。")
+        .help("调度与缓存状态：跨卷协同（借调）来自统一分区调度器，逐项列出借入应用与借出目标及来源卷，空闲后自动归还；智能调度开关状态；缓存待加载包括待生效（等待应用退出/扩容后纳入）、未启动应用被隐藏的项、以及已纳入但应用未启动的身份，程序启动后自动加载；显存优先放置层展示当前显存/内存盘/物理盘的纳管缓存项数与显存内占用，并用状态胶囊展示显存余量、内存盘回退预算与压力、读写学习（冷/热/实时）与自动发现项数，逐条列出纳管项与未纳入原因；显存卷关闭或无 GPU 时自动全部回退，满/达上限按 LRU 淘汰回退，不阻塞程序。")
     }
 
     private func projectsCard(_ m: Metrics) -> some View {

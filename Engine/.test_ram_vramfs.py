@@ -589,6 +589,39 @@ class VramfsTests(unittest.TestCase):
         for marker in ("单块读", "out = bytearray(total)", "out[pos_out:pos_out + take] = b\"\\0\" * take"):
             self.assertIn(marker, rd, marker)
 
+    def test_v19_discrete_gpu_only_and_hard_limit_by_device_vram(self):
+        """核显/统一内存 GPU 一律排除；硬上限按独显显存×可用比例（不再被单次 max_alloc×0.9 卡在 460 MiB）。"""
+        v = self.v
+        self.assertTrue(v.is_integrated_device("Intel Iris Pro"))
+        self.assertTrue(v.is_integrated_device("Iris Pro"))
+        self.assertTrue(v.is_integrated_device("Apple M1"))
+        self.assertTrue(v.is_integrated_device("Intel HD Graphics 5000"))
+        self.assertFalse(v.is_integrated_device("AMD Radeon R9 M370X Compute Engine"))
+        devs = [
+            {"name": "Intel Iris Pro", "global": 1536 << 20, "max_alloc": 384 << 20},
+            {"name": "AMD Radeon R9 M370X Compute Engine", "global": 2048 << 20, "max_alloc": 512 << 20},
+        ]
+        pick = v.discrete_devices(devs)
+        self.assertEqual([d["name"] for d in pick], ["AMD Radeon R9 M370X Compute Engine"])
+        self.assertEqual(v.discrete_devices([devs[0]]), [])
+        src = open(os.path.join(HERE, ".ram_vramfs.py"), encoding="utf-8").read()
+        self.assertIn("devs = discrete_devices(self.cl.gpu_devices())", src)
+        self.assertNotIn("d[\"max_alloc\"] * 0.9", src)
+        self.assertIn("VRAM_USABLE_RATIO", src)
+        real = v.discrete_devices(v.OpenCL().gpu_devices())
+        if real:
+            st = v.VramStore(max_bytes=4096 << 20)
+            try:
+                self.assertFalse(v.is_integrated_device(st.device["name"]))
+                self.assertEqual(st.device["global"], max(d["global"] for d in real))
+                expect = min(4096 << 20, int(st.device["global"] * v.VRAM_USABLE_RATIO))
+                self.assertEqual(st.hard_limit, expect)
+                self.assertEqual(st.max_bytes, expect)
+                if st.device["global"] >= (2048 << 20):
+                    self.assertGreaterEqual(st.hard_limit, 1024 << 20)  # 修复前仅 460 MiB
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -29,7 +29,7 @@ import time
 
 AUTO_MIN_MIB = 64
 AUTO_STEP_MIB = 32
-AUTO_MAX_MIB = 1024
+AUTO_MAX_MIB = 2048  # 自动配额最多到设备可用上限（由 hard_limit 裁剪；独显 2048 MiB 默认比例 50% → 上限 1024 MiB）
 AUTO_GROW_RATIO = 0.85
 AUTO_SHRINK_RATIO = 0.25
 AUTO_SHRINK_HOLD_S = 30.0

@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""显存优先的智能缓存放置层（VRAM-first tier placement）。
+"""显存优先的智能缓存放置层（VRAM-first tier placement + 智能分析/学习/平衡）。
 
-放置策略（与用户约定一致）：
-  1) 显存卷开启且挂载：可重建缓存目录优先放入 /Volumes/RAMCacheVRAM/_tier/<key>；
+放置规则（与用户约定一致）：
+  1) 显存卷开启且挂载：冷缓存/构建中间产物优先放入 /Volumes/RAMCacheVRAM/_tier/<key>；
   2) 显存卷关闭 / 无 GPU / 未挂载：回退 /Volumes/RAMcache/_vramfb/<key>（默认内存盘规则）；
-  3) 显存卷满或达到上限：按 LRU（最久未使用先出）迁回内存盘并改链；仍放不下则回退内存盘/保持物理盘；
+  3) 显存卷满或达到上限：按 LRU（最久未使用先出）迁回内存盘并改链；仍放不下则回退物理盘；
   4) 任何一步失败都不阻塞程序：确保原路径仍可用（回退物理目录），只记录状态。
+
+智能化（本文件内全部本地启发式，不联网）：
+  - 自动发现（discover）：扫描 ~/.cache、~/Library/Caches 开发缓存、常见项目根下的构建目录
+    （target/build/dist/node_modules/.cache/.next 等），排除敏感路径与正在运行的自身构建目录，结果 TTL 缓存；
+  - 文件类型分析（analyze_dir）：按扩展名分组统计字节/文件/最新 mtime，判定实时性敏感
+    （数据库、活跃日志、锁/临时文件占比）与显存适宜度 vram_fit；
+  - 读写规律学习（update_learn）：每次 enforce 采样目录大小与最新 mtime，EWMA 写速率 + 冷热计数 +
+    迟滞，持久化到 vram_tier_learn.json；热数据/实时数据不进显存，冷数据优先显存；
+  - 平衡（budgets）：显存余量 = quota - used - 8MiB；内存盘预算 = min(物理可用内存 × 15%,
+    内存盘可写余量 - 16MiB)，真实内存紧张时不再向内存盘迁入，宁肯留物理盘也不挤占真实内存；
+  - 只读热缓存等显存项监测到实时性敏感（数据库/活跃日志出现）时自动降回内存盘/物理盘。
 
 只管理「可重建缓存」类目标；登录态/凭据/数据库/文档/聊天记录永不纳管。
 仅处理三类源路径：
@@ -15,10 +26,12 @@
   - 其它软链（例如既有的内存盘纳管、应用自身软链）一律跳过，不抢占、不改写。
 """
 import argparse
-import errno
+import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -28,6 +41,19 @@ VRAM_DIR = "_tier"
 RAM_DIR = "_vramfb"
 RESERVE_MIB = 8.0
 STATUS_FRESH_SEC = 15.0
+LOG_FRESH_SEC = 120.0          # 日志文件最近修改在此窗口内视为活跃写（实时性高）
+HOT_HOLD_SEC = 180.0           # 观测到写入后维持「热」的迟滞窗口
+AUTO_COOLDOWN_SEC = 300.0      # 自动发现目录最近修改在此窗口内不迁移（可能正在构建）
+RAM_SHARE = 0.15               # 内存盘回退层最多占用物理可用内存的比例
+RAM_RESERVE_MIB = 16.0         # 内存盘保留余量
+MEM_LOW_MIB = 400.0            # 物理可用内存低于此值视为紧张
+VRAM_FIT_MIN = 0.6             # 显存适宜度下限
+REALTIME_RATIO_MAX = 0.10      # 实时性字节占比阈值
+DISCOVER_TTL = 600.0           # 自动发现缓存 TTL
+DISCOVER_MIN_MIB = 1.0         # 自动发现最小目录体积
+DISCOVER_MAX_ITEMS = 32
+LEARN_KEEP_SEC = 7 * 86400.0
+REPO_BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep + "build"
 
 SENSITIVE_TOKENS = (
     "cookie", "preference", "keychain", "login", "account", "token", "secret",
@@ -54,6 +80,55 @@ RULES = [
     ("thumbs", "索引/缩略图", ("~/Library/Caches/ramcache_thumbs", "~/Library/Caches/ramcache_index")),
 ]
 
+# 自动发现：~/.cache、~/Library/Caches 下的已知开发/工具缓存名（小写）
+DEV_CACHE_NAMES = {
+    "pip", "pnpm", "yarn", "homebrew", "ccache", "node-gyp", "electron",
+    "ms-playwright", "typescript", "cypress", "go-build", "jest", "puppeteer",
+    "deno", "bun", "esbuild", "vite", "rollup", "webpack", "parcel",
+    "parcel-cache", "turbo", "nx", "selenium", "geckodriver", "jetbrains",
+    "uv", "pip-tools", "poetry", "ruff", "mypy", "pytest", "gradle",
+    "cargo", "rustup", "golangci-lint", "pre-commit", "black", "clangd",
+    "swiftpm", "org.swift.swiftpm", "com.apple.dt.xcodebuild",
+}
+# 自动发现：项目根与构建目录名
+PROJ_ROOTS = ("WorkBuddy", "Projects", "Developer", "code", "src", "workspace")
+BUILD_DIR_NAMES = {
+    "target", "build", "dist", ".next", ".turbo", ".parcel-cache",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__",
+    ".gradle", ".dart_tool", "DerivedData", "__build__",
+}
+DISCOVER_SKIP_NAMES = {
+    ".git", ".Trash", ".DS_Store", ".TemporaryItems", ".fseventsd",
+    "Library", "Applications", "Desktop", "Documents", "Downloads",
+    "Movies", "Music", "Pictures", "Public", "Containers",
+}
+
+# 文件类型分组（按后缀，最长优先匹配）
+EXT_GROUPS = (
+    ("db", (".sqlite-wal", ".sqlite-shm", ".sqlite3", ".sqlite", ".db-wal", ".db-shm",
+            ".db", ".mdb", ".realm", ".ldb", ".sst")),
+    ("temp", (".partial", ".tmp", ".temp", ".lock", ".pid", ".sock", ".swp", ".part", ".lck")),
+    ("log", (".log", ".err", ".trace", ".old")),
+    ("archive", (".whl", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tar", ".gz", ".xz",
+                 ".zst", ".bz2", ".zip", ".crate", ".7z", ".rar", ".jar", ".war", ".egg",
+                 ".vsix", ".nupkg", ".apk", ".ipa")),
+    ("build", (".rlib", ".rmeta", ".obj", ".pyc", ".pyo", ".gcda", ".gcno", ".wasm",
+               ".class", ".pdb", ".dylib", ".dll", ".lib", ".lo", ".la", ".bc",
+               ".o", ".a", ".d", ".so", ".exe")),
+    ("state", (".json", ".plist", ".yaml", ".yml", ".toml", ".ini", ".conf",
+               ".cfg", ".properties", ".xml")),
+    ("source", (".swift", ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                ".c", ".h", ".cc", ".cpp", ".hpp", ".rs", ".go", ".java", ".kt",
+                ".m", ".mm", ".rb", ".php", ".sh", ".bash", ".zsh", ".md", ".txt", ".rst")),
+    ("media", (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+               ".mp4", ".mov", ".webm", ".mp3", ".wav", ".pdf")),
+)
+GROUP_LABELS = {
+    "build": "构建产物", "archive": "压缩包/安装包", "db": "数据库", "log": "日志",
+    "temp": "锁/临时文件", "state": "状态配置", "source": "源码/文本",
+    "media": "媒体/缩略图", "other": "其它缓存数据",
+}
+
 
 def ram_home():
     return os.environ.get("WB_RAM_HOME") or os.path.expanduser(
@@ -78,6 +153,33 @@ def state_path():
 
 def report_path():
     return os.environ.get("WB_VRAM_TIER_REPORT") or os.path.join(ram_home(), "vram_tier_status.json")
+
+
+def learn_path():
+    return os.environ.get("WB_VRAM_TIER_LEARN") or os.path.join(ram_home(), "vram_tier_learn.json")
+
+
+def discover_path():
+    return os.environ.get("WB_VRAM_TIER_DISCOVERED") or os.path.join(ram_home(), "vram_tier_discovered.json")
+
+
+def targets_path():
+    return os.environ.get("WB_VRAM_TIER_TARGETS") or os.path.join(ram_home(), "vram_tier_targets.json")
+
+
+def _env_flag(name, default):
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v not in ("0", "", "false", "False", "no")
+
+
+def _env_float(name, default):
+    try:
+        v = os.environ.get(name)
+        return float(v) if v not in (None, "") else float(default)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def log_line(msg):
@@ -155,6 +257,70 @@ def vram_free_mib():
     return max(0.0, quota - used - RESERVE_MIB)
 
 
+_MEM_CACHE = {"ts": 0.0, "val": 0.0}
+
+
+def mem_avail_mib(now=None):
+    """物理可用内存 MiB（free + inactive + speculative，与系统同口径）。"""
+    now = time.time() if now is None else now
+    override = os.environ.get("WB_VRAM_TIER_MEM_AVAIL_MIB")
+    if override not in (None, ""):
+        try:
+            return max(0.0, float(override))
+        except ValueError:
+            pass
+    if _MEM_CACHE["ts"] and now - _MEM_CACHE["ts"] < 3.0:
+        return _MEM_CACHE["val"]
+    val = 0.0
+    try:
+        if os.uname().sysname == "Darwin":
+            r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3)
+            vals = {}
+            for line in (r.stdout or "").splitlines():
+                m = re.match(r"Pages (free|inactive|speculative):\s+(\d+)", line)
+                if m:
+                    vals[m.group(1)] = int(m.group(2))
+            val = (vals.get("free", 0) + vals.get("inactive", 0) + vals.get("speculative", 0)) * 4096 / 1048576.0
+    except Exception:
+        val = 0.0
+    _MEM_CACHE["ts"] = now
+    _MEM_CACHE["val"] = val
+    return val
+
+
+def _fs_avail_mib(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * max(1, st.f_frsize) / 1048576.0
+    except OSError:
+        return 0.0
+
+
+def ram_budget_mib(now=None):
+    """内存盘回退层可用预算：min(物理可用内存×15%, 内存盘可写余量-16MiB)。"""
+    override = os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB")
+    if override not in (None, ""):
+        try:
+            return max(0.0, float(override))
+        except ValueError:
+            pass
+    if not _real_mounted(ram_mnt()):
+        return 0.0
+    share = _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE)
+    mem_budget = max(0.0, mem_avail_mib(now) * share)
+    fs_budget = max(0.0, _fs_avail_mib(ram_mnt()) - RAM_RESERVE_MIB)
+    return min(mem_budget, fs_budget)
+
+
+def ram_pressure(now=None):
+    """真实内存紧张：可用内存低于阈值，或内存盘剩余不足保留余量。"""
+    if os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB") not in (None, ""):
+        return ram_budget_mib(now) <= 0.0
+    if mem_avail_mib(now) < MEM_LOW_MIB:
+        return True
+    return _real_mounted(ram_mnt()) and _fs_avail_mib(ram_mnt()) <= RAM_RESERVE_MIB
+
+
 def is_sensitive(path):
     low = os.path.abspath(os.path.expanduser(path)).lower()
     base = os.path.basename(low)
@@ -199,18 +365,316 @@ def classify(path):
     return None, None
 
 
-def candidate_paths():
-    """规则路径 + 可选自定义目标（vram_tier_targets.json），逐实例展开。"""
-    out = []          # [(key, category, path)]
+# ---------- 文件类型分析（实时性分级） ----------
+
+def _ext_group(filename):
+    low = filename.lower()
+    for group, exts in EXT_GROUPS:
+        for e in exts:
+            if low.endswith(e):
+                return group
+    return "other"
+
+
+def vram_cap_mib():
+    """显存卷硬上限（守护探测的设备可分配上限），未知则 0。"""
+    d = _load_json(status_path(), {})
+    try:
+        return max(0.0, float(d.get("hard_limit_mib") or 0)) if isinstance(d, dict) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def analyze_dir(path, max_files=1200, now=None, build_context=False):
+    """按扩展名统计目录内容并给出显存适宜度；只读、最多采样 max_files 个文件。
+
+    build_context=True 表示目录本身是构建输出（target/build/dist/node_modules/.cache 等），
+    其中的 .js/.html/.css 等编译产物按构建产物计（仍可重建），不算源码。
+    """
+    now = time.time() if now is None else now
+    groups = {}
+    gnew = {}
+    total = 0
+    files = 0
+    newest = 0.0
+    try:
+        for dp, dns, fns in os.walk(path, followlinks=False):
+            dns[:] = [d for d in dns if d not in (".TemporaryItems", ".Trashes", ".fseventsd")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                try:
+                    if os.path.islink(fp):
+                        continue
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                sz = int(st.st_size)
+                grp = _ext_group(fn)
+                if build_context and grp == "source":
+                    grp = "build"
+                g = groups.get(grp) or [0, 0]
+                g[0] += sz
+                g[1] += 1
+                groups[grp] = g
+                gnew[grp] = max(gnew.get(grp, 0.0), st.st_mtime)
+                total += sz
+                files += 1
+                if st.st_mtime > newest:
+                    newest = st.st_mtime
+                if files >= max_files:
+                    break
+            if files >= max_files:
+                break
+        if files == 0:
+            newest = _mtime(path)
+    except OSError:
+        pass
+    gbytes = {k: v[0] for k, v in groups.items()}
+    live_log = gbytes.get("log", 0) if now - gnew.get("log", 0.0) <= LOG_FRESH_SEC else 0
+    cold_log = gbytes.get("log", 0) - live_log
+    vram_bytes = (gbytes.get("build", 0) + gbytes.get("archive", 0) + gbytes.get("media", 0)
+                  + gbytes.get("other", 0) + gbytes.get("state", 0) + cold_log)
+    realtime_bytes = gbytes.get("db", 0) + gbytes.get("temp", 0) + live_log
+    source_bytes = gbytes.get("source", 0)
+    denom = max(1, total)
+    db = gbytes.get("db", 0)
+    temp = gbytes.get("temp", 0)
+    realtime_sensitive = (
+        db > 0
+        or (temp > 0 and temp / denom > 0.10)
+        or (live_log > 0 and live_log / denom > REALTIME_RATIO_MAX)
+    )
+    vram_fit = vram_bytes / denom
+    dominant = "other"
+    if gbytes:
+        dominant = max(gbytes.items(), key=lambda kv: kv[1])[0]
+    if total <= 0:
+        dominant = "other"
+    return {
+        "total_bytes": total,
+        "files": files,
+        "sampled": files >= max_files,
+        "groups": {k: v[0] for k, v in sorted(groups.items(), key=lambda kv: -kv[1][0])},
+        "group_files": {k: v[1] for k, v in groups.items()},
+        "newest_mtime": newest,
+        "vram_bytes": vram_bytes,
+        "realtime_bytes": realtime_bytes,
+        "source_bytes": source_bytes,
+        "vram_fit": round(vram_fit, 3),
+        "realtime": bool(realtime_sensitive),
+        "realtime_ratio": round(realtime_bytes / denom, 3),
+        "dominant": dominant,
+        "dominant_label": GROUP_LABELS.get(dominant, dominant),
+        "build_context": bool(build_context),
+    }
+
+
+# ---------- 读写规律学习 ----------
+
+def _load_learn():
+    d = _load_json(learn_path(), {})
+    if not isinstance(d, dict):
+        d = {}
+    if not isinstance(d.get("items"), dict):
+        d["items"] = {}
+    return d
+
+
+def update_learn(learn, path, profile, now):
+    """采样一次目录读写活动，返回 heat（unknown/cold/hot）。EWMA 写速率单位 MiB/min。"""
+    items = learn.setdefault("items", {})
+    prev = items.get(path)
+    size = int(profile.get("total_bytes") or 0)
+    newest = float(profile.get("newest_mtime") or 0.0)
+    if isinstance(prev, dict):
+        prev_size = int(prev.get("bytes") or 0)
+        prev_newest = float(prev.get("newest") or 0.0)
+        prev_ts = float(prev.get("ts") or now)
+        dt = max(1.0, now - prev_ts)
+        growth = max(0, size - prev_size)
+        mtime_adv = newest > prev_newest + 0.05
+        ewma_prev = float(prev.get("ewma") or 0.0)
+        if growth > 0 or mtime_adv:
+            rate = (growth / 1048576.0) / (dt / 60.0)
+            if growth == 0:
+                rate = max(ewma_prev * 0.5, 0.01)
+            hot = min(99, int(prev.get("hot_streak") or 0) + 1)
+            cold = 0
+            last_write = now
+        else:
+            rate = 0.0
+            hot = 0
+            cold = min(9999, int(prev.get("cold_streak") or 0) + 1)
+            last_write = float(prev.get("last_write_ts") or 0.0)
+        ewma = 0.5 * ewma_prev + 0.5 * rate
+        samples = int(prev.get("samples") or 1) + 1
+    else:
+        # 首次观测：尚无写入变化证据，heat=unknown（首次可按冷缓存放置，下一轮起按学习结果判定）
+        rate = 0.0
+        ewma = 0.0
+        hot = 0
+        cold = 0
+        last_write = 0.0
+        samples = 1
+    if samples < 2:
+        heat = "unknown"
+    elif hot >= 1 or (last_write > 0 and now - last_write < HOT_HOLD_SEC):
+        heat = "hot"
+    else:
+        heat = "cold"
+    items[path] = {
+        "bytes": size,
+        "newest": newest,
+        "ts": now,
+        "samples": samples,
+        "hot_streak": hot,
+        "cold_streak": cold,
+        "ewma_mib_min": round(ewma, 4),
+        "last_write_ts": last_write,
+        "heat": heat,
+    }
+    return heat
+
+
+def prune_learn(learn, now):
+    items = learn.get("items")
+    if not isinstance(items, dict):
+        return
+    for p, v in list(items.items()):
+        try:
+            if now - float(v.get("ts") or 0) > LEARN_KEEP_SEC:
+                items.pop(p, None)
+        except (TypeError, ValueError, AttributeError):
+            items.pop(p, None)
+
+
+def _heat_of(learn, path):
+    it = (learn.get("items") or {}).get(path)
+    return (it or {}).get("heat") or "unknown"
+
+
+# ---------- 自动发现 ----------
+
+def _scan_home():
+    return os.path.abspath(os.environ.get("WB_VRAM_TIER_SCAN_HOME") or os.path.expanduser("~"))
+
+
+def auto_key(path):
+    h = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:8]
+    base = re.sub(r"[^a-z0-9]+", "_", os.path.basename(path).lower()).strip("_")[:16] or "dir"
+    return "auto_%s_%s" % (base, h)
+
+
+def discover(now=None, force=False):
+    """自动发现可纳入的缓存/构建目录；结果缓存到 vram_tier_discovered.json。"""
+    now = time.time() if now is None else now
+    if os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1" or not _env_flag("WB_VRAM_TIER_AUTO_DISCOVER", True):
+        return {"enabled": False, "ts": now, "found": 0, "items": [], "reason": "自动发现关闭"}
+    path = discover_path()
+    ttl = _env_float("WB_VRAM_TIER_DISCOVER_TTL", DISCOVER_TTL)
+    cached = _load_json(path, {})
+    if (not force and isinstance(cached, dict) and cached.get("enabled") is not False
+            and now - float(cached.get("ts") or 0) < ttl
+            and isinstance(cached.get("items"), list)):
+        return cached
+    home = _scan_home()
+    items = []
     seen = set()
-    if os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") != "1":
+    skipped = {"sensitive": 0, "small": 0, "own_build": 0}
+    min_bytes = int(_env_float("WB_VRAM_TIER_DISCOVER_MIN_MIB", DISCOVER_MIN_MIB) * 1048576)
+
+    def _add(p, cat):
+        ap = os.path.abspath(p)
+        if ap in seen or os.path.islink(ap) or not os.path.isdir(ap):
+            return
+        if is_sensitive(ap):
+            skipped["sensitive"] += 1
+            return
+        if ap == REPO_BUILD_ROOT or ap.startswith(REPO_BUILD_ROOT + os.sep):
+            skipped["own_build"] += 1
+            return
+        size = _dir_size(ap, limit=4 << 30)
+        if size < min_bytes:
+            skipped["small"] += 1
+            return
+        seen.add(ap)
+        items.append({"key": auto_key(ap), "category": cat, "path": ap,
+                      "size_mib": round(size / 1048576.0, 2), "auto": True})
+
+    # 1) ~/.cache 与 ~/Library/Caches 下的开发/工具缓存
+    for root in (os.path.join(home, ".cache"), os.path.join(home, "Library", "Caches")):
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(root, name)
+            if os.path.islink(p) or not os.path.isdir(p):
+                continue
+            low = name.lower()
+            if low.startswith("com.apple.") or name in DISCOVER_SKIP_NAMES:
+                continue
+            if low in DEV_CACHE_NAMES or low.endswith("-cache") or "-cache-" in low:
+                _add(p, "自动发现·工具缓存")
+
+    # 2) 项目根下的构建目录（深度 ≤4，命中即剪枝，不进入其内部继续找）
+    for rn in PROJ_ROOTS:
+        root = os.path.join(home, rn)
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        stack = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if depth > 4:
+                continue
+            try:
+                ents = sorted(os.scandir(cur), key=lambda e: e.name)
+            except OSError:
+                continue
+            for e in ents:
+                try:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                name = e.name
+                p = e.path
+                if name in DISCOVER_SKIP_NAMES or (name.startswith(".") and name not in (
+                        ".next", ".turbo", ".parcel-cache", ".pytest_cache", ".mypy_cache",
+                        ".ruff_cache", ".gradle", ".dart_tool")):
+                    continue
+                if name == "node_modules":
+                    nc = os.path.join(p, ".cache")
+                    if os.path.isdir(nc):
+                        _add(nc, "自动发现·构建缓存")
+                    continue
+                if name in BUILD_DIR_NAMES:
+                    _add(p, "自动发现·构建产物")
+                    continue  # 命中构建目录即剪枝
+                stack.append((p, depth + 1))
+    items.sort(key=lambda it: -float(it.get("size_mib") or 0))
+    if len(items) > DISCOVER_MAX_ITEMS:
+        items = items[:DISCOVER_MAX_ITEMS]
+    out = {"enabled": True, "ts": now, "found": len(items), "items": items, "skipped": skipped}
+    _atomic_write(path, out)
+    return out
+
+
+# ---------- 候选枚举 ----------
+
+def candidate_entries(refresh_discover=False):
+    """规则路径 + 自定义目标 + 自动发现，逐实例展开为 dict 列表。"""
+    out = []
+    seen = set()
+    only_custom = os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1"
+    if not only_custom:
         for key, cat, pats in RULES:
             for pat in pats:
                 p = os.path.abspath(os.path.expanduser(pat))
                 if p not in seen:
                     seen.add(p)
-                    out.append((key, cat, p))
-    cfg = _load_json(os.path.join(ram_home(), "vram_tier_targets.json"), {})
+                    out.append({"key": key, "category": cat, "path": p, "auto": False})
+    cfg = _load_json(targets_path(), {})
     if isinstance(cfg, dict):
         for item in (cfg.get("targets") or []):
             if not isinstance(item, dict):
@@ -223,8 +687,25 @@ def candidate_paths():
             if is_sensitive(p) or p in seen:
                 continue
             seen.add(p)
-            out.append((key, cat, p))
+            out.append({"key": key, "category": cat, "path": p, "auto": False})
+    if not only_custom:
+        disc = discover(force=refresh_discover)
+        for it in (disc.get("items") or []):
+            if not isinstance(it, dict):
+                continue
+            p = os.path.abspath(str(it.get("path") or ""))
+            key = str(it.get("key") or "")
+            cat = str(it.get("category") or "自动发现")
+            if not p or not key or p in seen or is_sensitive(p):
+                continue
+            seen.add(p)
+            out.append({"key": key, "category": cat, "path": p, "auto": True})
     return out
+
+
+def candidate_paths():
+    """兼容旧接口：[(key, category, path)]。"""
+    return [(e["key"], e["category"], e["path"]) for e in candidate_entries()]
 
 
 def _dir_size(path, limit=1 << 34):
@@ -398,9 +879,6 @@ def _repoint(path, target):
 def _migrate_real_to(src, tier, key):
     """首次纳管：把真实目录迁到指定层的管理根并改为软链。失败回滚物理目录。"""
     target = _target_for(key, tier)
-    if os.path.lexists(target):
-        # 目标已有旧数据（例如上次未清理）：合并保留目标旧数据，源仍迁入
-        pass
     if os.path.islink(src):
         return False, "源已是软链"
     if not os.path.isdir(src):
@@ -516,7 +994,7 @@ def _load_state():
     return d
 
 
-def _record(entries, key, path, cat, tier, target, status="ok"):
+def _record(entries, key, path, cat, tier, target, status="ok", extra=None):
     entries[key] = {
         "path": path,
         "category": cat,
@@ -527,10 +1005,67 @@ def _record(entries, key, path, cat, tier, target, status="ok"):
         "status": status,
         "updated": time.time(),
     }
+    if isinstance(extra, dict):
+        for k in ("vram_fit", "realtime", "heat", "reason", "auto", "dominant"):
+            if k in extra:
+                entries[key][k] = extra[k]
 
 
-def enforce(now=None, dry_run=False, max_items=64):
-    """执行一次显存优先放置/回退/LRU。永不抛出：任何单项失败仅记录并保证原路径可用。"""
+def _unsuit_reason(profile, heat, is_auto, now):
+    """不适合放显存的原因（实时性/非冷缓存/热写）；适合则返回 None。"""
+    fit = float(profile.get("vram_fit") or 0.0)
+    if profile.get("realtime"):
+        return "实时性高（数据库/活跃日志/临时写），不进显存"
+    if fit < VRAM_FIT_MIN:
+        return "非冷缓存占比高（源码/文本），不进显存"
+    if heat == "hot":
+        return "写活跃（热缓存），不占显存"
+    return None
+
+
+def _build_context(key, path, is_auto):
+    """目录是否属于构建输出语境（其中编译生成的 js/html/css 视为构建产物而非源码）。"""
+    if is_auto:
+        return True
+    base = os.path.basename(os.path.abspath(path).rstrip(os.sep)).lower()
+    if key in ("xcode_derived",):
+        return True
+    if base in ("target", "build", "dist", ".next", ".turbo", ".parcel-cache",
+                "__pycache__", "deriveddata", "out"):
+        return True
+    low = os.path.abspath(path).lower().replace("\\", "/")
+    return "/node_modules/.cache" in low or "/dist/" in low
+
+
+def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0):
+    """综合文件类型、读写学习、预算给出目标层与原因。返回 (tier, reason)。"""
+    why = _unsuit_reason(profile, heat, is_auto, now)
+    if why:
+        if ram_ok and ram_room >= size_mib:
+            return "ram", why + "·放内存盘"
+        return "disk", why + "（内存盘余量不足，留物理盘）"
+    if is_auto and now - float(profile.get("newest_mtime") or 0.0) < AUTO_COOLDOWN_SEC:
+        return "disk", "自动发现·近期仍有写入，等待冷却"
+    if cap_mib > 0 and size_mib > cap_mib:
+        if ram_ok and ram_room >= size_mib:
+            return "ram", "体积 %.0f MiB 超过显存卷上限 %.0f MiB→回退内存盘" % (size_mib, cap_mib)
+        return "disk", "体积 %.0f MiB 超过显存卷上限 %.0f MiB 且内存盘余量不足，保持物理盘" % (size_mib, cap_mib)
+    if vram_left >= size_mib:
+        return "vram", "冷缓存·优先显存"
+    if ram_ok and ram_room >= size_mib:
+        return "ram", "显存余量不足→回退内存盘"
+    return "disk", "显存与内存盘余量均不足，保持物理盘"
+
+
+def _kv(key, tier, reason, profile, heat, is_auto):
+    return {"vram_fit": float(profile.get("vram_fit") or 0.0),
+            "realtime": bool(profile.get("realtime")),
+            "heat": heat, "reason": reason, "auto": bool(is_auto),
+            "dominant": profile.get("dominant") or "other"}
+
+
+def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
+    """执行一次显存优先放置/回退/LRU + 学习/平衡。永不抛出：失败仅记录并保证原路径可用。"""
     now = time.time() if now is None else now
     st = _load_state()
     entries = st["entries"]
@@ -538,19 +1073,40 @@ def enforce(now=None, dry_run=False, max_items=64):
     ram_ok = _real_mounted(ram_mnt())
     actions = []
     errors = []
+    skipped = []
+    learn = _load_learn()
+
+    # 预算：显存可写余量、内存盘回退预算（物理内存 15% ∩ 内存盘余量）
+    vram_left = vram_free_mib()
+    ram_budget = ram_budget_mib(now)
+    ram_used = sum(float(e.get("bytes") or 0) for e in entries.values()
+                   if isinstance(e, dict) and e.get("tier") == "ram") / 1048576.0
+    ram_room = max(0.0, ram_budget - ram_used)
+    pressure = ram_pressure(now)
+
     cands = []
     seen_paths = set()
-    for key, cat, p in candidate_paths():
-        cands.append((key, cat, p))
-        seen_paths.add(p)
+    for ent in candidate_entries(refresh_discover=refresh_discover):
+        cands.append(ent)
+        seen_paths.add(ent["path"])
     # 已纳管但规则路径已变化的条目（例如自定义目标删除后仍有软链）也纳入维护
     for key, ent in list(entries.items()):
         p = ent.get("path") if isinstance(ent, dict) else ""
         if p and p not in seen_paths and os.path.islink(p) and _managed_root(p):
-            cands.append((key, ent.get("category") or "缓存", p))
-    managed_keys = set(entries.keys())
+            cands.append({"key": key, "category": ent.get("category") or "缓存", "path": p, "auto": False})
+
+    def note_skip(key, path, cat, size_mib, reason, profile, heat, auto):
+        if len(skipped) < 24:
+            skipped.append({"key": key, "path": path, "category": cat,
+                            "size_mib": round(size_mib, 2), "reason": reason,
+                            "vram_fit": float(profile.get("vram_fit") or 0.0),
+                            "realtime": bool(profile.get("realtime")),
+                            "heat": heat, "auto": bool(auto)})
+
     processed = 0
-    for key, cat, p in cands:
+    for ent in cands:
+        key, cat, p = ent["key"], ent["category"], ent["path"]
+        is_auto = bool(ent.get("auto"))
         if processed >= max_items:
             break
         try:
@@ -566,13 +1122,16 @@ def enforce(now=None, dry_run=False, max_items=64):
                     entries.pop(key, None)
                 continue
             processed += 1
-            ent = entries.get(key, {})
-            # 1) 显存不可用：受管显存链迁回内存盘，内存盘也不可用则恢复物理目录
+
+            # 1) 显存不可用：受管显存链迁回内存盘（受预算约束），内存盘也不可用则恢复物理目录
             if not active:
                 if is_link and mroot == "vram":
-                    if ram_ok:
+                    if ram_ok and not pressure:
                         ok, why = _shift_tier(p, key, "vram", "ram")
                         if ok:
+                            size_mib = _dir_size(p) / 1048576.0
+                            ram_used += size_mib
+                            ram_room = max(0.0, ram_room - size_mib)
                             _record(entries, key, p, cat, "ram", _target_for(key, "ram"), "fallback_ram")
                             actions.append((key, "vram->ram", why))
                         else:
@@ -596,34 +1155,69 @@ def enforce(now=None, dry_run=False, max_items=64):
                     if key in entries and entries[key].get("tier") == "vram":
                         _record(entries, key, p, cat, "disk", "", "inactive_" + active_reason)
                 continue
-            # 2) 显存可用
-            size_mib = _dir_size(p) / 1048576.0
-            free = vram_free_mib()
-            # 尚未纳管的真实目录：能进显存取显存，满则回退内存盘，再不行保持物理盘（不阻塞）
+
+            # 2) 显存可用：先做文件类型分析 + 读写学习采样
+            prof = analyze_dir(p, now=now, build_context=_build_context(key, p, is_auto))
+            if prof.get("sampled"):
+                real_bytes = _dir_size(p)
+                if real_bytes > int(prof.get("total_bytes") or 0):
+                    prof = dict(prof)
+                    prof["total_bytes"] = real_bytes
+                    prof["sampled"] = False
+            size_mib = float(prof.get("total_bytes") or 0) / 1048576.0
+            if size_mib <= 0:
+                real_size = _dir_size(p)
+                if real_size > 0:
+                    prof = dict(prof)
+                    prof["total_bytes"] = real_size
+                    size_mib = real_size / 1048576.0
+            heat = update_learn(learn, p, prof, now)
+            plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left, ram_ok, ram_room,
+                                             size_mib, vram_cap_mib())
+            meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
+
+            # 2a) 尚未纳管的真实目录
             if not is_link:
-                if size_mib <= free:
+                if plan_tier == "vram":
                     if dry_run:
                         actions.append((key, "disk->vram", "plan"))
+                        note_skip(key, p, cat, size_mib, "dry-run 计划进显存", prof, heat, is_auto)
                         continue
                     ok, why = _migrate_real_to(p, "vram", key)
                     if ok:
-                        _record(entries, key, p, cat, "vram", _target_for(key, "vram"), "placed_vram")
+                        vram_left = max(0.0, vram_left - size_mib)
+                        _record(entries, key, p, cat, "vram", _target_for(key, "vram"),
+                                "placed_vram", meta)
                         actions.append((key, "disk->vram", "ok"))
                     else:
                         errors.append((key, why))
                     continue
-                if ram_ok:
+                if plan_tier == "ram":
                     if dry_run:
                         actions.append((key, "disk->ram", "plan"))
+                        note_skip(key, p, cat, size_mib, "dry-run 计划进内存盘", prof, heat, is_auto)
                         continue
                     ok, why = _migrate_real_to(p, "ram", key)
                     if ok:
-                        _record(entries, key, p, cat, "ram", _target_for(key, "ram"), "fallback_ram_full")
+                        ram_used += size_mib
+                        ram_room = max(0.0, ram_room - size_mib)
+                        if prof.get("realtime"):
+                            status = "realtime_ram"
+                        elif heat == "hot":
+                            status = "hot_ram"
+                        else:
+                            status = "fallback_ram_full"
+                        _record(entries, key, p, cat, "ram", _target_for(key, "ram"), status, meta)
                         actions.append((key, "disk->ram", "ok"))
                     else:
                         errors.append((key, why))
+                    continue
+                # 保持物理盘：仅记录原因，不移动
+                _record(entries, key, p, cat, "disk", "", "kept_disk", meta)
+                note_skip(key, p, cat, size_mib, reason, prof, heat, is_auto)
                 continue
-            # 受管软链当前层
+
+            # 2b) 受管软链
             cur = mroot
             cur_target = ""
             try:
@@ -631,22 +1225,63 @@ def enforce(now=None, dry_run=False, max_items=64):
             except OSError:
                 pass
             if cur == "vram":
-                # 已在显存：刷新元数据，容量不足不强制迁出（已驻留数据不打断使用者）
-                _record(entries, key, p, cat, "vram", cur_target, "ok")
+                unsuit = _unsuit_reason(prof, heat, is_auto, now)
+                if unsuit:
+                    # 实时性敏感/变为热数据/非冷缓存：从显存降层（内存盘优先，否则物理盘），绝不阻塞
+                    if ram_ok and ram_room >= size_mib:
+                        if dry_run:
+                            actions.append((key, "vram->ram", "plan"))
+                            note_skip(key, p, cat, size_mib, "dry-run 计划降层内存盘", prof, heat, is_auto)
+                            continue
+                        ok, why = _shift_tier(p, key, "vram", "ram")
+                        if ok:
+                            ram_used += size_mib
+                            ram_room = max(0.0, ram_room - size_mib)
+                            stt = "realtime_ram_demoted" if prof.get("realtime") else "hot_ram_demoted"
+                            _record(entries, key, p, cat, "ram", _target_for(key, "ram"), stt, meta)
+                            actions.append((key, "vram->ram", "ok"))
+                        else:
+                            errors.append((key, why))
+                    else:
+                        if dry_run:
+                            actions.append((key, "vram->disk", "plan"))
+                            continue
+                        ok = _restore_to_physical(p, key, "vram")
+                        if ok:
+                            _record(entries, key, p, cat, "disk", "", "demoted_disk", meta)
+                            actions.append((key, "vram->disk", "ok"))
+                        else:
+                            errors.append((key, "降层恢复物理目录失败"))
+                        note_skip(key, p, cat, size_mib,
+                                  unsuit + "（内存盘余量不足，恢复物理盘）", prof, heat, is_auto)
+                    continue
+                # 已在显存且仍适宜：刷新元数据（已驻留数据不打断使用者；超限由下方 LRU 处理）
+                _record(entries, key, p, cat, "vram", cur_target, "ok", meta)
                 continue
-            # cur == "ram"：尝试升到显存
-            if size_mib <= free:
+            # cur == "ram"：冷缓存且显存有余量则升到显存；否则保持内存盘
+            if plan_tier == "vram" and not pressure:
                 if dry_run:
                     actions.append((key, "ram->vram", "plan"))
                     continue
                 ok, why = _shift_tier(p, key, "ram", "vram")
                 if ok:
-                    _record(entries, key, p, cat, "vram", _target_for(key, "vram"), "promoted_vram")
+                    vram_left = max(0.0, vram_left - size_mib)
+                    ram_used = max(0.0, ram_used - size_mib)
+                    ram_room = max(0.0, ram_budget - ram_used)
+                    _record(entries, key, p, cat, "vram", _target_for(key, "vram"), "promoted_vram", meta)
                     actions.append((key, "ram->vram", "ok"))
                 else:
                     errors.append((key, why))
             else:
-                _record(entries, key, p, cat, "ram", cur_target, "ram_vram_full")
+                if prof.get("realtime"):
+                    stt = "realtime_ram"
+                elif heat == "hot":
+                    stt = "hot_ram"
+                else:
+                    stt = "ram_vram_full"
+                _record(entries, key, p, cat, "ram", cur_target, stt, meta)
+                if plan_tier == "disk":
+                    note_skip(key, p, cat, size_mib, reason, prof, heat, is_auto)
         except Exception as e:  # 任何单项异常都不阻塞其它项与程序
             errors.append((key, repr(e)))
             try:
@@ -654,7 +1289,8 @@ def enforce(now=None, dry_run=False, max_items=64):
                     _ensure_physical(p)
             except Exception:
                 pass
-    # 3) LRU 淘汰：显存占用逼近配额时把最久未用的受管项迁回内存盘（仅在显存层内操作）
+
+    # 3) LRU 淘汰：显存占用逼近配额时把最久未用的受管项迁回内存盘（受内存盘预算约束）
     evicted = []
     if active and not dry_run:
         d = _load_json(status_path(), {})
@@ -675,11 +1311,17 @@ def enforce(now=None, dry_run=False, max_items=64):
                     break
                 ent = entries.get(k, {})
                 p = ent.get("path", "")
-                if not p or ram_ok is False:
+                if not p or not ram_ok or pressure:
                     break
                 size_mib = float(ent.get("bytes") or 0) / 1048576.0
+                if size_mib > ram_room:
+                    note_skip(k, p, ent.get("category") or "缓存", size_mib,
+                              "显存超限且内存盘预算不足，未能淘汰迁出", {}, ent.get("heat") or "", False)
+                    continue
                 ok, why = _shift_tier(p, k, "vram", "ram")
                 if ok:
+                    ram_used += size_mib
+                    ram_room = max(0.0, ram_room - size_mib)
                     _record(entries, k, p, ent.get("category") or "缓存", "ram",
                             _target_for(k, "ram"), "evicted_lru_ram")
                     evicted.append(k)
@@ -687,8 +1329,47 @@ def enforce(now=None, dry_run=False, max_items=64):
                     projected = max(0.0, projected - size_mib)
                 else:
                     errors.append((k, why))
+
+    # 学习数据落盘（dry-run 不写状态）
+    prune_learn(learn, now)
+    if not dry_run:
+        _atomic_write(learn_path(), learn)
     st["entries"] = entries
     st["updated"] = now
+
+    counts = {
+        "total": len(entries),
+        "vram": sum(1 for e in entries.values() if isinstance(e, dict) and e.get("tier") == "vram"),
+        "ram": sum(1 for e in entries.values() if isinstance(e, dict) and e.get("tier") == "ram"),
+        "disk": sum(1 for e in entries.values() if isinstance(e, dict) and e.get("tier") == "disk"),
+    }
+    tier_bytes = {"vram": 0.0, "ram": 0.0, "disk": 0.0}
+    learn_counts = {"cold": 0, "hot": 0, "unknown": 0}
+    for e in entries.values():
+        if not isinstance(e, dict):
+            continue
+        t = e.get("tier")
+        if t in tier_bytes:
+            tier_bytes[t] += float(e.get("bytes") or 0) / 1048576.0
+        h = e.get("heat")
+        if h in learn_counts:
+            learn_counts[h] += 1
+    learn_counts["realtime"] = sum(1 for e in entries.values()
+                                   if isinstance(e, dict) and e.get("realtime"))
+    disc = _load_json(discover_path(), {})
+    if not isinstance(disc, dict):
+        disc = {}
+    if os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1" or not _env_flag("WB_VRAM_TIER_AUTO_DISCOVER", True):
+        disc_info = {"enabled": False, "found": 0, "items": []}
+    else:
+        disc_items = disc.get("items") if isinstance(disc.get("items"), list) else []
+        disc_info = {
+            "enabled": True,
+            "found": len(disc_items),
+            "items": [{"key": it.get("key"), "path": it.get("path"),
+                       "size_mib": it.get("size_mib"), "category": it.get("category")}
+                      for it in disc_items[:12] if isinstance(it, dict)],
+        }
     rep = {
         "ts": now,
         "vram_active": active,
@@ -697,15 +1378,24 @@ def enforce(now=None, dry_run=False, max_items=64):
         "ram_mnt": ram_mnt(),
         "ram_ok": ram_ok,
         "vram_free_mib": round(vram_free_mib(), 1),
-        "counts": {
-            "total": len(entries),
-            "vram": sum(1 for e in entries.values() if e.get("tier") == "vram"),
-            "ram": sum(1 for e in entries.values() if e.get("tier") == "ram"),
-            "disk": sum(1 for e in entries.values() if e.get("tier") == "disk"),
+        "budgets": {
+            "vram_free_mib": round(vram_left, 1),
+            "vram_cap_mib": round(vram_cap_mib(), 1),
+            "ram_budget_mib": round(ram_budget, 1),
+            "ram_used_mib": round(ram_used, 1),
+            "ram_fs_avail_mib": round(_fs_avail_mib(ram_mnt()), 1) if ram_ok else 0.0,
+            "mem_avail_mib": round(mem_avail_mib(now), 1),
+            "ram_pressure": bool(pressure),
+            "ram_share": _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE),
         },
+        "counts": counts,
+        "bytes_mib": {k: round(v, 1) for k, v in tier_bytes.items()},
+        "learn": learn_counts,
+        "discover": disc_info,
         "entries": entries,
         "actions": actions,
         "evicted": evicted,
+        "skipped": skipped,
         "errors": errors,
         "dry_run": dry_run,
     }
@@ -741,62 +1431,101 @@ def status():
         "vram_active": active,
         "reason": reason,
         "vram_free_mib": round(vram_free_mib(), 1),
+        "budgets": rep.get("budgets", {}),
+        "learn": rep.get("learn", {}),
+        "discover": (rep.get("discover") or {}).get("found", 0),
         "entries": st.get("entries", {}),
         "counts": rep.get("counts", {}),
+        "bytes_mib": rep.get("bytes_mib", {}),
         "last_actions": rep.get("actions", []),
+        "skipped": rep.get("skipped", []),
         "last_errors": rep.get("errors", []),
     }
 
 
-def scan():
+def scan(refresh_discover=False):
     out = []
-    active, reason = vram_active()
+    now = time.time()
+    active, reason = vram_active(now)
     free = vram_free_mib()
+    cap = vram_cap_mib()
     ram_ok = _real_mounted(ram_mnt())
-    for key, cat, p in candidate_paths():
-        if not os.path.lexists(p):
-            continue
-        if is_sensitive(p):
+    ram_budget = ram_budget_mib(now)
+    ram_used = sum(float(e.get("bytes") or 0) for e in _load_state()["entries"].values()
+                   if isinstance(e, dict) and e.get("tier") == "ram") / 1048576.0
+    ram_room = max(0.0, ram_budget - ram_used)
+    pressure = ram_pressure(now)
+    learn = _load_learn()
+    for ent in candidate_entries(refresh_discover=refresh_discover):
+        key, cat, p = ent["key"], ent["category"], ent["path"]
+        if not os.path.lexists(p) or is_sensitive(p):
             continue
         is_link = os.path.islink(p)
         mroot = _managed_root(p) if is_link else None
         if is_link and not mroot:
             continue
-        size_mib = _dir_size(p) / 1048576.0
+        is_auto = bool(ent.get("auto"))
+        prof = analyze_dir(p, build_context=_build_context(key, p, is_auto))
+        if not is_link and prof.get("sampled"):
+            real_bytes = _dir_size(p)
+            if real_bytes > int(prof.get("total_bytes") or 0):
+                prof = dict(prof)
+                prof["total_bytes"] = real_bytes
+                prof["sampled"] = False
+        size_mib = float(prof.get("total_bytes") or 0) / 1048576.0
+        heat = _heat_of(learn, p)
         if is_link:
-            tier = mroot
-            dest = os.path.realpath(p)
-        elif active and size_mib <= free:
-            tier, dest = "vram", _target_for(key, "vram")
-        elif ram_ok:
-            tier, dest = "ram", _target_for(key, "ram")
+            tier, dest = mroot, os.path.realpath(p)
+            plan_tier, why = tier, "已纳管"
         else:
-            tier, dest = "disk", p
+            if active:
+                plan_tier, why = _plan_target(prof, heat, is_auto, now, free, ram_ok,
+                                              ram_room, size_mib, cap)
+            else:
+                plan_tier, why = "disk", "显存卷未挂载，按默认规则"
+            if plan_tier == "vram":
+                dest, tier = _target_for(key, "vram"), "vram"
+            elif plan_tier == "ram" and not pressure:
+                dest, tier = _target_for(key, "ram"), "ram"
+            else:
+                tier, dest = "disk", p
         out.append({"key": key, "category": cat, "path": p, "size_mib": round(size_mib, 2),
                     "tier": tier, "dest": dest, "managed": bool(mroot),
-                    "last_used": _mtime(p)})
+                    "auto": is_auto, "reason": why,
+                    "last_used": _mtime(p), "heat": heat,
+                    "vram_fit": prof.get("vram_fit"), "realtime": prof.get("realtime"),
+                    "dominant": prof.get("dominant_label")})
+    disc = _load_json(discover_path(), {})
     return {"ts": time.time(), "vram_active": active, "reason": reason,
-            "vram_free_mib": round(free, 1), "ram_ok": ram_ok, "items": out}
+            "vram_free_mib": round(free, 1), "vram_cap_mib": round(cap, 1), "ram_ok": ram_ok,
+            "ram_budget_mib": round(ram_budget, 1), "ram_pressure": bool(pressure),
+            "discover_found": (disc.get("found") if isinstance(disc, dict) else 0) or 0,
+            "items": out}
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="显存优先智能缓存放置层")
+    ap = argparse.ArgumentParser(description="显存优先智能缓存放置层（分析/学习/平衡/自动发现）")
     ap.add_argument("cmd", nargs="?", default="status",
-                    choices=("status", "scan", "enforce", "classify", "report"))
+                    choices=("status", "scan", "enforce", "classify", "report", "discover"))
     ap.add_argument("target", nargs="?", default="")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--refresh", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "classify":
         cat, key = classify(a.target)
-        print(json.dumps({"path": a.target, "category": cat, "rule": key, "sensitive": is_sensitive(a.target)},
-                         ensure_ascii=False))
+        prof = analyze_dir(a.target) if os.path.isdir(os.path.expanduser(a.target)) else {}
+        print(json.dumps({"path": a.target, "category": cat, "rule": key,
+                          "sensitive": is_sensitive(a.target), "profile": prof}, ensure_ascii=False))
         return 0
     if a.cmd == "scan":
-        print(json.dumps(scan(), ensure_ascii=False, indent=2))
+        print(json.dumps(scan(refresh_discover=a.refresh), ensure_ascii=False, indent=2))
+        return 0
+    if a.cmd == "discover":
+        print(json.dumps(discover(force=a.refresh), ensure_ascii=False, indent=2))
         return 0
     if a.cmd == "enforce":
-        rep = enforce(dry_run=a.dry_run)
+        rep = enforce(dry_run=a.dry_run, refresh_discover=a.refresh)
         if a.json:
             print(json.dumps(rep, ensure_ascii=False))
         return 0

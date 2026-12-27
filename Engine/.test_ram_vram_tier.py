@@ -43,7 +43,11 @@ class VramTierTests(unittest.TestCase):
     def tearDown(self):
         for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_TEST_MOUNT",
                   "WB_VRAM_TIER_ONLY_CUSTOM", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
-                  "WB_VRAM_TIER_REPORT"):
+                  "WB_VRAM_TIER_REPORT", "WB_VRAM_TIER_LEARN", "WB_VRAM_TIER_DISCOVERED",
+                  "WB_VRAM_TIER_TARGETS", "WB_VRAM_TIER_SCAN_HOME", "WB_VRAM_TIER_AUTO_DISCOVER",
+                  "WB_VRAM_TIER_MEM_AVAIL_MIB", "WB_VRAM_TIER_RAM_BUDGET_MIB",
+                  "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_RAM_SHARE",
+                  "WB_VRAM_TIER_DISCOVER_MIN_MIB"):
             os.environ.pop(k, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -231,6 +235,338 @@ class VramTierTests(unittest.TestCase):
         self.assertFalse(os.path.islink(src2))
         self.assertTrue(rep2["dry_run"])
         self.assertIn("dry", [a[0] for a in rep2["actions"]])
+
+    # ---------- 智能分析 / 学习 / 平衡 / 自动发现 ----------
+
+    def _files(self, dirpath, files, mtime=None):
+        os.makedirs(dirpath, exist_ok=True)
+        for name, data in files.items():
+            p = os.path.join(dirpath, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+            if mtime is not None:
+                os.utime(p, (mtime, mtime))
+        if mtime is not None:
+            os.utime(dirpath, (mtime, mtime))
+        return dirpath
+
+    def _learn(self):
+        with open(os.environ["WB_VRAM_TIER_LEARN"], encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_t11_file_type_analysis_realtime_and_vram_fit(self):
+        m = self.m
+        now = time.time()
+        b = self._files(os.path.join(self.home, "t11_build"), {
+            "a.o": b"x" * 1000, "lib.rlib": b"x" * 2000, "x.d": b"x" * 10,
+            "pk.whl": b"x" * 3000, "img.png": b"x" * 400,
+        })
+        prof = m.analyze_dir(b, now=now)
+        self.assertEqual(prof["groups"]["build"], 3010)
+        self.assertEqual(prof["groups"]["archive"], 3000)
+        self.assertEqual(prof["groups"]["media"], 400)
+        self.assertGreaterEqual(prof["vram_fit"], 0.9)
+        self.assertFalse(prof["realtime"])
+        self.assertEqual(prof["dominant"], "build")
+
+        db = self._files(os.path.join(self.home, "t11_db"), {"state.sqlite": b"x" * 4096, "b.o": b"x" * 100})
+        pdb = m.analyze_dir(db, now=now)
+        self.assertTrue(pdb["realtime"])
+        self.assertLess(pdb["vram_fit"], 0.5)
+        self.assertIsNotNone(m._unsuit_reason(pdb, "cold", False, now))
+
+        lf = self._files(os.path.join(self.home, "t11_log_fresh"), {"app.log": b"x" * 4096, "b.o": b"x" * 100}, mtime=now - 10)
+        plf = m.analyze_dir(lf, now=now)
+        self.assertTrue(plf["realtime"], "活跃日志属实时写，不进显存")
+        lc = self._files(os.path.join(self.home, "t11_log_cold"), {"app.log": b"x" * 4096, "b.o": b"x" * 100}, mtime=now - 3600)
+        plc = m.analyze_dir(lc, now=now)
+        self.assertFalse(plc["realtime"])
+        self.assertGreaterEqual(plc["vram_fit"], 0.9)
+
+        lk = self._files(os.path.join(self.home, "t11_lock"), {"db.lock": b"x" * 4096})
+        self.assertTrue(m.analyze_dir(lk, now=now)["realtime"])
+        src = self._files(os.path.join(self.home, "t11_src"), {"a.swift": b"x" * 4096, "b.o": b"x" * 100}, mtime=now - 3600)
+        psrc = m.analyze_dir(src, now=now)
+        self.assertFalse(psrc["realtime"])
+        self.assertLess(psrc["vram_fit"], 0.2)
+        self.assertIn("非冷缓存", m._unsuit_reason(psrc, "cold", False, now))
+        # 构建输出语境（dist/target）：编译生成的 js/html/css 视为构建产物而非源码
+        dist = self._files(os.path.join(self.home, "t11_dist"), {"app.js": b"x" * 4096, "index.html": b"x" * 512, "a.png": b"x" * 64}, mtime=now - 3600)
+        plain = m.analyze_dir(dist, now=now)
+        built = m.analyze_dir(dist, now=now, build_context=True)
+        self.assertLess(plain["vram_fit"], 0.5)
+        self.assertGreaterEqual(built["vram_fit"], 0.9)
+        self.assertTrue(m._build_context("build_out", "/x/proj/dist", False))
+        self.assertTrue(m._build_context("auto_x", "/x/anything", True))
+        self.assertFalse(m._build_context("custom", "/x/code/src", False))
+        # 超大目录：给出明确「超过显存卷上限」原因而不是含混的余量不足
+        big = dict(built)
+        big["total_bytes"] = 2000 << 20
+        t, why = m._plan_target(big, "cold", False, now, 56.0, True, 64.0, 2000.0, cap_mib=460.0)
+        self.assertEqual(t, "disk")
+        self.assertIn("超过显存卷上限", why)
+
+    def test_t12_learning_ewma_hot_cold_and_prune(self):
+        m = self.m
+        t0 = time.time()
+        d = self._files(os.path.join(self.home, "t12"), {"a.o": b"x" * 1024}, mtime=t0 - 10)
+        learn = {"items": {}}
+        self.assertEqual(m.update_learn(learn, d, m.analyze_dir(d, now=t0), t0), "unknown")
+        rec = learn["items"][d]
+        self.assertEqual((rec["samples"], rec["heat"], rec["ewma_mib_min"]), (1, "unknown", 0.0))
+
+        # 第二轮：新增文件且 mtime 前进 → 热
+        self._files(d, {"b.o": b"x" * 4096}, mtime=t0 + 60)
+        self.assertEqual(m.update_learn(learn, d, m.analyze_dir(d, now=t0 + 60), t0 + 60), "hot")
+        rec = learn["items"][d]
+        self.assertGreaterEqual(rec["hot_streak"], 1)
+        self.assertGreater(rec["ewma_mib_min"], 0.0)
+        self.assertEqual(rec["samples"], 2)
+
+        # 第三轮：无变化且超过迟滞窗口 → 冷
+        h = m.update_learn(learn, d, m.analyze_dir(d, now=t0 + 60 + 200), t0 + 60 + 200)
+        self.assertEqual(h, "cold")
+        rec = learn["items"][d]
+        self.assertGreaterEqual(rec["cold_streak"], 1)
+        self.assertEqual(rec["hot_streak"], 0)
+
+        # 第四轮：仅 mtime 前进（触达写）→ 重新判热，ewma 保留正值
+        os.utime(os.path.join(d, "b.o"), (t0 + 300, t0 + 300))
+        h = m.update_learn(learn, d, m.analyze_dir(d, now=t0 + 300), t0 + 300)
+        self.assertEqual(h, "hot")
+        self.assertGreater(learn["items"][d]["ewma_mib_min"], 0.0)
+
+        # 过期清理：8 天前记录被移除，新记录保留
+        learn["items"]["/tmp/stale"] = {"ts": t0 - 8 * 86400, "bytes": 1}
+        m.prune_learn(learn, t0)
+        self.assertNotIn("/tmp/stale", learn["items"])
+        self.assertIn(d, learn["items"])
+
+    def test_t13_realtime_and_source_dirs_never_go_to_vram(self):
+        m = self.m
+        db = self._files(os.path.join(self.home, "t13_db"), {"data.sqlite": b"x" * 2048, "a.o": b"x" * 1024})
+        src = self._files(os.path.join(self.home, "t13_src"), {"main.swift": b"x" * 4096, "a.o": b"x" * 100})
+        with open(os.path.join(self.state, "vram_tier_targets.json"), "w", encoding="utf-8") as f:
+            json.dump({"targets": [{"key": "db13", "path": db}, {"key": "src13", "path": src}]}, f)
+        self._status(quota=128.0, used=0.0)
+        os.environ["WB_VRAM_TIER_MEM_AVAIL_MIB"] = "4096"
+        rep = m.enforce()
+        self.assertTrue(os.path.islink(db))
+        self.assertIn("/_vramfb/db13", os.path.realpath(db))
+        ent = self._state()["entries"]["db13"]
+        self.assertEqual((ent["tier"], ent["status"], ent["realtime"]), ("ram", "realtime_ram", True))
+        self.assertTrue(os.path.isfile(os.path.join(db, "data.sqlite")))
+        # 源码占比高的目录不进显存，也不进内存盘预算以外的层
+        self.assertNotIn("/_tier/", os.path.realpath(src))
+        self.assertEqual(self._state()["entries"]["src13"]["tier"], "ram")
+        self.assertEqual(rep["errors"], [])
+        self.assertEqual(rep["counts"]["vram"], 0)
+
+    def test_t14_auto_discovery_finds_caches_and_skips_sensitive_own_small(self):
+        m = self.m
+        fake = os.path.join(self.root, "fakehome")
+        big = b"x" * (1200 * 1024)
+        pip = self._files(os.path.join(fake, ".cache", "pip"), {"http/a.whl": big})
+        nm = self._files(os.path.join(fake, "WorkBuddy", "proj", "node_modules", ".cache"), {"babel/c.json": big})
+        tgt = self._files(os.path.join(fake, "WorkBuddy", "proj", "target"), {"debug/lib.rlib": big})
+        self._files(os.path.join(fake, "WorkBuddy", "small", "target"), {"tiny.o": b"x" * 10})
+        tok = self._files(os.path.join(fake, "Library", "Caches", "token-cache"), {"a.bin": big})
+        own = self._files(os.path.join(fake, "WorkBuddy", "proj", "build"), {"app.o": big})
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_SCAN_HOME"] = fake
+        os.environ["WB_VRAM_TIER_DISCOVERED"] = os.path.join(self.state, "vram_tier_discovered.json")
+        old_root = m.REPO_BUILD_ROOT
+        m.REPO_BUILD_ROOT = own
+        try:
+            disc = m.discover(force=True)
+            paths = {it["path"] for it in disc["items"]}
+            self.assertIn(os.path.abspath(pip), paths, "~/.cache/pip 应被发现")
+            self.assertIn(os.path.abspath(nm), paths, "node_modules/.cache 应被发现")
+            self.assertIn(os.path.abspath(tgt), paths, "项目 target 应被发现")
+            self.assertNotIn(os.path.abspath(tok), paths, "敏感名 -cache 不得发现")
+            self.assertNotIn(os.path.abspath(own) + "/", paths)
+            self.assertNotIn(os.path.abspath(own), paths, "自身 build 目录不得纳入")
+            self.assertGreaterEqual(disc["skipped"]["sensitive"], 1)
+            self.assertGreaterEqual(disc["skipped"]["small"], 1)
+            self.assertGreaterEqual(disc["skipped"]["own_build"], 1)
+            for it in disc["items"]:
+                self.assertTrue(it["key"].startswith("auto_"))
+                self.assertTrue(it["auto"])
+            # TTL 缓存：不 force 时复用缓存（新增目录不会立即出现）
+            extra = self._files(os.path.join(fake, ".cache", "uv-cache"), {"d.whl": big})
+            again = m.discover()
+            self.assertNotIn(os.path.abspath(extra), {it["path"] for it in again["items"]})
+            self.assertEqual(again["items"], disc["items"])
+            # candidate_paths 自动合并自动发现项
+            entries = m.candidate_entries()
+            autos = [e for e in entries if e.get("auto")]
+            self.assertEqual(len(autos), disc["found"])
+            # 关闭自动发现后不再返回自动项且不写缓存文件
+            os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "0"
+            os.remove(os.environ["WB_VRAM_TIER_DISCOVERED"])
+            off = m.discover()
+            self.assertFalse(off["enabled"])
+            self.assertEqual(off["found"], 0)
+            self.assertFalse(any(e.get("auto") for e in m.candidate_entries()))
+            self.assertFalse(os.path.exists(os.environ["WB_VRAM_TIER_DISCOVERED"]))
+        finally:
+            m.REPO_BUILD_ROOT = old_root
+
+    def test_t15_ram_budget_zero_keeps_disk_and_reports_reason(self):
+        m = self.m
+        src = self._mkcache("t15_cache")
+        self._custom("t15", src)
+        self._status(quota=128.0, used=126.0)  # 显存余量 0，只能靠内存盘
+        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "0"
+        rep = m.enforce()
+        self.assertFalse(os.path.islink(src), "内存盘预算为 0 时不得迁入内存盘")
+        self.assertTrue(os.path.isfile(os.path.join(src, "item.bin")))
+        ent = self._state()["entries"]["t15"]
+        self.assertEqual((ent["tier"], ent["status"]), ("disk", "kept_disk"))
+        self.assertTrue(rep["budgets"]["ram_pressure"])
+        self.assertEqual(rep["budgets"]["ram_budget_mib"], 0.0)
+        self.assertEqual(rep["errors"], [])
+        sk = [s for s in rep["skipped"] if s["key"] == "t15"]
+        self.assertTrue(sk and "内存盘" in sk[0]["reason"], rep["skipped"])
+        # 放宽预算后同一条目回退内存盘
+        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
+        rep2 = m.enforce()
+        self.assertTrue(os.path.islink(src))
+        self.assertIn("/_vramfb/t15", os.path.realpath(src))
+        self.assertEqual(self._state()["entries"]["t15"]["status"], "fallback_ram_full")
+        self.assertEqual(rep2["budgets"]["ram_budget_mib"], 64.0)
+
+    def test_t16_hot_and_realtime_items_demote_from_vram(self):
+        m = self.m
+        t0 = time.time()
+        hot = self._files(os.path.join(self.home, "t16_hot"), {"a.o": b"x" * 4096}, mtime=t0 - 10)
+        rt = self._files(os.path.join(self.home, "t16_rt"), {"a.o": b"x" * 4096}, mtime=t0 - 10)
+        with open(os.path.join(self.state, "vram_tier_targets.json"), "w", encoding="utf-8") as f:
+            json.dump({"targets": [{"key": "hot16", "path": hot}, {"key": "rt16", "path": rt}]}, f)
+        self._status(quota=128.0, used=0.0)
+        os.environ["WB_VRAM_TIER_MEM_AVAIL_MIB"] = "4096"
+        m.enforce(now=t0)
+        self.assertIn("/_tier/hot16", os.path.realpath(hot))
+        self.assertIn("/_tier/rt16", os.path.realpath(rt))
+
+        # hot：目录增长且 mtime 前进 → 学习判热 → 从显存降回内存盘
+        self._files(hot, {"b.o": b"x" * 8192}, mtime=t0 + 2)
+        rep = m.enforce(now=t0 + 2)
+        self.assertIn("/_vramfb/hot16", os.path.realpath(hot))
+        ent = self._state()["entries"]["hot16"]
+        self.assertEqual((ent["tier"], ent["status"], ent["heat"]), ("ram", "hot_ram_demoted", "hot"))
+        self.assertTrue(os.path.isfile(os.path.join(hot, "b.o")))
+        self.assertIn("hot16", [a[0] for a in rep["actions"]])
+        # rt：出现 sqlite 文件 → 实时性敏感 → 从显存降回内存盘（即使此前判定冷）
+        self._files(rt, {"state.sqlite": b"x" * 8192}, mtime=t0 + 2)
+        rep2 = m.enforce(now=t0 + 3)
+        self.assertIn("/_vramfb/rt16", os.path.realpath(rt))
+        ent2 = self._state()["entries"]["rt16"]
+        self.assertEqual((ent2["tier"], ent2["status"], ent2["realtime"]), ("ram", "realtime_ram_demoted", True))
+        self.assertEqual(rep2["errors"], [])
+
+    def test_t17_report_budgets_learn_discover_schema(self):
+        m = self.m
+        src = self._files(os.path.join(self.home, "t17"), {"a.o": b"x" * (64 * 1024)})
+        self._custom("t17", src)
+        self._status(quota=128.0, used=0.0)
+        os.environ["WB_VRAM_TIER_MEM_AVAIL_MIB"] = "4096"
+        rep = m.enforce()
+        for k in ("budgets", "learn", "discover", "skipped", "bytes_mib", "counts", "entries"):
+            self.assertIn(k, rep)
+        for k in ("vram_free_mib", "ram_budget_mib", "ram_used_mib", "ram_fs_avail_mib",
+                  "mem_avail_mib", "ram_pressure", "ram_share"):
+            self.assertIn(k, rep["budgets"])
+        self.assertEqual(rep["budgets"]["mem_avail_mib"], 4096.0)
+        self.assertAlmostEqual(rep["budgets"]["ram_budget_mib"], 4096.0 * 0.15, places=1)
+        for k in ("cold", "hot", "unknown", "realtime"):
+            self.assertIn(k, rep["learn"])
+        self.assertEqual(rep["learn"]["cold"] + rep["learn"]["hot"] + rep["learn"]["unknown"],
+                         rep["counts"]["total"])
+        self.assertFalse(rep["discover"]["enabled"])
+        self.assertEqual(rep["counts"]["vram"], 1)
+        self.assertGreater(rep["bytes_mib"]["vram"], 0.0)
+        ent = rep["entries"]["t17"]
+        for k in ("vram_fit", "realtime", "heat", "reason", "dominant", "auto"):
+            self.assertIn(k, ent)
+        self.assertEqual(ent["tier"], "vram")
+        self.assertTrue(ent["auto"] is False)
+        rep_dry = m.enforce(dry_run=True)
+        self.assertTrue(rep_dry["dry_run"])
+        # 状态接口汇总
+        st = m.status()
+        for k in ("budgets", "learn", "discover", "counts", "bytes_mib", "skipped"):
+            self.assertIn(k, st)
+
+    def test_t18_discover_migration_respects_cooldown_and_budget(self):
+        """自动发现目录：近期有写入(冷却中)不迁移；冷却后按预算进显存；显存不足且内存盘预算 0 时保留物理。"""
+        m = self.m
+        now = time.time()
+        fake = os.path.join(self.root, "fakehome2")
+        target_dir = os.path.join(fake, "WorkBuddy", "proj", "target")
+        # 1) 冷却期内（最新 mtime=now-10）
+        self._files(os.path.join(target_dir, "debug"), {"a.rlib": b"x" * (64 * 1024)}, mtime=now - 10)
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_SCAN_HOME"] = fake
+        os.environ["WB_VRAM_TIER_DISCOVERED"] = os.path.join(self.state, "vram_tier_discovered.json")
+        os.environ["WB_VRAM_TIER_DISCOVER_MIN_MIB"] = "0.05"
+        self._status(quota=128.0, used=0.0)
+        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
+        # 仅让自动发现项参与：把规则目录指向不存在的临时 home 不可行，这里直接验证候选与单条决策
+        disc = m.discover(force=True)
+        self.assertEqual(disc["found"], 1, disc)
+        item = disc["items"][0]
+        prof = m.analyze_dir(item["path"], now=now)
+        why = m._plan_target(prof, "unknown", True, now, 56.0, True, 64.0, prof["total_bytes"] / 1048576.0)
+        self.assertEqual(why[0], "disk")
+        self.assertIn("冷却", why[1])
+        # 2) 冷却后（mtime 早于 300s）：冷构建产物 → 显存
+        old = now - 3600
+        for dp, dns, fns in os.walk(target_dir):
+            for fn in fns:
+                os.utime(os.path.join(dp, fn), (old, old))
+            os.utime(dp, (old, old))
+        prof2 = m.analyze_dir(target_dir, now=now)
+        t2 = m._plan_target(prof2, "cold", True, now, 56.0, True, 64.0, prof2["total_bytes"] / 1048576.0)
+        self.assertEqual(t2[0], "vram")
+        # 3) 显存余量不足 + 内存盘预算 0 → 保留物理
+        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "0"
+        t3 = m._plan_target(prof2, "cold", True, now, 0.0, True, 0.0, prof2["total_bytes"] / 1048576.0)
+        self.assertEqual(t3[0], "disk")
+        self.assertIn("余量", t3[1])
+
+    def test_t19_true_size_used_when_file_sample_truncated(self):
+        """文件数超过 1200 采样上限时必须用真实目录大小做显存上限判定（不能拿采样体积误判可放入）。"""
+        m = self.m
+        big = os.path.join(self.home, "t19_big")
+        os.makedirs(big, exist_ok=True)
+        payload = b"x" * 4096
+        for i in range(1205):
+            with open(os.path.join(big, "f%04d.o" % i), "wb") as f:
+                f.write(payload)
+        prof = m.analyze_dir(big)
+        self.assertTrue(prof["sampled"])
+        self.assertEqual(prof["files"], 1200)
+        true_mib = m._dir_size(big) / 1048576.0
+        self.assertGreater(true_mib, prof["total_bytes"] / 1048576.0)
+        # 伪造显存卷硬上限 1 MiB（真实 4.7 MiB 超限）：必须判 disk 且跳过原因用真实体积
+        self._custom("t19", big)
+        with open(os.environ["WB_VRAM_TIER_STATUS"], "w", encoding="utf-8") as f:
+            now = time.time()
+            json.dump({"daemon": True, "enabled": True, "mounted": True, "quota_mib": 128.0,
+                       "used_mib": 0.0, "hard_limit_mib": 1.0,
+                       "updated": now, "heartbeat": now}, f)
+        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "0"
+        rep = m.enforce(dry_run=True)
+        self.assertEqual(rep["entries"]["t19"]["tier"], "disk")
+        self.assertAlmostEqual(rep["entries"]["t19"]["bytes"] / 1048576.0, true_mib, places=2)
+        sk = [s for s in rep["skipped"] if s["key"] == "t19"]
+        self.assertEqual(len(sk), 1, rep["skipped"])
+        self.assertIn("超过显存卷上限", sk[0]["reason"])
+        self.assertAlmostEqual(sk[0]["size_mib"], true_mib, places=2)
 
 
 if __name__ == "__main__":
