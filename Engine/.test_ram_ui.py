@@ -1689,6 +1689,58 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         self.assertTrue(os.path.isdir(custom))
 
 
+    def test_u181_all_settings_cards_observe_reactive_state(self):
+        """u181：设置页所有卡片必须观察对应 ObservableObject；CacheState 未观察会导致改值/提示不刷新（循环定时清理等）。"""
+        cv = read(CONTENTVIEW)
+        # 1) SettingsView 必须显式观察 CacheState，并把 cache 传给显存卡片
+        sv_start = cv.index("struct SettingsView: View {")
+        sv_end = cv.index("struct SmartFolderRow: View {", sv_start)
+        sv = cv[sv_start:sv_end]
+        self.assertIn("@ObservedObject var cache: CacheState", sv)
+        self.assertNotIn("model.cache.", sv, "SettingsView 不得绕过已观察的 cache 读写 model.cache")
+        self.assertIn("VramSettingsCard(model: model, cache: cache)", sv)
+        # 2) 显存设置卡片同样观察 CacheState（冷日志归档进度/结果在 CacheState）
+        vc_start = cv.index("struct VramSettingsCard: View {")
+        vc_end = cv.index("struct VramMetricsCard: View {", vc_start)
+        vc = cv[vc_start:vc_end]
+        self.assertIn("@ObservedObject var cache: CacheState", vc)
+        self.assertNotIn("model.cache.", vc)
+        # 3) ContentView 传入同一 cache 实例
+        self.assertIn("SettingsView(\n                model: model,\n                settingsState: model.settingsState,\n                cache: model.cache,", cv)
+        # 4) 枚举全部设置卡片，逐项核对状态来源已被观察
+        for title in ("界面与显示", "开机自启", "RAM 磁盘容量", "循环定时清理",
+                      "每日智能更新", "面板与守护", "调试", "关于与署名"):
+            self.assertIn('CacheCard(title: "%s"' % title, sv, title)
+        ap_start = cv.index("struct AppearanceSettingsCard: View {")
+        ap_end = cv.index("struct VramSettingsCard: View {", ap_start)
+        ap = cv[ap_start:ap_end]
+        for prop, scope in (("@ObservedObject var settingsState: SettingsState", sv),
+                            ("@ObservedObject var cache: CacheState", sv),
+                            ("@ObservedObject var supervisor = DaemonSupervisor.shared", sv),
+                            ("@ObservedObject var appearance = AppAppearance.shared", ap),
+                            ("@ObservedObject var vram = VramAccelerator.shared", vc),
+                            ("@ObservedObject private var logTier = VramLogTier.shared", vc)):
+            self.assertIn(prop, scope, prop)
+        # 5) 后端往返：清理周期设置落盘并在 --settings 回读一致（排除后端不生效）
+        with tempfile.TemporaryDirectory(prefix="ramcm-u181-") as td:
+            sp = os.path.join(td, "settings.json")
+            with open(sp, "w", encoding="utf-8") as f:
+                json.dump({"projects": {}}, f)
+            env = dict(os.environ, WB_RAM_SETTINGS=sp, WB_RAM_HOME=td)
+            r = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--periodic-clean", "30"],
+                               env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["periodic_clean_minutes"], 30)
+            r2 = subprocess.run(["/usr/bin/python3", "-B", HELPER, "--settings"],
+                                env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(json.loads(r2.stdout)["periodic_clean_minutes"], 30)
+        # 6) 源码契约：周期定时器只在非零周期执行，且清理走智能算法
+        ad = read(APPDELEGATE)
+        self.assertIn("tickPeriodicClean()", ad)
+        self.assertIn("guard minutes > 0 else { return }", ad)
+        self.assertIn("--smart-clean", read(SRC))
+
 class TestSmartCleanAndPerfContracts(unittest.TestCase):
     """u55–u68：预计释放空间 / CleanUp 独立 / Chrome 真实分身名 / 热点算法 / 定时清理 / CPU 与 UI 解耦。"""
     def setUp(self):

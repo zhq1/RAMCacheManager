@@ -723,9 +723,14 @@ def _round_up_mib(value, step=32):
     return int((max(0.0, float(value)) + step - 1.0) // step) * step
 
 
+SMALL_PACK_TARGET_MIB = float(os.environ.get("WB_RAM_SMALL_PACK_MAX_MIB", "32"))
+BUSY_DONOR_MIN_FREE_RATIO = float(os.environ.get("WB_RAM_DONOR_MIN_FREE_RATIO", "0.20"))
+
+
 def _donor_candidates(idx, own_key, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
-                      exclude=None):
-    """创建阶段可借用的静默卷 [(key, free_mib)]：已挂载、非共享/临时、自身目标静默。"""
+                      exclude=None, include_busy=False):
+    """创建阶段可借用的卷 [(key, free_mib)]：已挂载、非共享/临时。
+    默认仅自身目标静默的卷；include_busy=True 时也返回活跃卷（由调用方按小块+余量约束使用）。"""
     excluded = set(exclude or ())
     out = []
     for k, rec in idx["volumes"].items():
@@ -753,11 +758,12 @@ def _donor_candidates(idx, own_key, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
             if os.path.exists(dest) and path_max_age(dest) < idle_sec:
                 busy = True
                 break
-        if busy:
+        if busy and not include_busy:
             continue
-        out.append((k, free))
-    out.sort(key=lambda x: (-x[1], x[0]))
-    return out
+        out.append((k, free, busy))
+    # 静默卷优先，其次余量大的；活跃卷仅用于小块合并并预留安全余量
+    out.sort(key=lambda x: (x[2], -x[1], x[0]))
+    return [(k, free) for k, free, _busy in out]
 
 
 def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
@@ -771,7 +777,10 @@ def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
     own_free = 0.0
     if own and own.get("status") == "active" and is_mounted(own.get("mount") or ""):
         own_free = max(0.0, free_mib(own["mount"]) - reserve_mib)
-    donors = [[k, float(v)] for k, v in _donor_candidates(idx, own_key, reserve_mib, idle_sec)]
+    idle_candidates = _donor_candidates(idx, own_key, reserve_mib, idle_sec)
+    all_candidates = _donor_candidates(idx, own_key, reserve_mib, idle_sec, include_busy=True)
+    idle_keys = {k for k, _ in idle_candidates}
+    donors = [[k, float(v), k not in idle_keys] for k, v in all_candidates]
     plan = {}
     for tkey, raw_sz in sorted(sizes.items(), key=lambda x: -float(x[1])):
         need = max(0.0, float(raw_sz))
@@ -780,10 +789,23 @@ def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
             plan[tkey] = own_key
             continue
         picked = None
+        # 1) 优先借用静默卷空闲区（保留 reserve）
         for d in donors:
-            if d[1] >= need + reserve_mib:
+            if not d[2] and d[1] >= need + reserve_mib:
                 picked = d
                 break
+        # 2) 小目录块允许合并进活跃卷的富余空间：须留足 reserve*2 且不低于卷容量 20%，
+        #    避免挤占运行中应用的自有卷；余量不足时由 reconcile 建紧凑自有卷归还。
+        if picked is None and need <= SMALL_PACK_TARGET_MIB:
+            for d in donors:
+                if not d[2]:
+                    continue
+                vrec = idx["volumes"].get(d[0]) or {}
+                vsize = float(vrec.get("size_mib") or 0)
+                headroom = max(reserve_mib * 2, vsize * BUSY_DONOR_MIN_FREE_RATIO)
+                if d[1] >= need + headroom:
+                    picked = d
+                    break
         if picked is not None:
             picked[1] -= need
             plan[tkey] = picked[0]

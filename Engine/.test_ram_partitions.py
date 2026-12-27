@@ -433,7 +433,12 @@ class PartitionTests(unittest.TestCase):
         self.assertIn("QQ", [x["app"] for x in r2["switched"]])
         self.assertIn("WorkBuddy", [x["app"] for x in r2["switched"]])
         self.assertEqual(os.readlink(t_qq["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
-        self.assertEqual(os.readlink(t_wb["src"]), os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches"))
+        # 小块目标可合并进已挂载卷富余空间（_borrow 透明软链）；不得悬空，内容必须可读
+        wb_link = os.readlink(t_wb["src"])
+        self.assertTrue(
+            wb_link == os.path.join(self.m.mount_path("workbuddy"), "workbuddy_caches")
+            or "_borrow/WorkBuddy/workbuddy_caches" in wb_link, wb_link)
+        self.assertEqual(self._tree(wb_link), {"a.txt": "W"})
         # 退出边沿：先运行中，再退出且新增目标，自动补齐
         apps.app_running = lambda a: True
         apps.partition_switch_tick(now=1010)
@@ -634,7 +639,12 @@ class PartitionTests(unittest.TestCase):
         safari = next(x for x in r["switched"] if x["app"] == "Safari")
         self.assertEqual(sorted(safari["targets"]), ["safari_safari", "safari_webkit"])
         for t in apps.TARGETS[:2]:
-            self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("safari"), t["key"]))
+            link = os.readlink(t["src"])
+            # 多区合并允许借调落到其它卷 _borrow（最终对程序仍是同一软链路径）
+            self.assertTrue(
+                link == os.path.join(self.m.mount_path("safari"), t["key"])
+                or ("_borrow/Safari/" + t["key"]) in link, link)
+            self.assertTrue(os.path.isdir(link), link)
 
     def test_p45_p46_reclaim_idle_and_no_oscillation(self):
         """P45/P46：空闲卷落 backing + 卸载释放真实内存；未运行不重建，运行→退出才切回。"""
@@ -1522,9 +1532,16 @@ class PartitionTests(unittest.TestCase):
         }
         idx["volumes"]["wechat"]["size_mib"] = 128
         self.m.save_index(idx)
-        # 自产月报目录内容（另一应用）
-        t = self._bulk_target("qq_caches", "QQ", 4, "OWN")
-        r = self.m.switch_app_volume("QQ", [t])
+        # donor 余量不足保留 20% 安全余量时，即使小目标也不借用，仍走自有卷创建
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: (
+            30.0 if os.path.realpath(mnt) == os.path.realpath(self.m.mount_path("wechat"))
+            else orig_free(mnt))
+        try:
+            t = self._bulk_target("qq_caches", "QQ", 4, "OWN")
+            r = self.m.switch_app_volume("QQ", [t])
+        finally:
+            self.m.free_mib = orig_free
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["borrowed"], [])
         self.assertIn("qq", self.m.load_index()["volumes"])
@@ -1619,6 +1636,44 @@ class PartitionTests(unittest.TestCase):
             self.assertIsNone(rec4)
             self.assertIn("memory pressure blocked grow", err4 or "")
             self.assertEqual(self.m.load_index()["volumes"]["demo"]["size_mib"], 64)
+        finally:
+            self.m.free_mib = orig_free
+
+
+    def test_p93_small_target_packs_into_busy_donor_headroom(self):
+        """P93：小目录块可合并进活跃卷的富余空间；大目录块仍不得占用活跃卷。"""
+        self._make_vol("wechat", 128)
+        active = self._bulk_target("wechat_media", "WeChat", 4, "HOT")
+        idx = self.m.load_index()
+        dest = os.path.join(self.m.mount_path("wechat"), "wechat_media")
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "x.bin"), "wb") as f:
+            f.write(b"ACTIVE")
+        idx["targets"]["wechat_media"] = {
+            "src": active["src"], "dest": dest, "vol_key": "wechat", "app_key": "WeChat",
+            "name": "wechat/media", "size_mib": 0.01, "borrowed_from": None, "ts": int(time.time()),
+        }
+        idx["volumes"]["wechat"]["size_mib"] = 128
+        self.m.save_index(idx)
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: (
+            90.0 if os.path.realpath(mnt) == os.path.realpath(self.m.mount_path("wechat"))
+            else orig_free(mnt))
+        try:
+            # 1) plan 层：8MiB 小块（<=32MiB）可借用活跃卷富余空间；60MiB 大块必须自有卷
+            plans = self.m.plan_creation_placement(
+                self.m.load_index(), "qq", {"qq_small": 8.0, "qq_large": 60.0})
+            self.assertEqual(plans["qq_small"], "wechat")
+            self.assertEqual(plans["qq_large"], "qq")
+            # 2) 端到端：小目标借用活跃卷（保留链与数据完整）
+            t = self._bulk_target("qq_caches", "QQ", 4, "PACK")
+            r = self.m.switch_app_volume("QQ", [t])
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["borrowed"], [{"key": "qq_caches", "donor": "wechat"}])
+            self.assertNotIn("qq", self.m.load_index()["volumes"])
+            self.assertIn("_borrow/QQ/qq_caches", os.readlink(t["src"]))
+            self.assertEqual(self._tree(os.readlink(t["src"]))["a.bin"][:4], "PACK")
+            self.assertEqual(os.path.getsize(os.path.join(os.readlink(t["src"]), "a.bin")), 4 * 1024)
         finally:
             self.m.free_mib = orig_free
 

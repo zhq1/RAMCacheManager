@@ -52,6 +52,7 @@ struct ContentView: View {
             SettingsView(
                 model: model,
                 settingsState: model.settingsState,
+                cache: model.cache,
                 showDesktopWidget: $showDesktopWidget,
                 onRestart: onRestart,
                 onOpenShared: onOpenShared
@@ -355,6 +356,7 @@ struct AppearanceSettingsCard: View {
 /// 阶段 0/1：Metal 能力探测 + 独立开关 + 显存优先 + 有界热缓存（仅本程序小型可再生热数据）。
 struct VramSettingsCard: View {
     let model: MonitorModel
+    @ObservedObject var cache: CacheState
     @ObservedObject var vram = VramAccelerator.shared
     @ObservedObject private var logTier = VramLogTier.shared
 
@@ -427,9 +429,9 @@ struct VramSettingsCard: View {
                 .accessibilityIdentifier("vramLogSummary")
                 .help("仅归档本程序管理的、30 分钟以上未改动的 .log/.old.log；LZFSE 压缩后迁入独显显存并从内存盘删除原文件，释放系统内存；上限 32 MiB，会话/凭据/数据库/活跃日志永不归档；本次开机内可一键回读，重启随显存缓存自动丢弃")
             HStack(spacing: 10) {
-                Button(model.cache.vramLogBusy ? "处理中…" : "归档冷日志到显存") {
-                    model.cache.vramLogBusy = true
-                    model.cache.vramLogMessage = "正在压缩并归档低重要性冷日志到显存…"
+                Button(cache.vramLogBusy ? "处理中…" : "归档冷日志到显存") {
+                    cache.vramLogBusy = true
+                    cache.vramLogMessage = "正在压缩并归档低重要性冷日志到显存…"
                     DispatchQueue.global(qos: .utility).async {
                         var n = 0
                         var freed = 0
@@ -440,27 +442,27 @@ struct VramSettingsCard: View {
                             freed += (res["freed_bytes"] as? Int) ?? 0
                         }
                         DispatchQueue.main.async {
-                            model.cache.vramLogBusy = false
-                            model.cache.vramLogMessage = "已归档 \(n) 个冷日志，释放系统内存 \(fmtMiB(Double(freed) / 1048576.0))"
+                            cache.vramLogBusy = false
+                            cache.vramLogMessage = "已归档 \(n) 个冷日志，释放系统内存 \(fmtMiB(Double(freed) / 1048576.0))"
                         }
                     }
                 }
                 .buttonStyle(.bordered).tint(cPurple)
-                .disabled(!vram.enabled || model.cache.vramLogBusy)
+                .disabled(!vram.enabled || cache.vramLogBusy)
                 .accessibilityIdentifier("vramLogArchive")
                 Button("从显存恢复日志") { model.restoreVramLogs() }
                     .buttonStyle(.bordered).tint(cBlue)
-                    .disabled(!vram.enabled || model.cache.vramLogBusy)
+                    .disabled(!vram.enabled || cache.vramLogBusy)
                     .accessibilityIdentifier("vramLogRestore")
             }
-            if model.cache.vramLogBusy {
+            if cache.vramLogBusy {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(model.cache.vramLogMessage).font(.caption2).foregroundColor(cPurple)
+                    Text(cache.vramLogMessage).font(.caption2).foregroundColor(cPurple)
                 }
                 .accessibilityIdentifier("vramLogProgress")
-            } else if !model.cache.vramLogMessage.isEmpty {
-                Text(model.cache.vramLogMessage)
+            } else if !cache.vramLogMessage.isEmpty {
+                Text(cache.vramLogMessage)
                     .font(.caption2).foregroundColor(cSub)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramLogMessage")
@@ -540,6 +542,7 @@ struct VramMetricsCard: View {
 struct SettingsView: View {
     let model: MonitorModel
     @ObservedObject var settingsState: SettingsState
+    @ObservedObject var cache: CacheState
     @ObservedObject var supervisor = DaemonSupervisor.shared
     @ObservedObject private var appearance = AppAppearance.shared
     @Binding var showDesktopWidget: Bool
@@ -551,11 +554,11 @@ struct SettingsView: View {
     var onOpenShared: () -> Void
 
     private var smartRamSummaryText: String {
-        let mounted = model.cache.smartFoldersRamMounted
-        let total = model.cache.smartFoldersRamTotalMib
-        let free = model.cache.smartFoldersRamFreeMib
-        let floor = model.cache.smartFoldersRamFloorMib
-        let cap = model.cache.smartFoldersRamCapMib
+        let mounted = cache.smartFoldersRamMounted
+        let total = cache.smartFoldersRamTotalMib
+        let free = cache.smartFoldersRamFreeMib
+        let floor = cache.smartFoldersRamFloorMib
+        let cap = cache.smartFoldersRamCapMib
         var t = mounted ? "内存盘 \(fmtMiB(total))（可用 \(fmtMiB(free))）" : "内存盘未挂载"
         if floor > 0 { t += " · 已申请扩容下限 \(fmtMiB(floor))" }
         if cap > 0 { t += " · 勾选后自动扩容上限 \(fmtMiB(cap))" }
@@ -575,7 +578,7 @@ struct SettingsView: View {
 
                 Group {
                     AppearanceSettingsCard()
-                    VramSettingsCard(model: model)
+                    VramSettingsCard(model: model, cache: cache)
                 }
 
                 CacheCard(title: "界面与显示", icon: "rectangle.on.rectangle.angled", tint: cBlue) {
@@ -687,7 +690,7 @@ struct SettingsView: View {
                         Text("清理周期").font(.system(size: 12.5, weight: .medium)).foregroundColor(cText)
                         Spacer()
                         Picker("", selection: Binding(
-                            get: { model.cache.periodicCleanMinutes },
+                            get: { cache.periodicCleanMinutes },
                             set: { model.setPeriodicClean($0) }
                         )) {
                             Text("关闭").tag(0)
@@ -703,17 +706,17 @@ struct SettingsView: View {
                     Text("与「智能清理」共用算法：当日写入最多的软件缓存目录优先，再按内存压力/年龄/上限决策；仅处理已开启智能清理且可删除的项目。")
                         .font(.caption2).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
-                    if model.cache.periodicCleanBusy {
+                    if cache.periodicCleanBusy {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text(model.cache.periodicCleanMessage.isEmpty ? "正在保存清理周期…" : model.cache.periodicCleanMessage)
+                            Text(cache.periodicCleanMessage.isEmpty ? "正在保存清理周期…" : cache.periodicCleanMessage)
                                 .font(.caption2).foregroundColor(cAmber)
                         }
                         .accessibilityIdentifier("periodicCleanProgress")
-                    } else if !model.cache.periodicCleanMessage.isEmpty {
-                        Text(model.cache.periodicCleanMessage)
+                    } else if !cache.periodicCleanMessage.isEmpty {
+                        Text(cache.periodicCleanMessage)
                             .font(.caption2)
-                            .foregroundColor(model.cache.periodicCleanMessage.contains("失败") ? cRed : cGreen)
+                            .foregroundColor(cache.periodicCleanMessage.contains("失败") ? cRed : cGreen)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("periodicCleanMessage")
                     }
@@ -723,22 +726,22 @@ struct SettingsView: View {
                           icon: "brain", tint: cPurple) {
                     AccentToggle(label: "每日分析真实写入（生成推荐）",
                                  isOn: Binding(
-                                    get: { model.cache.smartUpdateEnabled },
+                                    get: { cache.smartUpdateEnabled },
                                     set: { model.setSmartUpdate($0) }
                                  ),
                                  color: NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1),
-                                 disabled: model.cache.smartUpdateBusy)
+                                 disabled: cache.smartUpdateBusy)
                     .help("每日固定午夜窗口执行；若夜间关机或错过，会在用户长时间未操作且系统低负载时补做一次，每天最多自动 1 次。手动点「立即分析」随时执行并显示进度、不占配额；只生成推荐不改写设置")
                     Text("自动统计：每日 00:00–01:00 固定执行；若夜间关机或错过，会在用户长时间未操作（≥600 秒）且系统低负载时补做一次，每天最多自动 1 次避免浪费。随时可点「立即分析」手动执行（显示进度与结果，不占配额）；只生成推荐，不改写手动设置。")
                         .font(.caption2).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(model.cache.smartUpdateSummary)
+                    Text(cache.smartUpdateSummary)
                         .font(.caption2).foregroundColor(cText)
                         .fixedSize(horizontal: false, vertical: true)
-                    if model.cache.smartUpdateBusy {
+                    if cache.smartUpdateBusy {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("\(model.cache.smartUpdateBusyKind.isEmpty ? "处理中" : model.cache.smartUpdateBusyKind)进行中…请稍候")
+                            Text("\(cache.smartUpdateBusyKind.isEmpty ? "处理中" : cache.smartUpdateBusyKind)进行中…请稍候")
                                 .font(.caption2).foregroundColor(cAmber)
                         }
                         .accessibilityIdentifier("smartUpdateProgress")
@@ -750,7 +753,7 @@ struct SettingsView: View {
                     Text("智能缓写与 IO 自我保护：每个项目默认开启「智能缓写」，仅在物理盘读/写双低 IO、所属应用退出或关机时有序写回；其它程序大规模读写（读 ≥16 MiB/s 或写超阈值）期间本程序暂停回写并复用旧缓存，不叠加磁盘读取。电池安全：电量 ≤20%（临界 ≤10%），或短时间异常快速掉电（≥1%/分钟且掉幅 ≥3%，或速率达历史正常轨迹 3 倍以上）时，不等待低 IO 窗口，自动进入有序低 IO 紧急写回（单轮 1 个目标、冷却缩短至 45s、rsync 限速 4 MiB/s），优先保证数据在断电前落盘；AC 供电不触发。")
                         .font(.caption2).foregroundColor(cAmber)
                         .fixedSize(horizontal: false, vertical: true)
-                    if !model.cache.smartFolders.isEmpty {
+                    if !cache.smartFolders.isEmpty {
                         Text("内存盘容量：\(smartRamSummaryText)")
                             .font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
                             .fixedSize(horizontal: false, vertical: true)
@@ -759,13 +762,13 @@ struct SettingsView: View {
                                 .font(.system(size: 11.5, weight: .semibold)).foregroundColor(cText)
                             Spacer()
                             Text(String(format: "共 %d 个 · 当日真实盘写入 %@",
-                                        model.cache.smartFolders.count, fmtMiB(model.cache.smartFoldersTotalWriteMib)))
+                                        cache.smartFolders.count, fmtMiB(cache.smartFoldersTotalWriteMib)))
                                 .font(.system(size: 10, design: .monospaced)).foregroundColor(cSub)
                         }
                         LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(model.cache.smartFolders) { f in
+                            ForEach(cache.smartFolders) { f in
                                 SmartFolderRow(folder: f,
-                                               busy: model.cache.smartFolderBusy == f.id || model.cache.smartFolderBusy == "custom",
+                                               busy: cache.smartFolderBusy == f.id || cache.smartFolderBusy == "custom",
                                                onToggle: { on in model.setSmartFolder(f, on) },
                                                onRemoveCustom: { model.removeCustomFolder(f) },
                                                onPurposeIntel: { item in model.analyzeFolderPurpose(item.path, app: item.app) })
@@ -775,49 +778,49 @@ struct SettingsView: View {
                         Text("尚未扫描到文件夹；点击「立即分析」或切换到此页自动扫描写入热点，也可点「添加自定义目录…」手动选择。")
                             .font(.caption2).foregroundColor(cSub)
                     }
-                    if !model.cache.smartUpdateMessage.isEmpty {
-                        Text(model.cache.smartUpdateMessage)
+                    if !cache.smartUpdateMessage.isEmpty {
+                        Text(cache.smartUpdateMessage)
                             .font(.caption2)
-                            .foregroundColor(model.cache.smartUpdateMessage.contains("失败") ? cRed : cGreen)
+                            .foregroundColor(cache.smartUpdateMessage.contains("失败") ? cRed : cGreen)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Group {
-                        if model.cache.purposeBusy {
+                        if cache.purposeBusy {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
                                 Text("用途智能解析中…").font(.caption2).foregroundColor(cPurple)
                             }
                             .accessibilityIdentifier("purposeIntelProgress")
                         }
-                        if !model.cache.purposeMessage.isEmpty {
-                            Text(model.cache.purposeMessage)
+                        if !cache.purposeMessage.isEmpty {
+                            Text(cache.purposeMessage)
                                 .font(.caption2)
-                                .foregroundColor(model.cache.purposeMessage.contains("失败") ? cRed : cPurple)
+                                .foregroundColor(cache.purposeMessage.contains("失败") ? cRed : cPurple)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityIdentifier("purposeIntelMessage")
                         }
                     }
                     HStack(spacing: 10) {
-                        Button(model.cache.smartUpdateBusy ? "处理中…" : "立即分析") {
+                        Button(cache.smartUpdateBusy ? "处理中…" : "立即分析") {
                             model.runSmartUpdate()
                         }
                         .buttonStyle(.bordered).tint(cPurple)
-                        .disabled(model.cache.smartUpdateBusy)
+                        .disabled(cache.smartUpdateBusy)
                         .accessibilityIdentifier("smartUpdateRun")
                         .help("立即手动执行真实写入与热点目录分析（不受夜间窗口限制）；执行中显示进度并禁用重复点击")
                         Button("应用今日推荐…") { model.applySmartRecommendations() }
                             .buttonStyle(.bordered).tint(cGreen)
-                            .disabled(model.cache.smartUpdateBusy)
+                            .disabled(cache.smartUpdateBusy)
                             .accessibilityIdentifier("smartUpdateApply")
                             .help("按最近一次分析结果批量应用推荐（仅改动未手动设置的项）；执行中显示进度")
                         Button("添加自定义目录…") { pickCustomFolders() }
                             .buttonStyle(.bordered).tint(cBlue)
-                            .disabled(model.cache.smartUpdateBusy || !model.cache.smartFolderBusy.isEmpty)
+                            .disabled(cache.smartUpdateBusy || !cache.smartFolderBusy.isEmpty)
                             .accessibilityIdentifier("customFolderAdd")
                             .help("选择一个或多个目录（仅用户主目录内、非敏感目录）加入上方候选列表；添加后其他按钮与开关同扫描项：安全评估、悬浮说明、打开目录、勾选后点「加入缓存」才会迁移到内存盘")
                         Button("重置手动覆盖") { model.clearSmartManual() }
                             .buttonStyle(.bordered).tint(cBlue)
-                            .disabled(model.cache.smartUpdateBusy)
+                            .disabled(cache.smartUpdateBusy)
                             .accessibilityIdentifier("smartUpdateManualClear")
                             .help("清除所有手动覆盖记录，下次分析重新按真实写入决定；执行中禁用并显示状态消息")
                     }
@@ -916,7 +919,7 @@ struct SettingsView: View {
             }
             .padding(18)
         }
-        .onAppear { if model.cache.smartFolders.isEmpty { model.loadSmartFolders() } }
+        .onAppear { if cache.smartFolders.isEmpty { model.loadSmartFolders() } }
     }
 
     /// 选择自定义目录（可多选）：仅加入候选列表；勾选并点「加入缓存」后才迁移到内存盘。
