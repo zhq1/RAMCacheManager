@@ -25,6 +25,11 @@ HELPER = os.path.join(ROOT, "Engine", ".ram_ui_data.py")
 
 
 def read(path):
+    # 相对路径统一相对仓库根解析，不受测试启动 CWD 影响（CI 从仓库根运行、本地可从任意目录运行）
+    if not os.path.isabs(path):
+        cand = os.path.join(ROOT, path)
+        if os.path.exists(cand):
+            path = cand
     with open(path, encoding="utf-8") as f:
         return f.read()
 
@@ -2676,7 +2681,7 @@ class TestSubfolderControlAndStatsAudit(unittest.TestCase):
                 f.write(b"x" * 10 * 1048576)
                 f.flush()
                 os.fsync(f.fileno())
-            time.sleep(0.1)
+            time.sleep(0.5)  # 给内核完成页回写记账留时间，避免虚拟化磁盘延迟导致差分滞后
             r2 = subprocess.run(cmd + ["--tick"], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             d = json.loads(r2.stdout)

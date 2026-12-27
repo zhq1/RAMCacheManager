@@ -33,7 +33,7 @@ OFF_WRITE = 152      # ri_diskio_byteswritten (u64 index 19)
 _PREV = {}
 _LIVE_PREV = {}
 _LIVE_TS = 0.0
-MAX_PREV_TRACK = 400
+MAX_PREV_TRACK = 4096  # 进程基线保留上限：过小会在进程多的机器上丢失写入进程基线导致按应用写入漏计
 
 try:
     _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
