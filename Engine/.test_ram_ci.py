@@ -135,15 +135,8 @@ class TestRetryWorkflowCapacityOnly(unittest.TestCase):
         with open(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"), encoding="utf-8") as f:
             self.assertIn('let vol = (env["WB_RAM_VOLUME_NAME"]?.isEmpty == false) ? env["WB_RAM_VOLUME_NAME"]! : "RAMcache"',
                           f.read())
-        switch = os.path.join(ROOT, "Scripts", "RAMcache切换整理.command")
-        with open(switch, encoding="utf-8") as f:
-            src = f.read()
-        self.assertTrue(os.access(switch, os.X_OK))
-        self.assertEqual(subprocess.run(["bash", "-n", switch], capture_output=True).returncode, 0)
-        for marker in ("fuser -c", "ditto", "os.symlink", "ram_partitions.py\" shared", "sync-links", "--dry-run"):
-            self.assertIn(marker, src, marker)
-        for forbidden in ("kill -9", "SIGKILL", "pkill -9"):
-            self.assertNotIn(forbidden, src, forbidden)
+        # 一次性切卷脚本已归档移除；保留卷名/核心脚本安全约束
+        self.assertIn("RAMcache", open(os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh"), encoding="utf-8").read())
 
     def test_build_date_display_converts_utc_to_local(self):
         """CI 写 UTC 编译时间，UI 展示层必须换算为本机时区（北京时间）。"""

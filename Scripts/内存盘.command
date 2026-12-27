@@ -116,7 +116,19 @@ engine_cmd() {
 
 cmd_ext() {
   local dir="$REPO/Scripts/Chrome缓存状态扩展"
-  local ext_id="enamknomooepoooohljcenimkmgkjadc"
+  local ext_id="enamknomooepoooohljcenimkmgkjadc" variant_dir=""
+  # 统一安装脚本按「身份链接拦截器是否安装」部署两份变体；优先使用已部署目录，未部署时回退仓库源目录
+  if [ -f "$RAM_HOME/chrome_ext_variant.json" ]; then
+    variant_dir="$("$PY" -I -B - "$RAM_HOME/chrome_ext_variant.json" <<'PYEOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("install_dir", ""))
+except Exception:
+    print("")
+PYEOF
+)"
+    [ -n "$variant_dir" ] && [ -f "$variant_dir/manifest.json" ] && dir="$variant_dir"
+  fi
   [ -f "$dir/manifest.json" ] || { echo "缺少扩展目录: $dir" >&2; exit 1; }
 
   # 确保本机指标服务在运行（HTTP 127.0.0.1:18923）

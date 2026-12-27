@@ -423,6 +423,13 @@ class VramfsDaemon(object):
             return
 
         # --- enabled ---
+        # 无 GPU 回退：未检测到 OpenCL 设备时不启动服务、不挂载、不占用主机内存，按默认内存盘规则运行
+        self.probe_device()
+        if not self.device_info.get("device"):
+            st = self.base_status(desired, True, False, {}, now)
+            st["last_error"] = "未检测到支持 OpenCL 的可用 GPU：显存卷不可用（按默认内存盘规则运行）"
+            self.write_status(st, force=True)
+            return
         if self.proc is not None and self.proc.poll() is not None:
             self.log("显存服务已退出 rc=%s，准备重建" % (self.proc.returncode,))
             self.last_error = "显存服务异常退出，正在重建（缓存数据已丢失）"

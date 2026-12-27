@@ -1,22 +1,163 @@
 #!/bin/bash
-# RAMCacheManager 独立安装入口：构建主 App + 主守护 LaunchAgent + 显存卷 root 守护（一次授权）+ 注入独立状态根目录。
-set -euo pipefail
+# RAMCacheManager 统一安装入口（唯一安装脚本）：
+#   1) 构建主 App  2) 主 LaunchAgent + 托管守护清单  3) 显存卷 root 守护（仅此步需管理员授权一次）
+#   4) Chrome 扩展智能识别并安装（本机定制版 / 标准版）  5) 配置自检  6) 启动主 App
+# 用法：
+#   bash Scripts/安装.command              # 完整安装/更新
+#   bash Scripts/安装.command vram-daemon  # 仅安装/更新显存卷 root 守护（App 设置页按钮调用）
+set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
 APP="$REPO/build/Release/RAMCacheManager.app"
 U="$(id -u)"
-
-mkdir -p "$RAM_HOME"/{logs,backing,archive,social,writeback,blocks,sink} "$HOME/Library/LaunchAgents"
-printf '%s\n' "$REPO" > "$RAM_HOME/install_root"
 export WB_RAM_HOME="$RAM_HOME"
 export WB_REPO="$REPO"
 
-echo "== 1/4 构建 SwiftUI 主 App =="
-bash "$REPO/Scripts/内存盘.command" ui build
+# ---------- 显存卷 root 守护（原 安装显存卷.command 合并至此） ----------
+install_vram_daemon() {
+  local src="$REPO/LaunchAgents/local.wb.ram-vramfs.plist"
+  local dst_name="local.wb.ram-vramfs"
+  local dst="/Library/LaunchDaemons/${dst_name}.plist"
+  local probe
+  [ -f "$src" ] || { echo "缺少模板：$src" >&2; return 1; }
+  mkdir -p "$RAM_HOME/logs"
+  # 无 GPU / 无 OpenCL 设备：不安装守护，按默认内存盘规则运行（不影响其它功能）
+  probe="$(/usr/bin/python3 -I -B "$REPO/Engine/.ram_vramfs.py" --probe 2>/dev/null || echo '[]')"
+  case "$probe" in
+    ""|"[]"|"null")
+      echo "未检测到可用 GPU：跳过显存卷守护安装，按默认内存盘规则运行（显存卷不可用，不影响其它功能）。"
+      return 0 ;;
+  esac
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/wb-vramfs-plist.XXXXXX")"
+  trap 'rm -f "$tmp"' RETURN
+  sed -e "s|__REPO__|$REPO|g" -e "s|__RAM_HOME__|$RAM_HOME|g" "$src" > "$tmp"
+  plutil -lint "$tmp" >/dev/null || return 1
+  if [ "${WB_INSTALL_ALREADY_ROOT:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
+    /bin/cp "$tmp" "$dst"
+    /usr/sbin/chown root:wheel "$dst"
+    /bin/chmod 644 "$dst"
+    /bin/launchctl bootout "system/$dst_name" >/dev/null 2>&1 || true
+    /bin/sleep 1
+    /bin/launchctl bootstrap system "$dst"
+    /bin/launchctl print "system/$dst_name" >/dev/null
+  else
+    echo "安装显存卷守护（需要一次管理员授权，之后 App 内开关/调容量不再弹密码）…"
+    /usr/bin/osascript - "$tmp" "$dst" "$dst_name" <<'APPLESCRIPT'
+on run argv
+    set srcPath to item 1 of argv
+    set dstPath to item 2 of argv
+    set labelName to item 3 of argv
+    set cmd to "/bin/cp " & quoted form of srcPath & " " & quoted form of dstPath & " && /usr/sbin/chown root:wheel " & quoted form of dstPath & " && /bin/chmod 644 " & quoted form of dstPath & " && (/bin/launchctl bootout system/" & labelName & " >/dev/null 2>&1 || true) && /bin/sleep 1 && /bin/launchctl bootstrap system " & quoted form of dstPath & " && /bin/launchctl print system/" & labelName & " >/dev/null"
+    do shell script cmd with administrator privileges
+end run
+APPLESCRIPT
+  fi
+  echo "已安装：$dst（launchctl print system/$dst_name）"
+  return 0
+}
 
-echo "== 2/4 仅安装主 App LaunchAgent（全部守护由主程序统一托管） =="
-# 停用旧的独立守护条目（备份改名，不删除），避免与主程序托管重复操作同一内存盘
-# 修复：旧备份已存在时也要 bootout 并移走当前 plist，否则旧独立守护仍会在下次登录被 launchd 拉起
+if [ "${1:-}" = "vram-daemon" ]; then
+  install_vram_daemon
+  exit $?
+fi
+
+# ---------- 智能识别：Chrome 扩展两份变体 ----------
+# 本机定制版：检测到「身份链接拦截器」时使用（与本机 Chrome 多身份/内存盘启动器配套）
+# 标准版：未安装身份链接拦截器的普通 Chrome 使用（独立、无本机定制依赖）
+detect_identity_interceptor() {
+  local p
+  for p in "/Applications/身份链接拦截器.app" "$HOME/Applications/身份链接拦截器.app"; do
+    [ -d "$p" ] && { printf '%s' "$p"; return 0; }
+  done
+  return 1
+}
+
+install_chrome_extension() {
+  local src="$REPO/Scripts/Chrome缓存状态扩展"
+  local interceptor variant variant_dir loaded
+  interceptor="$(detect_identity_interceptor || true)"
+  if [ -n "$interceptor" ]; then
+    variant="custom"; variant_label="本机定制版"
+  else
+    variant="standard"; variant_label="标准版（普通 Chrome）"
+  fi
+  variant_dir="$RAM_HOME/chrome_ext/$variant/RAMcache状态扩展"
+  mkdir -p "$variant_dir"
+  /bin/cp "$src"/manifest.json "$src"/popup.html "$src"/popup.js "$src"/service_worker.js "$src"/content.js "$variant_dir"/ || return 1
+  /usr/bin/python3 -I -B - "$variant_dir/manifest.json" "$variant_label" "$interceptor" <<'PY'
+import json, sys
+p, label, inter = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+d["name"] = "RAMcache 状态（%s）" % ("本机定制版" if label.startswith("本机") else "标准版")
+d["description"] = "在标签栏最右侧工具栏图标显示内存盘已用/剩余（只读本机指标；%s）" % (
+    "配套身份链接拦截器" if inter else "普通 Chrome 标准版")
+json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+  # 同步已加载的本机扩展路径（Chrome Preferences/Secure Preferences 中登记过的旧路径），避免旧版残留
+  loaded="$(/usr/bin/python3 -I -B - "$src" <<'PY'
+import json, os, re, shutil, sys
+src = sys.argv[1]
+names = ("manifest.json", "popup.html", "popup.js", "service_worker.js", "content.js")
+base = os.path.expanduser("~/Library/Application Support/Google/Chrome")
+seen = []
+for root, dirs, files in os.walk(base):
+    if root.count(os.sep) - base.count(os.sep) > 2:
+        dirs[:] = []
+        continue
+    for fn in files:
+        if fn not in ("Preferences", "Secure Preferences"):
+            continue
+        try:
+            txt = open(os.path.join(root, fn), encoding="utf-8", errors="ignore").read()
+        except Exception:
+            continue
+        for m in re.finditer(r'[^"]*Chrome缓存状态扩展', txt):
+            p = m.group(0).strip('"')
+            if os.path.isdir(p) and p not in seen and os.path.isfile(os.path.join(p, "manifest.json")):
+                seen.append(p)
+for p in seen:
+    if os.path.realpath(p) == os.path.realpath(src):
+        continue
+    for n in names:
+        try:
+            shutil.copy2(os.path.join(src, n), os.path.join(p, n))
+        except Exception:
+            pass
+print("\n".join(seen))
+PY
+)"
+  /usr/bin/python3 -I -B - "$RAM_HOME/chrome_ext_variant.json" "$variant" "$variant_label" "$variant_dir" "$interceptor" "$loaded" <<'PY'
+import json, sys, time
+p, variant, label, d, inter, loaded = sys.argv[1:7]
+json.dump({"variant": variant, "label": label, "install_dir": d,
+           "identity_interceptor": inter, "loaded_paths": [x for x in loaded.splitlines() if x],
+           "updated": time.time()}, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+  echo "  Chrome 扩展：$variant_label"
+  echo "  - 身份链接拦截器：${interceptor:-未安装 → 使用标准版}"
+  echo "  - 部署目录：$variant_dir"
+  [ -n "$loaded" ] && echo "  - 已同步已加载扩展路径：$loaded"
+  return 0
+}
+
+mkdir -p "$RAM_HOME"/{logs,backing,archive,social,writeback,blocks,sink} "$HOME/Library/LaunchAgents"
+printf '%s\n' "$REPO" > "$RAM_HOME/install_root"
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "仅支持 macOS" >&2
+  exit 1
+fi
+
+echo "== 1/6 构建 SwiftUI 主 App =="
+bash "$REPO/Scripts/内存盘.command" ui build || exit 1
+
+echo "== 2/6 主 App LaunchAgent（全部子守护由主程序统一托管） =="
+# 清理历史遗留的独立守护与过期备份；当前独立条目移走为 .wb-superseded（保留最近一份，不累积）
+rm -f "$HOME"/Library/LaunchAgents/local.wb.*.plist.wb-superseded 2>/dev/null || true
 for old in "$HOME"/Library/LaunchAgents/local.wb.*.plist; do
   [ -f "$old" ] || continue
   name="$(basename "$old")"
@@ -37,17 +178,26 @@ if ! launchctl bootstrap "gui/$U" "$dst" 2>/dev/null; then
 fi
 echo "  local.wb.ram-monitor.plist（主程序崩溃自动拉起，手动正常退出不重启）"
 
-echo "== 3/4 安装显存卷 root 守护（仅此步需要一次管理员授权） =="
-if [ -f "$REPO/Scripts/安装显存卷.command" ]; then
-  if bash "$REPO/Scripts/安装显存卷.command"; then
-    echo "  显存卷守护已就绪：App 内开关/调容量不再弹密码"
-  else
-    echo "  警告：显存卷守护未安装（取消授权或安装失败）；其余功能不受影响，可稍后运行 Scripts/安装显存卷.command" >&2
-  fi
+echo "== 3/6 显存卷 root 守护（仅此步需一次管理员授权；无 GPU 自动跳过） =="
+if [ "${WB_INSTALL_SKIP_VRAM:-0}" = "1" ]; then
+  echo "  已按 WB_INSTALL_SKIP_VRAM=1 跳过（保留现有显存卷守护）"
+elif install_vram_daemon; then
+  echo "  显存卷守护步骤完成；App 内开关/调容量不再弹密码"
+else
+  echo "  警告：显存卷守护未安装（取消授权或安装失败）；其余功能不受影响，可稍后重跑本脚本补装" >&2
 fi
 
-echo "== 4/4 启动主 App =="
+echo "== 4/6 Chrome 扩展（智能识别：身份链接拦截器 → 本机定制版 / 未安装 → 标准版） =="
+install_chrome_extension || echo "  警告：Chrome 扩展部署失败（不影响内存盘与守护）" >&2
+
+echo "== 5/6 自检 =="
+echo "  状态目录：$RAM_HOME"
+echo "  App：$([ -d "$APP" ] && echo 就绪 || echo 缺失)"
+echo "  显存守护：$(launchctl print system/local.wb.ram-vramfs >/dev/null 2>&1 && echo 已加载 || echo 未加载/无GPU跳过)"
+echo "  显存卷开关：默认关闭（App → 设置 → 显存卷 打开即挂载，无需密码）"
+echo "  Chrome 扩展配置：$RAM_HOME/chrome_ext_variant.json"
+
+echo "== 6/6 启动主 App =="
 bash "$REPO/Scripts/内存盘.command" ui start
 
-echo "完成。独立状态目录：$RAM_HOME"
-echo "注意：若同机仍运行账户登录项目的 local.wb.* 守护，请先停用，避免两套守护同时操作同一内存盘。"
+echo "完成。全部安装步骤已合并到本脚本（显存守护、内存盘/浏览器扩展示例、主守护与统一托管）。"

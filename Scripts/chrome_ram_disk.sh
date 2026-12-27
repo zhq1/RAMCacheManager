@@ -941,11 +941,21 @@ _profile_unlink_one() {
   return $((1 - ok))
 }
 
-# 单个缓存目录 -> 内存盘软链：已有本地目录先 ditto 合并再原子替换；已是软链则跳过
+# 单个缓存目录 -> 内存盘软链：已有本地目录先 ditto 合并再原子替换；已是内存盘软链则自愈目标目录
 _link_cache_dir() {
-  local src="$1" dst="$2" bak
+  local src="$1" dst="$2" bak cur
+  if [ -L "$src" ]; then
+    # 内存盘重启/重建后软链仍在但目标目录消失（悬空链）：只补建目录，不动真实磁盘数据；
+    # Chrome 运行中也可安全执行（仅 mkdir 内存盘目标，不替换软链）。
+    cur="$(readlink "$src" 2>/dev/null || true)"
+    case "$cur" in
+      "$MNT"/*)
+        [ -d "$cur" ] || mkdir -p "$cur" 2>/dev/null || return 1
+        return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
   [ -e "$dst" ] || mkdir -p "$dst" 2>/dev/null || return 1
-  [ -L "$src" ] && return 1
   if [ -d "$src" ]; then
     /usr/bin/ditto "$src" "$dst" >/dev/null 2>&1 || true
     bak="$(dirname "$src")/.$(basename "$src").wb_disk_backup"
@@ -972,6 +982,22 @@ _link_cache_dir() {
 ensure_profile_cache_links() {
   mount | grep -q " on $MNT " || return 0
   mkdir -p "$MNT/Default/Default" 2>/dev/null || return 0
+  # 悬空软链自愈（在 Chrome 运行中判定之前）：卷重建后目标目录缺失会导致 Chrome 回退磁盘缓存
+  local heal_base heal_prof heal_src heal_tgt healed=0
+  for heal_base in "$HOME/Library/Caches/Google/Chrome" "$HOME/Library/Application Support/Google/Chrome"; do
+    [ -d "$heal_base" ] || continue
+    for heal_prof in "$heal_base"/*; do
+      [ -d "$heal_prof" ] || continue
+      for heal_src in "$heal_prof/Cache" "$heal_prof/Code Cache" "$heal_prof/GPUCache" "$heal_prof/DawnGraphiteCache" "$heal_prof/DawnWebGPUCache"; do
+        [ -L "$heal_src" ] || continue
+        heal_tgt="$(readlink "$heal_src" 2>/dev/null || true)"
+        case "$heal_tgt" in
+          "$MNT"/*) [ -d "$heal_tgt" ] || { mkdir -p "$heal_tgt" 2>/dev/null && healed=1; } ;;
+        esac
+      done
+    done
+  done
+  [ "$healed" = 1 ] && log "Chrome 缓存悬空软链已自愈（重建内存盘目标目录）"
   default_chrome_running && return 0
   mkdir -p "$MNT/ChromeProfiles" 2>/dev/null || true
   local croot="$HOME/Library/Application Support/Google/Chrome"

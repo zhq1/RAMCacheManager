@@ -1,6 +1,28 @@
 import Foundation
 import Combine
 
+/// 显存卷内顶层目录占用（按第一级目录聚合，用于展示哪些内容在占用显存）
+struct VramDirUsage: Identifiable, Equatable {
+    let name: String
+    let bytes: Double
+    let files: Int
+    var id: String { name }
+}
+
+struct VramFileUsage: Identifiable, Equatable {
+    let path: String
+    let bytes: Double
+    var id: String { path }
+}
+
+/// GPU 客户端进程（ioreg IOUserClientCreator 聚合；系统不公开按进程显存字节）
+struct GpuClientUsage: Identifiable, Equatable {
+    let pid: Int
+    let name: String
+    let clients: Int
+    var id: String { "\(pid)-\(name)" }
+}
+
 /// 显存卷（VRAM NFS）App 侧模型：
 /// - 读取后台 root 守护（local.wb.ram-vramfs）写入的 vramfs_status.json / vramfs_stats.json；
 /// - 把开关与容量写入 vramfs_desired.json（守护轮询执行，App 不再弹密码）；
@@ -40,6 +62,16 @@ final class VramVolumeModel: ObservableObject {
     @Published private(set) var fileCount: Int = 0
     @Published private(set) var serverPid: Int = 0
     @Published private(set) var lastError: String = ""
+    @Published private(set) var uptimeS: Double = 0
+    @Published private(set) var statusEnabled: Bool = false
+    @Published private(set) var statusUpdatedAt: Double = 0
+    @Published private(set) var desiredChangedAt: TimeInterval = 0
+    @Published private(set) var desiredError: String = ""
+
+    // 显存内容明细：显存卷顶层目录/文件 + GPU 调用进程
+    @Published private(set) var vramDirs: [VramDirUsage] = []
+    @Published private(set) var vramTopFiles: [VramFileUsage] = []
+    @Published private(set) var gpuClients: [GpuClientUsage] = []
 
     // 系统口径 GPU 显存（ioreg IOAccelerator）
     @Published private(set) var gpuInUseMiB: Double = 0
@@ -54,6 +86,8 @@ final class VramVolumeModel: ObservableObject {
     private var manualWork: DispatchWorkItem?
     private var lastSignature: String = ""
     private var lastGpuFetch: TimeInterval = 0
+    private var lastClientsFetch: TimeInterval = 0
+    private var lastDesiredRaw: String = ""
 
     init() {
         loadDesired()
@@ -76,26 +110,63 @@ final class VramVolumeModel: ObservableObject {
     // MARK: - Desired 读写
 
     private func loadDesired() {
-        guard let data = FileManager.default.contents(atPath: Self.desiredPath),
-              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        guard let data = FileManager.default.contents(atPath: Self.desiredPath) else { return }
+        lastDesiredRaw = String(data: data, encoding: .utf8) ?? ""
+        guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         enabled = (j["enabled"] as? Bool) ?? false
         auto = (j["auto"] as? Bool) ?? true
         manualMib = max(64, min(1024, (j["size_mib"] as? NSNumber)?.intValue ?? 256))
+        desiredChangedAt = (j["updated"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
     }
 
-    private func writeDesired() {
+    /// 外部修改 desired（或 App 内存与文件不一致）时同步，避免界面显示与守护执行状态脱节。
+    private func syncDesiredFromDisk() {
+        guard let data = FileManager.default.contents(atPath: Self.desiredPath) else { return }
+        let raw = String(data: data, encoding: .utf8) ?? ""
+        if raw == lastDesiredRaw { return }
+        lastDesiredRaw = raw
+        guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let e = (j["enabled"] as? Bool) ?? false
+        let a = (j["auto"] as? Bool) ?? true
+        let m = max(64, min(1024, (j["size_mib"] as? NSNumber)?.intValue ?? 256))
+        if e != enabled {
+            enabled = e
+            desiredChangedAt = Date().timeIntervalSince1970
+            if e { busy = installed; message = installed ? "正在启动显存卷…" : "未安装显存卷守护" }
+            else { busy = installed; message = installed ? "正在卸载并释放显存…" : "已关闭" }
+        }
+        auto = a
+        manualMib = m
+    }
+
+    @discardableResult
+    private func writeDesired() -> Bool {
         let obj: [String: Any] = ["enabled": enabled, "auto": auto, "size_mib": manualMib,
                                   "updated": Date().timeIntervalSince1970]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
-        try? FileManager.default.createDirectory(atPath: Self.stateDir, withIntermediateDirectories: true)
-        try? data.write(to: URL(fileURLWithPath: Self.desiredPath), options: .atomic)
+        do {
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+            try FileManager.default.createDirectory(atPath: Self.stateDir, withIntermediateDirectories: true)
+            try data.write(to: URL(fileURLWithPath: Self.desiredPath), options: .atomic)
+            lastDesiredRaw = String(data: data, encoding: .utf8) ?? ""
+            desiredError = ""
+            return true
+        } catch {
+            desiredError = error.localizedDescription
+            return false
+        }
     }
 
     // MARK: - 用户操作
 
     func setEnabled(_ on: Bool) {
+        let prev = enabled
         enabled = on
-        writeDesired()
+        desiredChangedAt = Date().timeIntervalSince1970
+        guard writeDesired() else {
+            enabled = prev
+            message = "写入显存卷设置失败：\(desiredError)"
+            return
+        }
         if on {
             if installed {
                 busy = true
@@ -111,8 +182,13 @@ final class VramVolumeModel: ObservableObject {
     }
 
     func setAuto(_ on: Bool) {
+        let prev = auto
         auto = on
-        writeDesired()
+        guard writeDesired() else {
+            auto = prev
+            message = "写入容量模式失败：\(desiredError)"
+            return
+        }
         message = on ? "已切换为自动调节容量（按占用学习扩缩）" : "已切换为手动容量"
     }
 
@@ -122,7 +198,7 @@ final class VramVolumeModel: ObservableObject {
         manualWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            self.writeDesired()
+            if !self.writeDesired() { self.message = "写入手动容量失败：\(self.desiredError)" }
         }
         manualWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
@@ -132,16 +208,17 @@ final class VramVolumeModel: ObservableObject {
     func installDaemon() {
         guard !installing else { return }
         let repo = DaemonSupervisor.shared.repoRoot
-        let script = repo + "/Scripts/安装显存卷.command"
+        let script = repo + "/Scripts/安装.command"
         guard FileManager.default.fileExists(atPath: script) else {
             message = "缺少安装脚本：\(script)"
             return
         }
         installing = true
         message = "正在请求管理员授权安装显存卷守护（仅一次）…"
+        func shQuote(_ v: String) -> String { "'" + v.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let apple = "on run argv\n"
             + "set p to item 1 of argv\n"
-            + "do shell script \"/usr/bin/env WB_INSTALL_ALREADY_ROOT=1 /bin/bash \" & quoted form of p with administrator privileges\n"
+            + "do shell script \"/usr/bin/env WB_INSTALL_ALREADY_ROOT=1 WB_RAM_HOME=\(shQuote(Self.stateDir)) /bin/bash \" & quoted form of p & \" vram-daemon\" with administrator privileges\n"
             + "end run"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let p = Process()
@@ -164,7 +241,11 @@ final class VramVolumeModel: ObservableObject {
             DispatchQueue.main.async {
                 self?.installing = false
                 if ok {
-                    self?.message = "显存卷守护已安装，可用开关直接启动（不再需要密码）"
+                    if outText.contains("未检测到可用 GPU") {
+                        self?.message = "本机未检测到可用 GPU：显存卷不可用，已按默认内存盘规则运行"
+                    } else {
+                        self?.message = "显存卷守护已安装，可用开关直接启动（不再需要密码）"
+                    }
                 } else {
                     let t = outText.trimmingCharacters(in: .whitespacesAndNewlines)
                     self?.message = "安装未完成：\(t.isEmpty ? "已取消或授权失败" : String(t.prefix(120)))"
@@ -186,6 +267,7 @@ final class VramVolumeModel: ObservableObject {
 
     func refresh() {
         let now = Date().timeIntervalSince1970
+        syncDesiredFromDisk()
         guard let data = FileManager.default.contents(atPath: Self.statusPath),
               let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             let sig = "no-status|\(installed)|\(enabled)"
@@ -217,6 +299,7 @@ final class VramVolumeModel: ObservableObject {
         let sWBps = Self.num(j, "write_bps")
         let sFiles = Self.intv(j, "files")
         let sPid = Self.intv(j, "server_pid")
+        let sUptime = Self.num(j, "uptime_s")
         let sDrv = (j["device"] as? String) ?? ""
         let sGpuGlob = Self.intv(j, "gpu_global_mib")
         let sKind = (j["kind"] as? String) ?? ""
@@ -226,7 +309,8 @@ final class VramVolumeModel: ObservableObject {
                    String(format: "%.3f", sAlloc), String(sReads), String(sWrites),
                    String(format: "%.0f", sRB), String(format: "%.0f", sWB),
                    String(format: "%.0f", sRBps), String(format: "%.0f", sWBps),
-                   String(sFiles), String(sPid), sMount, String(sGpuGlob)].joined(separator: "|")
+                   String(sFiles), String(sPid), sMount, String(sGpuGlob),
+                   String(Int(sUptime / 60))].joined(separator: "|")
         if sig == lastSignature { return }
         lastSignature = sig
 
@@ -249,6 +333,10 @@ final class VramVolumeModel: ObservableObject {
         fileCount = sFiles
         serverPid = sPid
         lastError = sErr
+        uptimeS = sUptime
+        statusEnabled = sEnabled
+        statusUpdatedAt = Self.num(j, "updated")
+        if !sMounted { vramDirs = []; vramTopFiles = [] }
 
         // 收敛 busy 与提示
         if busy {
@@ -261,6 +349,8 @@ final class VramVolumeModel: ObservableObject {
         }
         if enabled && !alive {
             message = "显存卷守护未运行：launchctl print system/local.wb.ram-vramfs"
+        } else if enabled && alive && !sEnabled && Date().timeIntervalSince1970 - desiredChangedAt > 5 {
+            message = "显存卷守护未响应开关：请重启守护（重新安装）或重启电脑"
         } else if enabled && !sErr.isEmpty {
             message = sErr
         } else if !enabled && !sEnabled && !sMounted && !busy && message.hasPrefix("正在") {
@@ -276,6 +366,8 @@ final class VramVolumeModel: ObservableObject {
         let now = Date().timeIntervalSince1970
         if now - lastGpuFetch < 2.0 { return }
         lastGpuFetch = now
+        let mp = mountPoint
+        let mountedNow = mounted
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
@@ -306,9 +398,68 @@ final class VramVolumeModel: ObservableObject {
                 if let f = val("\"vramFreeBytes\"=(\\d+)", in: block) { free = f / 1048576.0 }
                 break
             }
+            // 显存卷内容明细（仅挂载时扫描；卷很小，跳过隐藏文件）
+            var dirBytes: [String: (Double, Int)] = [:]
+            var fileList: [(String, Double)] = []
+            if mountedNow, let en = FileManager.default.enumerator(at: URL(fileURLWithPath: mp, isDirectory: true),
+                                                                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                                                                  options: [.skipsHiddenFiles]) {
+                var n = 0
+                for case let u as URL in en {
+                    n += 1
+                    if n > 6000 { break }
+                    guard let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                          v.isRegularFile == true else { continue }
+                    let size = Double(v.fileSize ?? 0)
+                    let rel = u.path.hasPrefix(mp) ? String(u.path.dropFirst(mp.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : u.lastPathComponent
+                    let top = rel.split(separator: "/").first.map(String.init) ?? "(root)"
+                    var e = dirBytes[top] ?? (0, 0)
+                    e.0 += size; e.1 += 1
+                    dirBytes[top] = e
+                    fileList.append((rel, size))
+                }
+            }
+            let dirs = dirBytes.map { VramDirUsage(name: $0.key, bytes: $0.value.0, files: $0.value.1) }
+                .sorted { $0.bytes > $1.bytes }
+            let topFiles = fileList.sorted { $0.1 > $1.1 }.prefix(4)
+                .map { VramFileUsage(path: $0.0, bytes: $0.1) }
+
+            // GPU 调用进程（每 6s 拉一次，避免高频读大 ioreg）
+            var clients: [GpuClientUsage]? = nil
+            let nowT = Date().timeIntervalSince1970
+            if nowT - (self?.lastClientsFetch ?? 0) >= 6.0 {
+                self?.lastClientsFetch = nowT
+                let p2 = Process()
+                p2.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
+                p2.arguments = ["-r", "-c", "IOAccelerator", "-l", "-w", "0"]
+                let pipe2 = Pipe()
+                p2.standardOutput = pipe2
+                p2.standardError = Pipe()
+                if (try? p2.run()) != nil {
+                    let d2 = pipe2.fileHandleForReading.readDataToEndOfFile()
+                    p2.waitUntilExit()
+                    let t2 = String(data: d2, encoding: .utf8) ?? ""
+                    if let re = try? NSRegularExpression(pattern: "\"IOUserClientCreator\" = \"pid (\\d+), ([^\"]+)\"") {
+                        var agg: [String: GpuClientUsage] = [:]
+                        let ns = t2 as NSString
+                        for m in re.matches(in: t2, range: NSRange(location: 0, length: ns.length)) {
+                            guard m.numberOfRanges >= 3 else { continue }
+                            let pid = Int(ns.substring(with: m.range(at: 1))) ?? 0
+                            let name = ns.substring(with: m.range(at: 2))
+                            let key = "\(pid)-\(name)"
+                            let old = agg[key]
+                            agg[key] = GpuClientUsage(pid: pid, name: name, clients: (old?.clients ?? 0) + 1)
+                        }
+                        clients = agg.values.sorted { ($0.clients, $0.name) > ($1.clients, $1.name) }
+                    }
+                }
+            }
             DispatchQueue.main.async {
                 self?.gpuInUseMiB = used
                 self?.gpuFreeMiB = free
+                self?.vramDirs = mountedNow ? dirs : []
+                self?.vramTopFiles = mountedNow ? Array(topFiles) : []
+                if let c = clients { self?.gpuClients = c }
             }
         }
     }
@@ -334,21 +485,48 @@ final class VramVolumeModel: ObservableObject {
     var stateSummary: String {
         if !installed { return "守护未安装" }
         if !daemonAlive { return "守护未运行" }
-        if !enabled { return "未开启" }
-        if mounted { return "已挂载" }
-        return busy ? "启动中…" : "未挂载"
+        if enabled {
+            if mounted && statusEnabled { return "已挂载" }
+            let waited = Date().timeIntervalSince1970 - desiredChangedAt
+            if waited < 4 { return "启动中…" }
+            if !statusEnabled { return "守护未响应" }
+            return "启动中…"
+        }
+        if statusEnabled || mounted { return "正在关闭…" }
+        return "未开启"
     }
 
     var usageSummary: String {
-        guard enabled && installed else { return "显存卷未开启" }
+        guard enabled && (installed || mounted) else { return "显存卷未开启" }
         let q = quotaMiB > 0 ? "\(quotaMiB) MiB" : "—"
-        return String(format: "已用 %.1f MiB / 配额 %@ / 已分配显存 %.1f MiB", usedMiB, q, allocatedMiB)
+        return String(format: "已用 %.1f MiB / 配额 %@ / 已分配显存 %.1f MiB / 文件 %d 个", usedMiB, q, allocatedMiB, fileCount)
+    }
+
+    var uptimeText: String {
+        let s = Int(max(0, uptimeS))
+        if s < 60 { return "\(s) 秒" }
+        if s < 3600 { return "\(s / 60) 分 \(s % 60) 秒" }
+        return "\(s / 3600) 时 \((s % 3600) / 60) 分"
     }
 
     var gpuSummary: String {
-        let total = gpuGlobalMiB > 0 ? gpuGlobalMiB : Int((gpuInUseMiB + gpuFreeMiB).rounded())
+        let sysTotal = Int((gpuInUseMiB + gpuFreeMiB).rounded())
+        let total = sysTotal > 0 ? sysTotal : gpuGlobalMiB
         if total <= 0 { return "显卡显存读取中…" }
-        return String(format: "显卡显存：已用 %.1f MiB / 空闲 %.1f MiB / 总量约 %d MiB（ioreg 系统口径）",
-                      gpuInUseMiB, gpuFreeMiB, total)
+        let devTag = (gpuGlobalMiB > 0 && sysTotal > 0) ? "（系统可见 \(sysTotal) MiB · 设备标记 \(gpuGlobalMiB) MiB）" : ""
+        return String(format: "显卡显存：已用 %.1f MiB / 空闲 %.1f MiB / 合计 %d MiB%@（ioreg 系统口径）",
+                      gpuInUseMiB, gpuFreeMiB, total, devTag)
+    }
+
+    var gpuClientSummary: String {
+        if gpuClients.isEmpty { return "GPU 调用进程：读取中…" }
+        return "GPU 调用进程（ioreg 客户端数 × 进程，共 \(gpuClients.reduce(0) { $0 + $1.clients }) 个客户端；macOS 不公开按进程显存字节）"
+    }
+
+    var vramContentSummary: String {
+        if !mounted { return "显存卷未挂载：暂无内容" }
+        let total = vramDirs.reduce(0.0) { $0 + $1.bytes }
+        if vramDirs.isEmpty { return "显存卷内暂无文件（已分配 \(String(format: "%.1f", allocatedMiB)) MiB）" }
+        return String(format: "显存卷内占用 %.1f MiB（%d 个文件，按顶层目录）", total / 1048576.0, vramDirs.reduce(0) { $0 + $1.files })
     }
 }

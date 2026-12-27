@@ -567,6 +567,12 @@ struct VramVolumeSettingsCard: View {
                     .disabled(vol.installing)
                     .accessibilityIdentifier("vramVolInstall")
                     .help("把 local.wb.ram-vramfs LaunchDaemon 安装到 /Library/LaunchDaemons 并启动；之后无需再输入密码")
+            } else if !vol.installing {
+                Button("更新显存卷守护（升级/修复时使用，需一次授权）") { vol.installDaemon() }
+                    .buttonStyle(.plain)
+                    .font(.caption2).foregroundColor(cSub)
+                    .accessibilityIdentifier("vramVolReinstall")
+                    .help("仅更新守护程序本身时需要：会请求一次管理员授权并重启守护；日常开关、自动/手动容量调节不再输入密码。")
             }
 
             AccentToggle(label: "自动调节容量（推荐）", isOn: Binding(
@@ -577,8 +583,15 @@ struct VramVolumeSettingsCard: View {
             .accessibilityIdentifier("vramVolAuto")
             .help("默认开启：后台按显存卷实际占用峰值学习 p90，持续高占用自动扩大配额、低占用 30 秒后自动缩回，文件系统热更新不卸载；关掉后使用手动档位。")
 
-            if vol.auto {
-                Text("当前配额：\(vol.quotaMiB > 0 ? "\(vol.quotaMiB) MiB" : "待启动后学习")\(vol.hardLimitMiB > 0 ? "（设备上限 \(vol.hardLimitMiB) MiB）" : "")（按占用与峰值自动扩缩）")
+            if !vol.enabled {
+                Text(vol.installed
+                     ? "显存卷未开启：打开上方「启用显存卷」后由后台守护自动挂载（约 1–4 秒）；默认不影响内存盘与系统规则。"
+                     : "显存卷默认关闭且未安装守护：未安装/未开启时全部按默认内存盘规则运行。")
+                    .font(.caption).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolOffHint")
+            } else if vol.auto {
+                Text("当前配额：\(vol.quotaMiB > 0 ? "\(vol.quotaMiB) MiB" : "启动后按占用自动学习")\(vol.hardLimitMiB > 0 ? "（设备上限 \(vol.hardLimitMiB) MiB）" : "")（按实际占用 ≥85% 扩容、<25% 持续 30 秒缩容；热更新不卸载）")
                     .font(.caption).foregroundColor(cText)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramVolAutoQuota")
@@ -644,7 +657,7 @@ struct VramVolumeMetricsCard: View {
     @ObservedObject var vol = VramVolumeModel.shared
 
     private var ratio: Double {
-        guard vol.quotaMiB > 0 else { return 0 }
+        guard vol.enabled, vol.quotaMiB > 0 else { return 0 }
         return max(0, min(1, vol.usedMiB / Double(vol.quotaMiB)))
     }
 
@@ -665,7 +678,7 @@ struct VramVolumeMetricsCard: View {
                 HStack(spacing: 4) {
                     Text("显存卷占用").font(.system(size: 9.5, weight: .semibold)).foregroundColor(cSub)
                     Spacer(minLength: 4)
-                    Text(vol.quotaMiB > 0
+                    Text(vol.enabled && vol.quotaMiB > 0
                          ? String(format: "已用 %.1f MiB / 配额 %d MiB（已分配 %.1f MiB）", vol.usedMiB, vol.quotaMiB, vol.allocatedMiB)
                          : "未开启")
                         .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cText)
@@ -687,6 +700,46 @@ struct VramVolumeMetricsCard: View {
                     .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramVolGpuMetric")
+                if vol.enabled {
+                    Text("本次挂载：读 \(vol.reads) 次 · 写 \(vol.writes) 次 · 文件 \(vol.fileCount) 个 · 已运行 \(vol.uptimeText)")
+                        .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("vramVolCounters")
+                }
+                Group {
+                    Text(vol.gpuClientSummary)
+                        .font(.system(size: 9.5, weight: .semibold)).foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                        .accessibilityIdentifier("vramVolGpuClientsTitle")
+                    if !vol.gpuClients.isEmpty {
+                        ForEach(Array(vol.gpuClients.prefix(6))) { c in
+                            HStack(spacing: 6) {
+                                Text(c.name).font(.system(size: 10, weight: .medium)).foregroundColor(cText).lineLimit(1)
+                                Text("pid \(c.pid)").font(.system(size: 9, design: .monospaced)).foregroundColor(cSub)
+                                Spacer(minLength: 4)
+                                Text("×\(c.clients) 客户端").font(.system(size: 9.5, design: .monospaced)).foregroundColor(cPurple)
+                            }
+                            .accessibilityIdentifier("vramVolGpuClientRow")
+                        }
+                    }
+                    Text(vol.vramContentSummary)
+                        .font(.system(size: 9.5, weight: .semibold)).foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                        .accessibilityIdentifier("vramVolContentTitle")
+                    if vol.mounted && !vol.vramDirs.isEmpty {
+                        ForEach(Array(vol.vramDirs.prefix(5))) { d in
+                            HStack(spacing: 6) {
+                                Text(d.name).font(.system(size: 10, design: .monospaced)).foregroundColor(cText).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(String(format: "%.1f MiB · %d 文件", d.bytes / 1048576.0, d.files))
+                                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                            }
+                            .accessibilityIdentifier("vramVolContentRow")
+                        }
+                    }
+                }
                 if !vol.lastError.isEmpty {
                     Text(vol.lastError)
                         .font(.caption2).foregroundColor(cRed)
@@ -699,7 +752,7 @@ struct VramVolumeMetricsCard: View {
                 }
             }
         }
-        .help("显存卷（VRAM NFS）：显存占用=按 1 MiB 块实际分配在 GPU 的容量；已用/配额/已分配均实时刷新；读写为服务端统计的累计字节与每秒速率；显卡显存来自 ioreg 系统口径。显存易失，仅用于可重建缓存；关闭即卸载并归还显存。")
+        .help("显存卷（VRAM NFS）：显存占用=按 1 MiB 块实际分配在 GPU 的容量；已用/配额/已分配均实时刷新；读写为服务端统计的累计字节与每秒速率；显卡显存来自 ioreg 系统口径；GPU 调用进程来自 ioreg IOUserClientCreator（客户端数，非按进程显存字节）；卷内占用按顶层目录聚合。显存易失，仅用于可重建缓存；关闭即卸载并归还显存。未安装/未开启/无 GPU 时不产生任何显存分配，按默认规则运行。")
     }
 }
 

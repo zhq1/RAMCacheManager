@@ -378,8 +378,8 @@ class RamHudTest(unittest.TestCase):
         self.assertIn("缓存上限", popup)
         manifest = json.loads(read("Scripts/Chrome缓存状态扩展/manifest.json"))
         sw = read("Scripts/Chrome缓存状态扩展/service_worker.js")
-        self.assertEqual(manifest["version"], "1.3.1")
-        self.assertIn("const VERSION = '1.3.1'", sw)
+        self.assertEqual(manifest["version"], "1.3.2")
+        self.assertIn("const VERSION = '1.3.2'", sw)
 
 
     def test_extension_connection_resilience_and_manifest_version(self):

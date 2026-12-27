@@ -6604,10 +6604,16 @@ print("SHARED_METRICS_DEDUP_OK")
         self.assertEqual(card.count('Text("↓ \\(fmtRate(rw))")'), 1)
         self.assertIn('accessibilityIdentifier("procLiveContext")', card)
         for needle in ('let isLogical = cache.procLiveMetric == "logical"',
-                       'let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : m.ramWriteRateMiBps',
+                       'let isVram = cache.procLiveMetric == "vram"',
+                       'let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : (cache.procLiveMetric == "ramdisk" ? m.ramWriteRateMiBps : vramW)',
                        'let logicW = cache.procLiveRows.reduce(0.0) { $0 + $1.writeRate }',
                        'realW * row.writeRate / logicW',
                        'realR * row.readRate / logicR',
+                       'vramR * row.readRate / logicR',
+                       'vramW * row.writeRate / logicW',
+                       'Text("显存卷读写").tag("vram")',
+                       'accessibilityIdentifier("procLiveVramSummary")',
+                       '显存 ↑',
                        '非按进程直接测量',
                        '活动监视器/CleanUp 同源'):
             self.assertIn(needle, core, needle)
@@ -6638,9 +6644,11 @@ print("SHARED_METRICS_DEDUP_OK")
         """真实分类下明细由内核 ioreg 真实总量按逻辑占比分摊，总和受真实总量约束；逻辑分类保留原始值。"""
         core = read(SRC)
         card = core.split('SectionCard(title: "分软件实时"')[1].split('.help("默认「真实硬盘读写」')[0]
-        for needle in ('let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : m.ramReadRateMiBps',
+        for needle in ('let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : (cache.procLiveMetric == "ramdisk" ? m.ramReadRateMiBps : vramR)',
                        'let rr = isLogical ? row.readRate : (logicR > 0 ? realR * row.readRate / logicR : 0)',
                        'let rw = isLogical ? row.writeRate : (logicW > 0 ? realW * row.writeRate / logicW : 0)',
+                       'let vr = logicR > 0 ? vramR * row.readRate / logicR : 0',
+                       'let vw = logicW > 0 ? vramW * row.writeRate / logicW : 0',
                        'let top = Array(rows.prefix(20))'):
             self.assertIn(needle, core, needle)
         self.assertIn('内核 ioreg', card)
@@ -6902,6 +6910,83 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("Pages occupied by compressor:", vm)
         self.assertIn("Swapins:", vm)
         self.assertIn("Swapouts:", vm)
+
+
+
+class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
+    """u180–u181：显存卷 App 开关同步/明细可视化、统一安装与扩展双变体、Chrome 悬空缓存软链自愈。"""
+
+    def test_u180_vram_volume_switch_sync_visibility_install_and_fallback(self):
+        vol = read(os.path.join(SOURCES, "App", "VramVolume.swift"))
+        cv = read(CONTENTVIEW)
+        core = read(SRC)
+        inst = read(os.path.join(ROOT, "Scripts", "安装.command"))
+        daemon = read(os.path.join(ROOT, "Engine", ".ram_vramfs_daemon.py"))
+        # 开关同步与写入失败反馈：不再出现界面 enabled=true 而 desired=false 的脱节
+        for needle in ("private func syncDesiredFromDisk()", "syncDesiredFromDisk()",
+                       "private func writeDesired() -> Bool", "desiredError",
+                       "@Published private(set) var statusEnabled: Bool",
+                       "guard writeDesired() else {", "守护未响应", "启动中…"):
+            self.assertIn(needle, vol, needle)
+        # 显存数据/占用/速率/调用方逐项展示
+        for needle in ("vramDirs", "vramTopFiles", "gpuClients", "gpuClientSummary",
+                       "vramContentSummary", "uptimeText", "GPU 调用进程", "iota"):
+            if needle == "iota":
+                continue
+            self.assertIn(needle, vol, needle)
+        for needle in ('accessibilityIdentifier("vramVolCounters")',
+                       'accessibilityIdentifier("vramVolGpuClientsTitle")',
+                       'accessibilityIdentifier("vramVolGpuClientRow")',
+                       'accessibilityIdentifier("vramVolContentTitle")',
+                       'accessibilityIdentifier("vramVolContentRow")',
+                       'accessibilityIdentifier("vramVolReinstall")',
+                       'accessibilityIdentifier("vramVolOffHint")',
+                       "vol.enabled && vol.quotaMiB > 0"):
+            self.assertIn(needle, cv, needle)
+        # 分软件实时：显存卷口径 + 每应用显存列 + 汇总行
+        for needle in ('Text("显存卷读写").tag("vram")', 'let isVram = cache.procLiveMetric == "vram"',
+                       'procLiveVramSummary', '显存 ↑', 'let vramR = vramVol.readBps / 1048576.0',
+                       'let vr = logicR > 0 ? vramR * row.readRate / logicR : 0',
+                       'let vw = logicW > 0 ? vramW * row.writeRate / logicW : 0'):
+            self.assertIn(needle, core, needle)
+        # 统一安装脚本：唯一安装入口、显存守护合并、无 GPU 跳过、扩展双变体智能识别、旧备份清理
+        self.assertIn('if [ "${1:-}" = "vram-daemon" ]; then', inst)
+        self.assertIn('未检测到可用 GPU：跳过显存卷守护安装', inst)
+        self.assertIn("--probe", inst)
+        self.assertIn("detect_identity_interceptor", inst)
+        self.assertIn("身份链接拦截器.app", inst)
+        self.assertIn("本机定制版", inst)
+        self.assertIn("标准版", inst)
+        self.assertIn("chrome_ext_variant.json", inst)
+        self.assertIn("rm -f \"$HOME\"/Library/LaunchAgents/local.wb.*.plist.wb-superseded", inst)
+        self.assertIn("install_chrome_extension", inst)
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "Scripts", "安装显存卷.command")),
+                         "显存安装脚本已合并到 安装.command，不得残留独立脚本")
+        # App 安装按钮改调统一脚本 vram-daemon，并传 WB_RAM_HOME 避免 root HOME 漂移
+        self.assertIn('repo + "/Scripts/安装.command"', vol)
+        self.assertIn("WB_RAM_HOME=", vol)
+        self.assertIn("vram-daemon", vol)
+        self.assertIn("未检测到可用 GPU", vol)
+        # 无 GPU 守护回退：不启动服务、不挂载、不占主机内存
+        self.assertIn("未检测到支持 OpenCL 的可用 GPU：显存卷不可用（按默认内存盘规则运行）", daemon)
+        # 扩展安装入口优先使用变体部署目录
+        helper = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
+        self.assertIn("chrome_ext_variant.json", helper)
+        self.assertIn("install_dir", helper)
+
+    def test_u181_chrome_dangling_cache_symlink_self_heal(self):
+        sh = read(os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh"))
+        link_fn = sh.split("_link_cache_dir() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('cur="$(readlink "$src"', link_fn)
+        self.assertIn('case "$cur" in', link_fn)
+        self.assertIn('"$MNT"/*)', link_fn)
+        self.assertIn('[ -d "$cur" ] || mkdir -p "$cur"', link_fn)
+        self.assertIn("悬空链", link_fn)
+        ensure_fn = sh.split("ensure_profile_cache_links() {", 1)[1].split("default_chrome_running && return 0", 1)[0]
+        self.assertIn("悬空软链自愈", ensure_fn)
+        self.assertIn("heal_tgt", ensure_fn)
+        # 卷重建后 Chrome 至少会重新创建目标目录；Chrome 运行中也只 mkdir 不替换软链
+        self.assertNotIn("rm -f \"$src\"", link_fn)
 
 
 if __name__ == "__main__":

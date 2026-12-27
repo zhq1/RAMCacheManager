@@ -367,7 +367,7 @@ final class MonitorModel: ObservableObject {
         diskLastTime = ud.double(forKey: "wb.ram.disk.lastTime")
         diskSeeded = ud.bool(forKey: "wb.ram.disk.seeded")
         let metric = ud.string(forKey: "wb.ram.proclive.metric") ?? "physical"
-        cache.procLiveMetric = ["physical", "ramdisk", "logical"].contains(metric) ? metric : "physical"
+        cache.procLiveMetric = ["physical", "ramdisk", "logical", "vram"].contains(metric) ? metric : "physical"
         loadManualTier()
         loadLoginStatus()
         loadAutoClean()
@@ -560,7 +560,7 @@ final class MonitorModel: ObservableObject {
 
     /// 切换「分软件实时」口径：真实硬盘读写（默认）/ 内存盘读写 / 分软件逻辑读写
     func setProcLiveMetric(_ value: String) {
-        guard ["physical", "ramdisk", "logical"].contains(value) else { return }
+        guard ["physical", "ramdisk", "logical", "vram"].contains(value) else { return }
         cache.procLiveMetric = value
         UserDefaults.standard.set(value, forKey: "wb.ram.proclive.metric")
     }
@@ -3318,13 +3318,17 @@ struct WidgetView: View {
                 let live = Array(cache.procLiveRows.prefix(5))
                 if !live.isEmpty {
                     let isLogical = cache.procLiveMetric == "logical"
-                    let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : m.ramReadRateMiBps
-                    let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : m.ramWriteRateMiBps
+                    let isVram = cache.procLiveMetric == "vram"
+                    let vramVol = VramVolumeModel.shared
+                    let vramR = vramVol.readBps / 1048576.0
+                    let vramW = vramVol.writeBps / 1048576.0
+                    let realR = cache.procLiveMetric == "physical" ? m.diskReadRateMiBps : (cache.procLiveMetric == "ramdisk" ? m.ramReadRateMiBps : vramR)
+                    let realW = cache.procLiveMetric == "physical" ? m.diskWriteRateMiBps : (cache.procLiveMetric == "ramdisk" ? m.ramWriteRateMiBps : vramW)
                     let logicR = cache.procLiveRows.reduce(0.0) { $0 + $1.readRate }
                     let logicW = cache.procLiveRows.reduce(0.0) { $0 + $1.writeRate }
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                     SectionCard(title: "分软件实时",
-                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · \(isLogical ? "逻辑活跃" : "内核真实分摊")",
+                                subtitle: "窗口 \(Int(cache.procLiveWindowSec))s · \(isVram ? "显存卷真实分摊" : (isLogical ? "逻辑活跃" : "内核真实分摊"))",
                                 icon: "cpu", tint: cBlue) {
                         Picker("", selection: Binding(
                             get: { self.model.cache.procLiveMetric },
@@ -3333,6 +3337,7 @@ struct WidgetView: View {
                             Text("真实硬盘读写").tag("physical")
                             Text("内存盘读写").tag("ramdisk")
                             Text("分软件逻辑读写").tag("logical")
+                            Text("显存卷读写").tag("vram")
                         }
                         .pickerStyle(.menu)
                         .frame(width: 160)
@@ -3340,6 +3345,8 @@ struct WidgetView: View {
                         ForEach(live) { row in
                             let rr = isLogical ? row.readRate : (logicR > 0 ? realR * row.readRate / logicR : 0)
                             let rw = isLogical ? row.writeRate : (logicW > 0 ? realW * row.writeRate / logicW : 0)
+                            let vr = logicR > 0 ? vramR * row.readRate / logicR : 0
+                            let vw = logicW > 0 ? vramW * row.writeRate / logicW : 0
                             HStack(spacing: 8) {
                                 Text(row.id)
                                     .font(.system(size: 12, weight: .semibold))
@@ -3354,16 +3361,26 @@ struct WidgetView: View {
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundColor(cPurple)
                                     .lineLimit(1)
+                                Text(vramVol.mounted ? "显存 ↑\(fmtRate(vr)) ↓\(fmtRate(vw))" : "显存 未开启")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(cLightBlue)
+                                    .lineLimit(1)
                             }
                             .padding(.vertical, 2)
                             .accessibilityIdentifier("procLiveRow")
                         }
-                        Text(isLogical
-                             ? "10s rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，非真实物理盘写）"
-                             : "内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写 \(fmtRate(realW))；明细按逻辑写占比分摊（非按进程直接测量）")
+                        Text(isVram
+                             ? "显存卷实时读 \(fmtRate(realR)) · 写 \(fmtRate(realW))；明细与「显存」列按逻辑活跃占比分摊（macOS 不公开按进程显存字节；未开启显存卷时为 0）"
+                             : (isLogical
+                                ? "10s rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，非真实物理盘写）"
+                                : "内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写 \(fmtRate(realW))；明细按逻辑写占比分摊（非按进程直接测量）"))
                             .font(.system(size: 9.5)).foregroundColor(cSub)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveContext")
+                        Text("显存卷实时：读 \(fmtRate(vramR)) · 写 \(fmtRate(vramW)) · 配额 \(isVram || vramVol.quotaMiB > 0 ? "\(vramVol.quotaMiB) MiB" : "—") · 已分配 \(String(format: "%.1f", vramVol.allocatedMiB)) MiB · GPU 已用 \(String(format: "%.1f", vramVol.gpuInUseMiB)) MiB（\(vramVol.stateSummary)）")
+                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cLightBlue)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("procLiveVramSummary")
                     }
                     .help("默认「真实硬盘读写」：上方为内核 ioreg 物理 SSD 全机真实速率；下方明细 = 该真实速率 × 各应用 rusage 逻辑写占比，量级与真实盘一致，但属分摊估算而非按进程直接测量（macOS 非 root 不提供按进程真实物理盘归属；仅 root fs_usage 可精确追踪）。「内存盘读写」同理使用 ram:// 内存卷真实速率。「分软件逻辑读写」显示原始 rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，不是物理盘写）。已排除系统/网卡后台与本程序自身采样开销；仅展示前 5 名，占比按全部活动进程归一化；不展示当日累计总量。")
                 }

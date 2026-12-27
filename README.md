@@ -42,10 +42,10 @@
 
 ### 2b. 显存卷（VRAM NFS，易失缓存卷 · 默认关闭，设置内独立开关）
 - **形态**：`Engine/.ram_vramfs.py` 用 OpenCL 在独显显存分配 1 MiB `cl_mem` 块，经用户态 NFSv3（仅 127.0.0.1，显式 nfs/mount 端口，绕开 portmapper）由系统 `mount_nfs` 挂成 `/Volumes/RAMCacheVRAM` 透明目录；元数据在主机内存，文件数据只落显存，不写 SSD。适合可重建的缓存/编译中间产物（易失，关闭/重启/驱动重置即清空）。
-- **一次授权、之后无密码**：`Engine/.ram_vramfs_daemon.py` 由 `/Library/LaunchDaemons/local.wb.ram-vramfs.plist` 以 root 运行（`Scripts/安装.command` 第 3 步仅授权一次，或独立 `Scripts/安装显存卷.command`；App 设置页「安装显存卷守护」也可触发一次授权）。App 只写 `vramfs_desired.json` 并由守护执行启停/挂载/配额，开关与容量调节不再弹密码。
+- **一次授权、之后无密码**：`Engine/.ram_vramfs_daemon.py` 由 `/Library/LaunchDaemons/local.wb.ram-vramfs.plist` 以 root 运行（`Scripts/安装.command` 第 3 步仅授权一次；App 设置页「更新显存卷守护」/「安装显存卷守护」也可触发一次授权）。App 只写 `vramfs_desired.json` 并由守护执行启停/挂载/配额，开关与容量调节不再弹密码。**无 GPU/无 OpenCL 回退**：安装脚本 `--probe` 输出为空即跳过安装守护并提示「按默认内存盘规则运行」，守护 tick 探测不到 GPU 时也不启动服务/不挂载，全部功能按默认内存盘规则执行，默认不冲突；App 每周期 `syncDesiredFromDisk()` 对齐外部修改，写入失败回滚并提示。
 - **默认智能扩缩容**：自动模式按实际占用每 2s 采样（≤288 样本学习 p90），占用 ≥85% 配额立即扩容（+32 MiB 或 used×1.5+32，受设备 `max_alloc×0.9` 硬上限约束），占用 <25% 连续 30s 按当前占用缩容（下限 64 MiB）；配额写 `vramfs_quota.txt` 由服务每 0.25s 热更新 `store.set_quota`（FSSTAT/FSINFO 即时变化，不卸载不丢数据）；手动模式 64–1024 MiB 档位、超出设备上限自动截断。
 - **真正归还显存**：文件删除/截断/关闭开关/退出服务时 `clReleaseMemObject` 立即释放 `cl_mem`（不再池化占用）；实测 380 MiB 分配 `inUseVidMemoryBytes` +381.6 MiB、全部释放后回到基线，系统与其它程序可立即复用。
-- **可视化**：状态页「显存卷（VRAM NFS）」卡片与设置页显示：服务端统计的累计/实时读写速率、显存卷已用/配额/已分配、设备与显存总量、挂载点、文件数；并用 `ioreg IOAccelerator`（`inUseVidMemoryBytes`/`vramFreeBytes`）显示系统口径的显卡显存占用/空闲。关闭时也显示最近一次设备信息与读写为 0。
+- **可视化**：状态页「显存卷（VRAM NFS）」卡片与设置页显示：服务端统计的累计/实时读写速率、显存卷已用/配额/已分配、设备与显存总量、挂载点、文件数、已运行时长、本次挂载读/写次数与卷内顶层目录/文件占用（`vramDirs`/`vramTopFiles`）、GPU 调用进程（`ioreg IOAccelerator` 的 `IOUserClientCreator` 聚合 pid/进程/客户端数）、系统口径的显卡显存占用/空闲（`inUseVidMemoryBytes`/`vramFreeBytes`）；「分软件实时」口径下拉新增「显存卷读写」，按逻辑占比分摊每进程显存卷读写并展示显存卷实时汇总；关闭时也显示最近一次设备信息与读写为 0。macOS 不公开按进程显存字节，GPU 调用进程仅列客户端数量。
 - **性能与边界**：同机实测（AMD Radeon R9 M370X 2GB，PCIe，32MiB）：原生显存写 1.9–2.0 GB/s、读 1.9–2.0 GB/s（pinned staging + map/memmove）；NFS 端到端写 664 MiB/s、写+fsync 575 MiB/s、读 532 MiB/s；去掉 `noac` 后 create+write 4K ≈0.63ms、stat 0.13ms。显存低于内存盘/SSD，只做冷缓存 Tier；**不替换系统 swap**（macOS 无 NBD/ublk，`dynamic_pager` 不可换后端），**不接管进程匿名内存**（编译期 Python 匿名页无法用户态重定向，只能把 pip/ccache/构建输出目录指到该卷）。
 - **内存/显存释放实证**：ram:// 卷写 128 MiB 后删文件，系统 free pages 从 7441 回升到 40792（sync 后 47010），卸载后 81723；显存卷释放回落基线（见上）。UI 中「可用 = 空闲 + 非活跃可回收」。
 
@@ -89,7 +89,8 @@ RAMCacheManager/
 
 ## 安装与使用
 
-1. `bash Scripts/安装.command`：通用二进制构建 `RAMCacheManager.app`、写入 `install_root`、停用旧独立守护（改名备份不删除）、仅安装主程序 LaunchAgent、启动主 App；8 个子守护（chrome-watch/apps/social/writeback/shutdown-guard/hud/write-trace/coordinator）由主程序 `DaemonSupervisor` 统一托管。第 3 步同时安装显存卷 root 守护 `local.wb.ram-vramfs`（**仅此步需管理员授权一次**，之后 App 内显存卷开关/调容量不弹密码）；如取消授权其余功能不受影响，可稍后执行 `bash Scripts/安装显存卷.command` 补装。
+1. `bash Scripts/安装.command`（**唯一安装入口**，6 步）：1/6 构建 `RAMCacheManager.app`；2/6 安装主程序 LaunchAgent（清理旧的 `local.wb.*.plist.wb-superseded` 后停用旧独立守护，8 个子守护由 `DaemonSupervisor` 统一托管）；3/6 安装显存卷 root 守护 `local.wb.ram-vramfs`（**仅此步需管理员授权一次**，无 GPU 自动跳过；取消授权其余功能不受影响；`WB_INSTALL_SKIP_VRAM=1` 可仅保留现有守护，`bash Scripts/安装.command vram-daemon` 仅更新显存守护）；4/6 Chrome 扩展**智能识别双变体**：检测到 `/Applications/身份链接拦截器.app`（或 `~/Applications`）→「本机定制版」，否则 →「标准版（普通 Chrome）」，部署到 `$RAM_HOME/chrome_ext/<variant>/RAMcache状态扩展` 并同步 Chrome 已加载的旧扩展路径（含 manifest 名称/版本 1.3.2），写入 `$RAM_HOME/chrome_ext_variant.json`；5/6 自检；6/6 启动主 App。原独立 `安装显存卷.command` 已合并删除。
+   - **Chrome 悬空缓存软链自愈**：内存盘重建后若 `~/Library/Caches/Google/Chrome/*/Cache` 等仍指向 `/Volumes/RAMcache/...` 而目标目录缺失，`chrome_ram_disk.sh` 的 `_link_cache_dir()` 与 `ensure_profile_cache_links()` 自动补建目标目录（无需删除软链），HUD 恢复 `ram_active=true` 且 `cache_dir` 指向内存盘。
 2. 桌面控件双状态独立：设置页「显示桌面空间」/菜单 `D` 控制**常驻**（`pinned`，持久化，点外不隐藏）；左键状态栏图标控制**临时悬浮**（`peek`，会话态零偏好写盘，点图标与面板外自动隐藏）；任一为真即显示，二者互不干扰；右键状态栏图标弹原菜单；「重启面板」一键恢复。桌面空间面板**可拖动、可缩放**，点击临时置顶、空闲约 8 秒回落；状态页提供「清理全部缓存」按钮。状态页顶部/底部与「设置 → 关于与署名」显示版本号与编译日期（构建时写入 `Info.plist` 的 `WBBuildDate`）。
 3. 命令行入口：`Scripts/内存盘.command`（`status|plan|ensure|trim|volatile-switch|clear|port|agent|ext|cleanup|apps|social|learn|ui|nettop`）；`social rebalance` / `learn rebalance` 只读评估各卷目标容量与可回收物理内存。
 4. 技术选型说明：macOS 无原生 `mount_tmpfs` 等价于 Linux tmpfs 的用户态命令；本程序用 `hdiutil` + `diskutil` 挂载 `ram://` 卷，不依赖 `SoftPerfect TmpDisk` 等第三方驱动。

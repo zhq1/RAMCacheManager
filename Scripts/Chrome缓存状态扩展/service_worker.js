@@ -2,7 +2,7 @@
 // 右上角圆点：绿色=当前浏览器走内存盘，橙色=磁盘缓存。悬停显示完整指标，点击显示详情。
 // 不注入任何网页 DOM。
 const METRICS_URL = 'http://127.0.0.1:18923/metrics';
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const FETCH_TIMEOUT_MS = 3000;
 
 function drawIcon(used, free, ramActive) {
