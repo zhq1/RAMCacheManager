@@ -639,11 +639,23 @@ final class MonitorModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         let mnt = env["WB_RAM_MNT"] ?? "/Volumes/RAMcache"
         let dir = env["WB_RAM_IO_RUNTIME_DIR"] ?? (mnt + "/.wb_runtime")
+        // 内存盘写满（ENOSPC）时内核 runtime 会落到物理盘兜底目录（与 Engine/.ram_io.py 一致）；
+        // 两处都读并按 ts 取较新的一份，避免实时速率整屏归零。
+        let fbDir = env["WB_RAM_IO_RUNTIME_FALLBACK_DIR"] ?? (RAM_HOME_DIR + "/runtime")
         let today = MonitorModel.dayString(Date())
         let now = Date().timeIntervalSince1970
-        func readObj(_ name: String) -> [String: Any]? {
-            guard let data = FileManager.default.contents(atPath: dir + "/" + name) else { return nil }
+        func readObjAt(_ d: String, _ name: String) -> [String: Any]? {
+            guard let data = FileManager.default.contents(atPath: d + "/" + name) else { return nil }
             return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        func readObj(_ name: String) -> [String: Any]? {
+            let a = readObjAt(dir, name)
+            let b = readObjAt(fbDir, name)
+            guard let a = a else { return b }
+            guard let b = b else { return a }
+            let ta = (a["ts"] as? NSNumber)?.doubleValue ?? 0
+            let tb = (b["ts"] as? NSNumber)?.doubleValue ?? 0
+            return tb > ta ? b : a
         }
         // 程序刚启动、共享卷 runtime 尚未生成时回退到物理盘当日留档，避免「今日写入」瞬间显示 0
         func readPersist(_ name: String) -> [String: Any]? {
@@ -2822,20 +2834,22 @@ struct SectionCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(tint)
+                    .frame(width: 22, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.20)))
                 Text(title)
-                    .font(.system(size: 11.5, weight: .bold))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundColor(cText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.78)
                 Spacer(minLength: 4)
                 if !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundColor(cSub)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -2845,8 +2859,46 @@ struct SectionCard<Content: View>: View {
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 11).fill(cCard))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(cCardStroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 12).fill(cCard))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(cCardStroke, lineWidth: 1))
+    }
+}
+
+/// 可折叠明细块：面板默认只展示主指标，次要/逐条明细收起，减少「数据很多但不直观」的问题。
+struct CollapsibleBox<Content: View>: View {
+    let title: String
+    let icon: String
+    let tint: Color
+    @Binding var expanded: Bool
+    let content: Content
+
+    init(title: String, icon: String = "chevron.down.circle.fill", tint: Color = cSub,
+         expanded: Binding<Bool>, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.tint = tint
+        self._expanded = expanded
+        self.content = content()
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            content.padding(.top, 4)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(tint)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("collapsibleBox")
     }
 }
 
@@ -2907,7 +2959,7 @@ struct MetricTile: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             Text(detail)
-                .font(.system(size: 9.5, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
                 .foregroundColor(cSub)
                 .lineLimit(4)
                 .minimumScaleFactor(0.7)
@@ -2990,7 +3042,7 @@ struct TierEntryRow: View {
                         .foregroundColor(cText)
                         .lineLimit(1)
                     Text(tag)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(cSub)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -3002,7 +3054,7 @@ struct TierEntryRow: View {
                 }
                 if !reason.isEmpty {
                     Text(reason)
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -3257,55 +3309,117 @@ struct ReadWriteRow: View {
     let writeSub: String
     let writeTint: Color
     let writeHint: String
+    // 大字 IO 模式（ioCard 使用）：实时速率为主，今日累计/均速为明细；留空则退回紧凑两行样式（显存热缓存卡）
+    var icon: String = ""
+    var readRate: String = ""
+    var writeRate: String = ""
+    var readAvg: String = ""
+    var writeAvg: String = ""
+    var labelTint: Color = cSub
+
+    private func rateColumn(arrow: String, rate: String, total: String, avg: String,
+                            tint: Color, hint: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                Image(systemName: arrow)
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundColor(tint)
+                Text(rate)
+                    .font(.system(size: 17.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+            }
+            Text(total)
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .foregroundColor(cText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.70)
+            if !avg.isEmpty {
+                Text(avg)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(cSub)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(hint)
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(cSub)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-                .frame(width: 66, alignment: .leading)
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(readTint)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(read)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
+        if !readRate.isEmpty || !writeRate.isEmpty {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !icon.isEmpty {
+                        Image(systemName: icon)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(labelTint)
+                            .frame(width: 22, height: 22)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(labelTint.opacity(0.18)))
+                    }
+                    Text(label)
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundColor(cText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                    Text(readSub)
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundColor(cSub)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.68)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.75)
                 }
+                .frame(width: 68, alignment: .leading)
+                rateColumn(arrow: "arrow.up.circle.fill", rate: readRate, total: read,
+                           avg: readAvg, tint: readTint, hint: readHint)
+                rateColumn(arrow: "arrow.down.circle.fill", rate: writeRate, total: write,
+                           avg: writeAvg, tint: writeTint, hint: writeHint)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .help(readHint)
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(writeTint)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(write)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundColor(cText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                    Text(writeSub)
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundColor(cSub)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.68)
+            .frame(minHeight: 52)
+        } else {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(cSub)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .frame(width: 72, alignment: .leading)
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(readTint)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(read)
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundColor(cText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        Text(readSub)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(cSub)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.68)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(readHint)
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(writeTint)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(write)
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundColor(cText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        Text(writeSub)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(cSub)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.68)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(writeHint)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .help(writeHint)
+            .frame(minHeight: 31)
         }
-        .frame(minHeight: 29)
     }
 }
 
@@ -3317,6 +3431,10 @@ struct WidgetView: View {
     @ObservedObject var cache: CacheState
     @ObservedObject private var appearance = AppAppearance.shared
     @ObservedObject private var vramVol = VramVolumeModel.shared
+    @State private var showPartitions = false
+    @State private var showSchedule = false
+    @State private var showProjects = false
+    @State private var showClean = false
     var onCleanAll: () -> Void
     var onOpenShared: () -> Void
     var onRestart: () -> Void
@@ -3424,42 +3542,78 @@ struct WidgetView: View {
     }
 
     private func ioCard(_ m: Metrics) -> some View {
-        SectionCard(title: "读写",
-                    subtitle: "读 ↑ 左 · 写 ↓ 右 · 内核刷新 2s · 今日累计+实时",
-                    icon: "arrow.up.arrow.down.circle.fill", tint: cBlue) {
-            VStack(spacing: 4) {
+        let vv = vramVol
+        let now = Date()
+        let elapsedToday = max(1.0, now.timeIntervalSince(Calendar.current.startOfDay(for: now)))
+        let ramAvgR = fmtRate(m.todayReadMiB / elapsedToday)
+        let ramAvgW = fmtRate(m.todayWriteMiB / elapsedToday)
+        let vramMounted = vv.enabled && vv.mounted
+        let vramTotalR = vv.todayHasStats ? "今日 " + fmtMiB(vv.todayReadMiB) : "累计 " + fmtMiB(vv.readBytes / 1048576.0)
+        let vramTotalW = vv.todayHasStats ? "今日 " + fmtMiB(vv.todayWriteMiB) : "累计 " + fmtMiB(vv.writeBytes / 1048576.0)
+        let vramAvgR = vv.todayHasStats ? "均读 " + VramVolumeModel.rate(vv.todayAvgReadBps) : "均读 —"
+        let vramAvgW = vv.todayHasStats ? "均写 " + VramVolumeModel.rate(vv.todayAvgWriteBps) : "均写 —"
+        let vramStateText = vv.enabled ? (vv.mounted ? "" : "未挂载") : "未开启"
+        return SectionCard(title: "读写",
+                           subtitle: "实时大字 · 读 ↑ 左 · 写 ↓ 右 · 今日累计+实时+均速",
+                           icon: "arrow.up.arrow.down.circle.fill", tint: cBlue) {
+            VStack(spacing: 6) {
                 ReadWriteRow(
                     label: "总真实磁盘",
-                    read: m.diskOK ? fmtMiB(m.diskReadTodayMiB) : "--",
+                    read: m.diskOK ? "今日 " + fmtMiB(m.diskReadTodayMiB) : "不可用",
                     readSub: m.diskOK ? "实时 " + fmtRate(m.diskReadRateMiBps) : "不可用",
                     readTint: cGreen,
-                    readHint: "从真实磁盘读取（↑ 绿色）：整块物理 SSD 当日累计读取量（全系统所有进程），来自内核 ioreg 物理盘 Bytes (Read) 差分（2 秒刷新，排除 ram:// 虚拟盘）；下方为实时读取速度。",
-                    write: m.diskOK ? fmtMiB(m.diskWriteTodayMiB) : "--",
+                    readHint: "从真实磁盘读取（↑ 绿色）：整块物理 SSD 当日累计读取量（全系统所有进程），来自内核 ioreg 物理盘 Bytes (Read) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为实时读取速度（实时 " + fmtRate(m.diskReadRateMiBps) + "）。",
+                    write: m.diskOK ? "今日 " + fmtMiB(m.diskWriteTodayMiB) : "不可用",
                     writeSub: m.diskOK ? "实时 " + fmtRate(m.diskWriteRateMiBps) : "不可用",
                     writeTint: cPurple,
-                    writeHint: "往真实磁盘写入（↓ 紫色）：整块物理 SSD 当日累计写入量（系统、所有应用、交换分区等全部写入），来自内核 ioreg 物理盘 Bytes (Write) 差分（2 秒刷新，排除 ram:// 虚拟盘）；下方为实时写入速度。")
+                    writeHint: "往真实磁盘写入（↓ 紫色）：整块物理 SSD 当日累计写入量（系统、所有应用、交换分区等全部写入），来自内核 ioreg 物理盘 Bytes (Write) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为实时写入速度（实时 " + fmtRate(m.diskWriteRateMiBps) + "）。",
+                    icon: "internaldrive.fill", readRate: m.diskOK ? fmtRate(m.diskReadRateMiBps) : "--",
+                    writeRate: m.diskOK ? fmtRate(m.diskWriteRateMiBps) : "--", labelTint: cGreen)
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                 ReadWriteRow(
                     label: "此内存盘",
-                    read: fmtMiB(m.todayReadMiB),
+                    read: "今日 " + fmtMiB(m.todayReadMiB),
                     readSub: "实时 " + fmtRate(m.ramReadRateMiBps),
                     readTint: cLightBlue,
-                    readHint: "从内存盘读取（↑ 淡蓝）：全部内存卷（共享卷 + 微信/QQ 容器卷）内核级 ram:// 块设备 Bytes (Read) 统计；每 2 秒采样刷新，今日累计清理缓存不会扣减；下方为实时读取速度。项目分区里的逐项读写为快照差分明细。",
-                    write: fmtMiB(m.todayWriteMiB),
+                    readHint: "从内存盘读取（↑ 淡蓝）：全部内存卷（共享卷 + 微信/QQ 容器卷）内核级 ram:// 块设备 Bytes (Read) 统计；每 2 秒采样刷新，今日累计清理缓存不会扣减；大字为实时读取速度（实时 " + fmtRate(m.ramReadRateMiBps) + "）；均读 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）。",
+                    write: "今日 " + fmtMiB(m.todayWriteMiB),
                     writeSub: "实时 " + fmtRate(m.ramWriteRateMiBps),
                     writeTint: cOrange,
-                    writeHint: "往内存盘写入（↓ 橙色）：全部内存卷内核级 ram:// 块设备 Bytes (Write) 统计；每 2 秒采样刷新，今日累计清理/删除缓存不会扣减；下方为实时写入速度；是否落真实磁盘见第三行。")
+                    writeHint: "往内存盘写入（↓ 橙色）：全部内存卷内核级 ram:// 块设备 Bytes (Write) 统计；每 2 秒采样刷新，今日累计清理/删除缓存不会扣减；大字为实时写入速度（实时 " + fmtRate(m.ramWriteRateMiBps) + "）；均写 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；是否落真实磁盘见下一行。",
+                    icon: "memorychip.fill", readRate: fmtRate(m.ramReadRateMiBps),
+                    writeRate: fmtRate(m.ramWriteRateMiBps),
+                    readAvg: "均读 " + ramAvgR, writeAvg: "均写 " + ramAvgW, labelTint: cLightBlue)
+                Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
+                ReadWriteRow(
+                    label: "显存盘",
+                    read: vramMounted ? vramTotalR : vramStateText,
+                    readSub: "实时 " + VramVolumeModel.rate(vv.readBps),
+                    readTint: cPurple,
+                    readHint: "从显存盘读取（↑ 紫）：大字为显存卷 NFS 实时读取速度；下方今日累计由显存服务按本地自然日统计（跨日归零、同日重启续接）；均读 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；未开启/未挂载时显示状态而非伪造数值。",
+                    write: vramMounted ? vramTotalW : vramStateText,
+                    writeSub: "实时 " + VramVolumeModel.rate(vv.writeBps),
+                    writeTint: cPurple,
+                    writeHint: "往显存盘写入（↓ 紫）：大字为显存卷 NFS 实时写入速度；下方今日累计由显存服务按本地自然日统计（跨日归零、同日重启续接）；均写 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；显存卷仅承载可重建冷缓存，易失不持久化。",
+                    icon: "sparkles.rectangle.stack.fill",
+                    readRate: vramMounted ? VramVolumeModel.rate(vv.readBps) : "--",
+                    writeRate: vramMounted ? VramVolumeModel.rate(vv.writeBps) : "--",
+                    readAvg: vramMounted ? vramAvgR : "未挂载",
+                    writeAvg: vramMounted ? vramAvgW : "未挂载",
+                    labelTint: cPurple)
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                 ReadWriteRow(
                     label: "内存盘⇄盘",
-                    read: fmtMiB(m.backingFromDiskMiB),
+                    read: "今日 " + fmtMiB(m.backingFromDiskMiB),
                     readSub: "实时 " + fmtRate(m.backingFromDiskRateMiBps) + " · 盘→RAM",
                     readTint: cGreen,
-                    readHint: "此内存盘从真实磁盘读回（↑ 绿色）：断电/重挂后从磁盘 backing 回灌 RAM、或恢复历史数据时从真实磁盘读取的字节数；下方为最近 15 秒实时速度。仅统计本内存盘系统自身流量。",
-                    write: fmtMiB(m.backingToDiskMiB),
+                    readHint: "此内存盘从真实磁盘读回（↑ 绿色）：断电/重挂后从磁盘 backing 回灌 RAM、或恢复历史数据时从真实磁盘读取的字节数；大字为最近 15 秒实时速度（盘→RAM），下方为今日累计；仅统计本内存盘系统自身流量。",
+                    write: "今日 " + fmtMiB(m.backingToDiskMiB),
                     writeSub: "实时 " + fmtRate(m.backingToDiskRateMiBps) + " · RAM→盘",
                     writeTint: cPurple,
-                    writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；下方为最近 15 秒实时速度（内核块设备统计不包含本系统搬运归属，故按真实搬运事件记录）；不包含其它程序的磁盘写入。")
+                    writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；大字为最近 15 秒实时速度（RAM→盘），下方为今日累计；不包含其它程序的磁盘写入。",
+                    icon: "arrow.triangle.2.circlepath",
+                    readRate: fmtRate(m.backingFromDiskRateMiBps),
+                    writeRate: fmtRate(m.backingToDiskRateMiBps), labelTint: cAmber)
                 let live = Array(cache.procLiveRows.prefix(5))
                 if !live.isEmpty {
                     let isLogical = cache.procLiveMetric == "logical"
@@ -3485,7 +3639,7 @@ struct WidgetView: View {
                             Text("显存卷读写").tag("vram")
                         }
                         .pickerStyle(.menu)
-                        .frame(width: 160)
+                        .frame(width: 176)
                         .accessibilityIdentifier("procLiveMetricPicker")
                         ForEach(live) { row in
                             let rr = isLogical ? row.readRate : (logicR > 0 ? realR * row.readRate / logicR : 0)
@@ -3493,37 +3647,41 @@ struct WidgetView: View {
                             let vr = logicR > 0 ? vramR * row.readRate / logicR : 0
                             let vw = logicW > 0 ? vramW * row.writeRate / logicW : 0
                             HStack(spacing: 8) {
+                                Image(systemName: "app.dashed")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(cSub)
                                 Text(row.id)
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundColor(cText)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
                                 Text("↑ \(fmtRate(rr))")
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                                     .foregroundColor(cGreen)
                                     .lineLimit(1)
                                 Text("↓ \(fmtRate(rw))")
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                                     .foregroundColor(cPurple)
                                     .lineLimit(1)
                                 Text(vramVol.mounted ? "显存 ↑\(fmtRate(vr)) ↓\(fmtRate(vw))" : "显存 未开启")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(cLightBlue)
                                     .lineLimit(1)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 3)
                             .accessibilityIdentifier("procLiveRow")
+                            .help("该应用逻辑活跃读写占比分摊；显存列按逻辑活跃比例分摊，macOS 不公开按进程显存字节")
                         }
                         Text(isVram
                              ? "显存卷实时读 \(fmtRate(realR)) · 写 \(fmtRate(realW))；明细与「显存」列按逻辑活跃占比分摊（macOS 不公开按进程显存字节；未开启显存卷时为 0）"
                              : (isLogical
                                 ? "10s rusage 逻辑读写（活动监视器/CleanUp 同源，含页缓存与内存盘写，非真实物理盘写）"
                                 : "内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写 \(fmtRate(realW))；明细按逻辑写占比分摊（非按进程直接测量）"))
-                            .font(.system(size: 9.5)).foregroundColor(cSub)
+                            .font(.system(size: 10.5)).foregroundColor(cSub)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveContext")
                         Text("显存卷实时：读 \(fmtRate(vramR)) · 写 \(fmtRate(vramW)) · 配额 \(isVram || vramVol.quotaMiB > 0 ? "\(vramVol.quotaMiB) MiB" : "—") · 已分配 \(String(format: "%.1f", vramVol.allocatedMiB)) MiB · 系统 GPU 活跃已用 \(String(format: "%.1f", vramVol.gpuInUseMiB)) MiB（含全部进程，非显存卷占用）（\(vramVol.stateSummary)）")
-                            .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cLightBlue)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cLightBlue)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveVramSummary")
                     }
@@ -3531,7 +3689,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("读写三类口径分开统计，主数字均为今日累计（清理缓存只增不减），下方均为实时速度（自适应 B/s·KB/s·MB/s/GB/s），控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘。")
+        .help("读写四类口径分开统计：大字为实时速度（自适应 B/s·KB/s·MB/s/GB/s），下方为今日累计与内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务实时/当日累计读写（易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写均为紫色。")
     }
 
     private func volumesCard(_ m: Metrics) -> some View {
@@ -3573,6 +3731,7 @@ struct WidgetView: View {
         return SectionCard(title: "内存盘 · 程序卷",
                            subtitle: "\(p.logical.count) 程序 · \(p.identityCount) 身份 · \(fmtCompact(p.usedMiB))/\(fmtCompact(p.totalMiB))",
                            icon: "square.stack.3d.up.fill", tint: cPurple) {
+            CollapsibleBox(title: "展开 \(p.logical.count) 个程序卷 · \(p.volumes.count) 个分卷", icon: "list.bullet.indent", tint: cPurple, expanded: $showPartitions) {
             if p.logical.isEmpty {
                 Text("内存盘尚未就绪")
                     .font(.system(size: 10.5))
@@ -3638,6 +3797,7 @@ struct WidgetView: View {
                         .lineLimit(1)
                 }
             }
+            }
         }
         .help({
             let logical = p.logical.map { "\($0.name)（\($0.onRam)/\($0.targetTotal)）" }.joined(separator: "、")
@@ -3656,6 +3816,7 @@ struct WidgetView: View {
         let borrowedTotal = p.borrowedCount + borrowedTargets.count
         return SectionCard(title: "调度与缓存状态", subtitle: "借调 \(borrowedTotal) · 待加载 \(waitingTotal)",
                            icon: "arrow.triangle.branch", tint: cOrange) {
+            CollapsibleBox(title: "展开调度与放置层明细（借调 \(borrowedTotal) · 待加载 \(waitingTotal)）", icon: "list.bullet.rectangle.portrait.fill", tint: cOrange, expanded: $showSchedule) {
             VStack(alignment: .leading, spacing: 5) {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
                                     GridItem(.flexible(), spacing: 6)], spacing: 6) {
@@ -3752,6 +3913,7 @@ struct WidgetView: View {
                                tint: cSub)
                 }
             }
+            }
         }
         .help("调度与缓存状态：跨卷协同（借调）来自统一分区调度器，逐项列出借入应用与借出目标及来源卷，空闲后自动归还；智能调度开关状态；缓存待加载包括待生效（等待应用退出/扩容后纳入）、未启动应用被隐藏的项、以及已纳入但应用未启动的身份，程序启动后自动加载；显存优先放置层展示当前显存/内存盘/物理盘的纳管缓存项数与显存内占用，并用状态胶囊展示显存余量、内存盘回退预算与压力、读写学习（冷/热/实时）与自动发现项数，逐条列出纳管项与未纳入原因；显存卷关闭或无 GPU 时自动全部回退，满/达上限按 LRU 淘汰回退，不阻塞程序。")
     }
@@ -3760,6 +3922,7 @@ struct WidgetView: View {
         SectionCard(title: "项目分区（点击打开）",
                     subtitle: "今日读 \(fmtCompact(m.todayReadMiB)) · 写 \(fmtCompact(m.todayWriteMiB))",
                     icon: "square.grid.2x2.fill", tint: cBlue) {
+            CollapsibleBox(title: "展开 \(m.projects.count) 个项目分区", icon: "square.grid.2x2.fill", tint: cBlue, expanded: $showProjects) {
             if m.projects.isEmpty {
                 Text("暂无分区数据")
                     .font(.system(size: 10.5))
@@ -3772,6 +3935,7 @@ struct WidgetView: View {
                         ProjectRow(item: p) { model.openProject(p) }
                     }
                 }
+            }
             }
         }
         .help("项目分区（逐实例独立）：Chrome 本体/各分身、QQ 容器卷/卷内回收站与元数据/各 QQ 账号、各微信身份、各应用、编译与系统缓存；同类型相邻排序。每行显示占用/限额、文件数与今日内存盘读/写估算；点击整行在 Finder 打开对应分区。")
@@ -3788,6 +3952,7 @@ struct WidgetView: View {
         return SectionCard(title: "可清理项（点击直接删除）",
                            subtitle: String(format: "%d 项 · 约 %@", m.items.count, fmtMiB(total)),
                            icon: "trash.fill", tint: cGreen) {
+            CollapsibleBox(title: "展开 \(m.items.count) 项可清理缓存（约 \(fmtMiB(total))）", icon: "trash.fill", tint: cGreen, expanded: $showClean) {
             if m.items.isEmpty {
                 Text("暂无可清理缓存")
                     .font(.system(size: 10.5))
@@ -3797,13 +3962,14 @@ struct WidgetView: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(groups, id: \.self) { g in
-                        Text(g).font(.system(size: 9.5, weight: .bold)).foregroundColor(cAmber)
+                        Text(g).font(.system(size: 11, weight: .bold)).foregroundColor(cAmber)
                         ForEach(m.items.filter { $0.group == g }) { it in
                             CleanRow(item: it, tint: itemTint(it.kind),
                                      busy: model.isBusy) { model.cleanItem(it.id) }
                         }
                     }
                 }
+            }
             }
         }
         .help("可清理项按软件分组逐项点击直接删除，不弹确认：QQ/微信聊天图片/视频、朋友圈/消息/表情缓存、公众号·小程序与 QQ 空间网页缓存、运行日志、Chrome 图片/代码/GPU 缓存、编译缓存与系统缓存；CleanUp 软件缓存独立分组，不与浏览器缓存混在一起。Cookie、登录态、数据库、头像与聊天记录永不列出。右上角显示项数与预计可释放空间。")

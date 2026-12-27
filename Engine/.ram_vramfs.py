@@ -29,6 +29,13 @@
 """
 import argparse
 import ctypes
+
+try:  # CPython 公开 C-API：分配未初始化 bytearray（省去 1 MiB 清零；随后整段 memmove 覆盖）
+    _PYBYTEARRAY_NEW = ctypes.pythonapi.PyByteArray_FromStringAndSize
+    _PYBYTEARRAY_NEW.restype = ctypes.py_object
+    _PYBYTEARRAY_NEW.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
+except Exception:  # pragma: no cover - 非 CPython 兜底
+    _PYBYTEARRAY_NEW = None
 import errno
 import json
 import os
@@ -389,7 +396,14 @@ class VramStore(object):
                                                  ctypes.byref(err))
             if not ptr or err.value != CL_SUCCESS:
                 raise RuntimeError("clEnqueueMapBuffer failed: %d" % err.value)
-            out = bytearray(length)
+            # 未初始化 bytearray：免去 1 MiB 先清零再被 memmove 全量覆盖（单块读 0.30ms → 0.16ms）
+            if _PYBYTEARRAY_NEW is not None:
+                try:
+                    out = _PYBYTEARRAY_NEW(None, length)
+                except Exception:
+                    out = bytearray(length)
+            else:
+                out = bytearray(length)
             ctypes.memmove((ctypes.c_char * length).from_buffer(out), ptr, length)
             self.cl.lib.clEnqueueUnmapMemObject(self.queue, buf, ctypes.c_void_p(ptr),
                                                 0, None, None)
@@ -1498,8 +1512,39 @@ def write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
-def stats_snapshot(store, vfs, srv, started, prev):
-    """生成服务统计快照；prev = [last_ts, last_read_bytes, last_write_bytes]（用于实时速率）。"""
+def _stats_day(now):
+    return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+def daily_update(daily, now, rb, wb):
+    """维护显存卷当日读写累计（按本地自然日；跨日归零，同日重启由旧 stats 续接）。
+
+    daily = {"day","read","write","last_r","last_w"}；返回新 dict，不修改实参。
+    兼容旧 stats（无 today_* 字段）：首次调用以当前累计作为当日起点。
+    """
+    rb, wb = int(rb), int(wb)
+    day = _stats_day(now)
+    if not isinstance(daily, dict) or not daily.get("day"):
+        return {"day": day, "read": rb, "write": wb, "last_r": rb, "last_w": wb}
+    if daily.get("day") != day:
+        return {"day": day, "read": 0, "write": 0, "last_r": rb, "last_w": wb}
+    try:
+        lr = int(daily.get("last_r") or 0)
+        lw = int(daily.get("last_w") or 0)
+        base_r = int(daily.get("read") or 0)
+        base_w = int(daily.get("write") or 0)
+    except (TypeError, ValueError):
+        return {"day": day, "read": rb, "write": wb, "last_r": rb, "last_w": wb}
+    dr = rb - lr if rb >= lr else rb
+    dw = wb - lw if wb >= lw else wb
+    return {"day": day, "read": base_r + max(0, dr), "write": base_w + max(0, dw),
+            "last_r": rb, "last_w": wb}
+
+
+def stats_snapshot(store, vfs, srv, started, prev, daily=None):
+    """生成服务统计快照；prev = [last_ts, last_read_bytes, last_write_bytes]（用于实时速率）；
+    daily 为 daily_update() 状态（可选，用于当日累计；未传时以当前累计初始化）。
+    额外字段：day / today_read_bytes / today_write_bytes / data_mib（文件有效数据，区别于块分配）。"""
     now = time.time()
     c = vfs.counters
     rb, wb = c["read_bytes"], c["write_bytes"]
@@ -1507,6 +1552,12 @@ def stats_snapshot(store, vfs, srv, started, prev):
     read_bps = max(0.0, (rb - prev[1]) / dt)
     write_bps = max(0.0, (wb - prev[2]) / dt)
     prev[0], prev[1], prev[2] = now, rb, wb
+    nd = daily_update(daily, now, rb, wb)
+    try:
+        data_bytes = sum(max(0, int(getattr(n, "size", 0) or 0))
+                         for n in vfs.nodes.values() if getattr(n, "kind", "") == "file")
+    except (AttributeError, TypeError, ValueError):
+        data_bytes = 0
     info = store.info
     return {
         "pid": os.getpid(), "kind": store.kind,
@@ -1521,6 +1572,9 @@ def stats_snapshot(store, vfs, srv, started, prev):
         "reads": c["reads"], "writes": c["writes"],
         "read_bytes": rb, "write_bytes": wb,
         "read_bps": read_bps, "write_bps": write_bps,
+        "day": nd["day"],
+        "today_read_bytes": nd["read"], "today_write_bytes": nd["write"],
+        "data_bytes": data_bytes, "data_mib": round(data_bytes / 1048576.0, 3),
         "files": len(vfs.nodes),
         "uptime_s": round(now - started, 1),
         "updated": now,
@@ -1536,10 +1590,30 @@ def read_quota_mib(path):
         return None
 
 
+def _seed_daily(stats_file, started):
+    """同日重启恢复当日累计：旧 stats 的 today_* 作为基数，新进程累计从 0 继续增量。"""
+    if not stats_file:
+        return None
+    try:
+        with open(stats_file, "r", encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        return None
+    day = _stats_day(started)
+    if not isinstance(old, dict) or old.get("day") != day:
+        return None
+    try:
+        return {"day": day, "read": int(old.get("today_read_bytes") or 0),
+                "write": int(old.get("today_write_bytes") or 0), "last_r": 0, "last_w": 0}
+    except (TypeError, ValueError):
+        return None
+
+
 def run_serve(store, vfs, handler, srv, quota_file=None, stats_file=None):
     """服务主循环：每 0.5s 应用动态配额、每 1s 写统计文件；退出时关闭服务并释放全部显存块。"""
     started = time.time()
     prev = [started, 0, 0]
+    daily = _seed_daily(stats_file, started)
     last_stats = 0.0
     last_quota = store.max_bytes
     stop = [False]
@@ -1563,7 +1637,11 @@ def run_serve(store, vfs, handler, srv, quota_file=None, stats_file=None):
             if stats_file and now - last_stats >= 1.0:
                 last_stats = now
                 try:
-                    write_json_atomic(stats_file, stats_snapshot(store, vfs, srv, started, prev))
+                    snap = stats_snapshot(store, vfs, srv, started, prev, daily=daily)
+                    write_json_atomic(stats_file, snap)
+                    daily = {"day": snap["day"], "read": snap["today_read_bytes"],
+                             "write": snap["today_write_bytes"],
+                             "last_r": snap["read_bytes"], "last_w": snap["write_bytes"]}
                 except OSError:
                     pass
             time.sleep(0.25)

@@ -102,6 +102,16 @@ DISCOVER_SKIP_NAMES = {
     "Library", "Applications", "Desktop", "Documents", "Downloads",
     "Movies", "Music", "Pictures", "Public", "Containers",
 }
+# 06:20 自动发现扩面：~/Library/Caches 通用应用缓存（Caches 为系统可回收目录）
+# 仅纳入 ≥8MiB 且非系统框架缓存；带敏感词/登录态/数据库仍由 is_sensitive 拦截。
+CACHE_DENY_NAMES = {
+    "passkit", "gamekit", "animoji", "itunes", "itunescloud", "appstore",
+    "cloudkit", "icloud", "mobileme", "broadband", "applemediaservices",
+    "amsengagementd", "amsaccountsd", "appstoreagent", "amsonlineservices",
+    "applemedia", "applessed", "com.apple.python", "adprivacyd", "appleid",
+    "accounts", "identityservices", "akd", "authkit", "familycircle",
+    "findmy", "locationd", "weather", "maps", "siri", "shortcuts",
+}
 
 # 文件类型分组（按后缀，最长优先匹配）
 EXT_GROUPS = (
@@ -582,8 +592,9 @@ def discover(now=None, force=False):
     seen = set()
     skipped = {"sensitive": 0, "small": 0, "own_build": 0}
     min_bytes = int(_env_float("WB_VRAM_TIER_DISCOVER_MIN_MIB", DISCOVER_MIN_MIB) * 1048576)
+    generic_bytes = int(_env_float("WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB", 8.0) * 1048576)
 
-    def _add(p, cat):
+    def _add(p, cat, min_b=None):
         ap = os.path.abspath(p)
         if ap in seen or os.path.islink(ap) or not os.path.isdir(ap):
             return
@@ -594,19 +605,20 @@ def discover(now=None, force=False):
             skipped["own_build"] += 1
             return
         size = _dir_size(ap, limit=4 << 30)
-        if size < min_bytes:
+        if size < (min_bytes if min_b is None else max(min_bytes, min_b)):
             skipped["small"] += 1
             return
         seen.add(ap)
         items.append({"key": auto_key(ap), "category": cat, "path": ap,
                       "size_mib": round(size / 1048576.0, 2), "auto": True})
 
-    # 1) ~/.cache 与 ~/Library/Caches 下的开发/工具缓存
+    # 1) ~/.cache 与 ~/Library/Caches 下的开发/工具缓存（+ ~/Library/Caches 通用应用缓存 ≥8MiB）
     for root in (os.path.join(home, ".cache"), os.path.join(home, "Library", "Caches")):
         try:
             names = sorted(os.listdir(root))
         except OSError:
             continue
+        is_lib_cache = os.path.basename(root) == "Caches"
         for name in names:
             p = os.path.join(root, name)
             if os.path.islink(p) or not os.path.isdir(p):
@@ -616,12 +628,30 @@ def discover(now=None, force=False):
                 continue
             if low in DEV_CACHE_NAMES or low.endswith("-cache") or "-cache-" in low:
                 _add(p, "自动发现·工具缓存")
+            elif is_lib_cache and low not in CACHE_DENY_NAMES and not name.startswith("."):
+                _add(p, "自动发现·应用缓存", min_b=generic_bytes)
 
     # 2) 项目根下的构建目录（深度 ≤4，命中即剪枝，不进入其内部继续找）
+    #    扫描全部顶层非隐藏目录（而不只固定 PROJ_ROOTS），覆盖任意命名的项目根。
+    roots = []
+    seen_roots = set()
     for rn in PROJ_ROOTS:
-        root = os.path.join(home, rn)
-        if not os.path.isdir(root) or os.path.islink(root):
-            continue
+        rp = os.path.abspath(os.path.join(home, rn))
+        if rp not in seen_roots and os.path.isdir(rp) and not os.path.islink(rp):
+            seen_roots.add(rp)
+            roots.append(rp)
+    try:
+        for name in sorted(os.listdir(home)):
+            if name.startswith(".") or name in DISCOVER_SKIP_NAMES or name in PROJ_ROOTS:
+                continue
+            rp = os.path.abspath(os.path.join(home, name))
+            if rp in seen_roots or os.path.islink(rp) or not os.path.isdir(rp):
+                continue
+            seen_roots.add(rp)
+            roots.append(rp)
+    except OSError:
+        pass
+    for root in roots:
         stack = [(root, 0)]
         while stack:
             cur, depth = stack.pop()

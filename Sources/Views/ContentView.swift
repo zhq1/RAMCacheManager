@@ -488,6 +488,7 @@ struct VramSettingsCard: View {
 /// 与内存盘「读写」面板同层级展示显存热缓存仪表：显存读/写、真实硬盘读/写（恒为 0）、与内存盘交互说明。
 struct VramMetricsCard: View {
     @ObservedObject var vram = VramAccelerator.shared
+    @State private var showNotes = false
 
     var body: some View {
         SectionCard(title: "显存加速（预研）",
@@ -516,22 +517,28 @@ struct VramMetricsCard: View {
                     writeSub: "写 \(vram.realDiskWriteOps) 次",
                     writeTint: cPurple,
                     writeHint: "显存热缓存写入真实硬盘的字节数：恒为 0。不落盘、不回写 SSD；关闭只释放显存，仅两个开关偏好写系统偏好。")
-                Text(vram.cacheSummary)
-                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(vram.mirrorSummary)
-                    .font(.caption2).foregroundColor(cSub)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(vram.totalsSummary)
-                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(vram.ramDiskSummary)
-                    .font(.caption2).foregroundColor(cSub)
-                    .fixedSize(horizontal: false, vertical: true)
+                CollapsibleBox(title: "展开口径与诊断明细",
+                               icon: "info.circle.fill", tint: cPurple,
+                               expanded: $showNotes) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(vram.cacheSummary)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(vram.mirrorSummary)
+                            .font(.system(size: 11)).foregroundColor(cSub)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(vram.totalsSummary)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(vram.ramDiskSummary)
+                            .font(.system(size: 11)).foregroundColor(cSub)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if !vram.enabled {
                     Text(vram.available ? "已手动关闭：不分配显存；默认开启，重新打开即可恢复热索引镜像。"
                                         : vram.statusReason)
-                        .font(.caption2).foregroundColor(vram.available ? cSub : cAmber)
+                        .font(.system(size: 11)).foregroundColor(vram.available ? cSub : cAmber)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -655,6 +662,22 @@ struct VramVolumeSettingsCard: View {
 /// 显存卷占用与读写速率直观展示（与显存加速热缓存卡分开：这是真实的 NFS 显存卷）。
 struct VramVolumeMetricsCard: View {
     @ObservedObject var vol = VramVolumeModel.shared
+    @State private var showTierRows = false
+    @State private var showClients = false
+
+    /// 有效数据量（dataMiB，文件内容合计）与 1 MiB 块占用（allocatedMiB）分开显示；旧服务未上报 data_mib 时只显示块占用。
+    private var usageDataText: String {
+        vol.dataMiB > 0
+            ? String(format: "有效数据 %.1f MiB · 块占用 %.1f MiB", vol.dataMiB, vol.allocatedMiB)
+            : String(format: "块占用 %.1f MiB", vol.allocatedMiB)
+    }
+    /// 显存卷今日读写累计 / 均速 / 累计 / 本次计数（4 行以内，避免磁贴 detail 截断）。
+    private var ratesDetail: String {
+        let today = vol.todayHasStats
+            ? "今日 ↑ \(VramAccelerator.byteText(Int(vol.todayReadBytes))) · ↓ \(VramAccelerator.byteText(Int(vol.todayWriteBytes)))\n均速 ↑ \(VramVolumeModel.rate(vol.todayAvgReadBps)) · ↓ \(VramVolumeModel.rate(vol.todayAvgWriteBps))"
+            : "今日累计 读取中…（服务未上报当日统计）"
+        return "\(today)\n累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))\n本次读 \(vol.reads) 次 · 写 \(vol.writes) 次"
+    }
 
     private var ratio: Double {
         guard vol.enabled, vol.quotaMiB > 0 else { return 0 }
@@ -677,12 +700,12 @@ struct VramVolumeMetricsCard: View {
                                     ? String(format: "%.1f / %d MiB", vol.usedMiB, vol.quotaMiB)
                                     : (vol.enabled ? "启动中…" : "未开启"),
                                detail: vol.enabled
-                                    ? String(format: "已分配 %.1f MiB · 文件 %d 个\n%@", vol.allocatedMiB, vol.fileCount, vol.stateSummary)
+                                    ? String(format: "%@ · 文件 %d 个\n%@", usageDataText, vol.fileCount, vol.stateSummary)
                                     : "打开开关后自动挂载\n按默认内存盘规则运行",
                                tint: cPurple, progress: ratio, id: "vramTileUsage")
                     MetricTile(icon: "arrow.up.arrow.down", title: "显存卷读写",
                                value: "↑ \(VramVolumeModel.rate(vol.readBps)) · ↓ \(VramVolumeModel.rate(vol.writeBps))",
-                               detail: "累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))\n本次读 \(vol.reads) 次 · 写 \(vol.writes) 次",
+                               detail: ratesDetail,
                                tint: cLightBlue, id: "vramTileRates")
                     MetricTile(icon: "display", title: "GPU 显存 · 系统口径",
                                value: gpuTotal > 0
@@ -707,10 +730,10 @@ struct VramVolumeMetricsCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "chart.bar.fill")
                             .font(.system(size: 11.5, weight: .bold)).foregroundColor(cGreen)
-                        Text("GPU 显存构成").font(.system(size: 10.5, weight: .semibold)).foregroundColor(cSub)
+                        Text("GPU 显存构成").font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
                         Spacer(minLength: 4)
                         Text(String(format: "活跃 %.0f + 可回收 %.0f + 空闲 %.0f = %.0f MiB", vol.gpuInUseMiB, vol.gpuReclaimMiB, vol.gpuFreeMiB, gpuTotal))
-                            .font(.system(size: 10, design: .monospaced)).foregroundColor(cText)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cText)
                             .lineLimit(1).minimumScaleFactor(0.65)
                     }
                     GeometryReader { g in
@@ -734,7 +757,7 @@ struct VramVolumeMetricsCard: View {
                                    value: String(format: "%.1f MiB", vol.gpuFreeMiB), tint: cGreen, id: "vramChipGpuFree")
                     }
                     Text("口径说明：系统 GPU 显存为全部进程合计（活跃 + 系统可回收纹理缓存 + 空闲），不是显存卷自身占用；显存卷自身占用见下方「显存卷占用」。")
-                        .font(.system(size: 10)).foregroundColor(cSub)
+                        .font(.system(size: 11)).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("vramVolGpuScope")
                 }
@@ -753,32 +776,37 @@ struct VramVolumeMetricsCard: View {
                         StatusChip(icon: "magnifyingglass.circle.fill", label: "自动发现",
                                    value: tierDiscoverText, tint: cLightBlue, id: "vramChipDiscover")
                     }
-                    if !vol.tierEntries.isEmpty {
-                        ForEach(Array(vol.tierEntries.prefix(6))) { e in
-                            TierEntryRow(icon: tierSymbol(e.tier), name: e.name,
-                                         tag: "\(e.category) · \(e.tier == "vram" ? "显存" : (e.tier == "ram" ? "内存盘" : "物理盘"))",
-                                         value: String(format: "%.1f MiB", e.bytesMiB),
-                                         reason: e.reason.isEmpty ? e.status : e.reason,
-                                         tint: tierTintColor(e.tier), id: "vramVolTierRow")
-                        }
-                    }
-                    if !vol.tierSkipped.isEmpty {
-                        ForEach(Array(vol.tierSkipped.prefix(4))) { s in
-                            TierEntryRow(icon: "exclamationmark.triangle.fill", name: s.name,
-                                         tag: "未纳入 · \(s.heat == "hot" ? "热写" : (s.realtime ? "实时" : "冷缓存"))",
-                                         value: String(format: "%.0f MiB", s.sizeMiB),
-                                         reason: s.reason, tint: cAmber, id: "vramVolSkipRow")
+                    if !vol.tierEntries.isEmpty || !vol.tierSkipped.isEmpty {
+                        let skippedNote = vol.tierSkipped.isEmpty ? "" : " · 未纳入 \(vol.tierSkipped.count) 项"
+                        CollapsibleBox(title: "展开 \(vol.tierEntries.count) 项放置明细\(skippedNote)",
+                                       icon: "list.bullet.rectangle.portrait.fill", tint: cPurple,
+                                       expanded: $showTierRows) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(vol.tierEntries.prefix(6))) { e in
+                                    TierEntryRow(icon: tierSymbol(e.tier), name: e.name,
+                                                 tag: "\(e.category) · \(e.tier == "vram" ? "显存" : (e.tier == "ram" ? "内存盘" : "物理盘"))",
+                                                 value: String(format: "%.1f MiB", e.bytesMiB),
+                                                 reason: e.reason.isEmpty ? e.status : e.reason,
+                                                 tint: tierTintColor(e.tier), id: "vramVolTierRow")
+                                }
+                                ForEach(Array(vol.tierSkipped.prefix(4))) { s in
+                                    TierEntryRow(icon: "exclamationmark.triangle.fill", name: s.name,
+                                                 tag: "未纳入 · \(s.heat == "hot" ? "热写" : (s.realtime ? "实时" : "冷缓存"))",
+                                                 value: String(format: "%.0f MiB", s.sizeMiB),
+                                                 reason: s.reason, tint: cAmber, id: "vramVolSkipRow")
+                                }
+                            }
                         }
                     }
                 }
 
                 HStack(spacing: 4) {
-                    Text("显存卷占用").font(.system(size: 10.5, weight: .semibold)).foregroundColor(cSub)
+                    Text("显存卷占用").font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
                     Spacer(minLength: 4)
                     Text(vol.enabled && vol.quotaMiB > 0
-                         ? String(format: "已用 %.1f MiB / 配额 %d MiB（已分配 %.1f MiB）", vol.usedMiB, vol.quotaMiB, vol.allocatedMiB)
+                         ? String(format: "已用 %.1f / 配额 %d MiB · 块占用 %.1f MiB", vol.usedMiB, vol.quotaMiB, vol.allocatedMiB)
                          : "未开启")
-                        .font(.system(size: 10, design: .monospaced)).foregroundColor(cText)
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cText)
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
                 GeometryReader { g in
@@ -791,69 +819,71 @@ struct VramVolumeMetricsCard: View {
                 .frame(height: 6)
                 .accessibilityIdentifier("vramVolUsageBar")
                 Text(vol.gpuSummary)
-                    .font(.system(size: 10, design: .monospaced)).foregroundColor(cSub)
+                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramVolGpuMetric")
                 if vol.enabled {
                     Text("本次挂载：读 \(vol.reads) 次 · 写 \(vol.writes) 次 · 文件 \(vol.fileCount) 个 · 已运行 \(vol.uptimeText)")
-                        .font(.system(size: 10, design: .monospaced)).foregroundColor(cSub)
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("vramVolCounters")
                 }
-                Group {
-                    HStack(spacing: 4) {
-                        Image(systemName: "app.connected.to.app.below.fill")
-                            .font(.system(size: 11, weight: .bold)).foregroundColor(cPurple)
-                        Text(vol.gpuClientSummary)
-                            .font(.system(size: 10.5, weight: .semibold)).foregroundColor(cSub)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                    .accessibilityIdentifier("vramVolGpuClientsTitle")
-                    if !vol.gpuClients.isEmpty {
-                        ForEach(Array(vol.gpuClients.prefix(6))) { c in
-                            HStack(spacing: 6) {
-                                Image(systemName: "gearshape.2.fill")
-                                    .font(.system(size: 10.5)).foregroundColor(cPurple.opacity(0.9))
-                                Text(c.name).font(.system(size: 11, weight: .medium)).foregroundColor(cText).lineLimit(1)
-                                Text("pid \(c.pid)").font(.system(size: 10, design: .monospaced)).foregroundColor(cSub)
-                                Spacer(minLength: 4)
-                                Text("×\(c.clients) 客户端").font(.system(size: 10.5, design: .monospaced)).foregroundColor(cPurple)
-                            }
-                            .accessibilityIdentifier("vramVolGpuClientRow")
+                CollapsibleBox(title: "展开 GPU 调用进程（\(vol.gpuClients.count)）与卷内容（\(vol.vramDirs.count) 个目录）明细",
+                               icon: "list.bullet.indent", tint: cPurple,
+                               expanded: $showClients) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "app.connected.to.app.below.fill")
+                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cPurple)
+                            Text(vol.gpuClientSummary)
+                                .font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                    }
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 11, weight: .bold)).foregroundColor(cPurple)
-                        Text(vol.vramContentSummary)
-                            .font(.system(size: 10.5, weight: .semibold)).foregroundColor(cSub)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                    .accessibilityIdentifier("vramVolContentTitle")
-                    if vol.mounted && !vol.vramDirs.isEmpty {
-                        ForEach(Array(vol.vramDirs.prefix(5))) { d in
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 10.5)).foregroundColor(cSub)
-                                Text(d.name).font(.system(size: 11, design: .monospaced)).foregroundColor(cText).lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(String(format: "%.1f MiB · %d 文件", d.bytes / 1048576.0, d.files))
-                                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                        .accessibilityIdentifier("vramVolGpuClientsTitle")
+                        if !vol.gpuClients.isEmpty {
+                            ForEach(Array(vol.gpuClients.prefix(6))) { c in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "gearshape.2.fill")
+                                        .font(.system(size: 11)).foregroundColor(cPurple.opacity(0.9))
+                                    Text(c.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(cText).lineLimit(1)
+                                    Text("pid \(c.pid)").font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                                    Spacer(minLength: 4)
+                                    Text("×\(c.clients) 客户端").font(.system(size: 11, design: .monospaced)).foregroundColor(cPurple)
+                                }
+                                .accessibilityIdentifier("vramVolGpuClientRow")
                             }
-                            .accessibilityIdentifier("vramVolContentRow")
+                        }
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cPurple)
+                            Text(vol.vramContentSummary)
+                                .font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("vramVolContentTitle")
+                        if vol.mounted && !vol.vramDirs.isEmpty {
+                            ForEach(Array(vol.vramDirs.prefix(5))) { d in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 11)).foregroundColor(cSub)
+                                    Text(d.name).font(.system(size: 11.5, design: .monospaced)).foregroundColor(cText).lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(String(format: "%.1f MiB · %d 文件", d.bytes / 1048576.0, d.files))
+                                        .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                                }
+                                .accessibilityIdentifier("vramVolContentRow")
+                            }
                         }
                     }
                 }
                 if !vol.lastError.isEmpty {
                     Text(vol.lastError)
-                        .font(.caption).foregroundColor(cRed)
+                        .font(.system(size: 11)).foregroundColor(cRed)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if !vol.enabled {
                     Text(vol.installed ? "显存卷未开启：在「设置 → 显存卷」打开开关即可挂载（无需密码）。"
                                        : "显存卷守护未安装：在「设置 → 显存卷」授权一次即可。")
-                        .font(.caption).foregroundColor(cSub)
+                        .font(.system(size: 11)).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

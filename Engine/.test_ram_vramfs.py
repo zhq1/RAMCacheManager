@@ -623,5 +623,63 @@ class VramfsTests(unittest.TestCase):
                 st.close()
 
 
+    def test_v22_daily_counters_rollover_recovery_and_data_mib(self):
+        """V22：显存卷当日累计（跨日归零、同日重启续接、增量累加）与 data_mib（有效数据，区别于 1MiB 块占用）。"""
+        import time as _time
+        import tempfile
+        v = self.v
+        now = _time.time()
+        day = v._stats_day(now)
+        d0 = v.daily_update(None, now, 1000, 200)
+        self.assertEqual((d0["day"], d0["read"], d0["write"]), (day, 1000, 200))
+        d1 = v.daily_update(d0, now + 1, 4000, 900)
+        self.assertEqual((d1["read"], d1["write"]), (4000, 900))
+        # 计数器回退（服务重启从 0 起）：增量按新值累加，不出现负数
+        d2 = v.daily_update(d1, now + 2, 500, 100)
+        self.assertEqual((d2["read"], d2["write"]), (4500, 1000))
+        # 跨日：从 0 重新累计，只计跨日后的新增
+        d3 = v.daily_update(d2, now + 86400, 500, 100)
+        self.assertNotEqual(d3["day"], day)
+        self.assertEqual((d3["read"], d3["write"]), (0, 0))
+        d4 = v.daily_update(d3, now + 86400 + 1, 700, 300)
+        self.assertEqual((d4["read"], d4["write"]), (200, 200))
+
+        # stats_snapshot 输出今日字段 + data_mib（256KiB 文件数据，块占用仍 1MiB）
+        root, _, _ = self.mount_mnt()
+        fh = self.create(root, b"daily.bin")
+        payload = b"D" * (256 << 10)
+        self.assertEqual(struct.unpack_from(">I", self.write(fh, 0, payload), 0)[0], 0)
+        st = self.store
+        prev = [_time.time() - 1.0, 0, 0]
+        snap = v.stats_snapshot(st, self.vfs, self.srv, _time.time() - 2.0, prev)
+        self.assertEqual(snap["day"], day)
+        self.assertEqual(snap["today_read_bytes"], snap["read_bytes"])
+        self.assertEqual(snap["today_write_bytes"], (256 << 10))
+        self.assertAlmostEqual(snap["data_mib"], 0.25, places=3)
+        self.assertEqual(snap["used_mib"], 1.0)
+        # 传入 daily 状态时连续快照累加增量
+        daily = {"day": snap["day"], "read": snap["today_read_bytes"],
+                 "write": snap["today_write_bytes"], "last_r": snap["read_bytes"],
+                 "last_w": snap["write_bytes"]}
+        self.assertEqual(struct.unpack_from(">I", self.write(fh, 256 << 10, payload), 0)[0], 0)
+        snap2 = v.stats_snapshot(st, self.vfs, self.srv, _time.time() - 2.0, prev, daily=daily)
+        self.assertEqual(snap2["today_write_bytes"], (512 << 10))
+        self.assertAlmostEqual(snap2["data_mib"], 0.5, places=3)
+
+        # 同日重启续接：旧 stats 的 today_* 作为基数，新进程从 0 起叠加
+        with tempfile.TemporaryDirectory() as td:
+            sf = os.path.join(td, "vramfs_stats.json")
+            with open(sf, "w", encoding="utf-8") as f:
+                import json as _json
+                _json.dump({"day": day, "today_read_bytes": 8192, "today_write_bytes": 4096}, f)
+            seeded = v._seed_daily(sf, now + 5)
+            self.assertEqual((seeded["read"], seeded["write"], seeded["last_r"], seeded["last_w"]),
+                             (8192, 4096, 0, 0))
+            d5 = v.daily_update(seeded, now + 5, 300, 100)
+            self.assertEqual((d5["read"], d5["write"]), (8492, 4196))
+            # 跨日旧 stats 不续接
+            self.assertIsNone(v._seed_daily(sf, now + 90000))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

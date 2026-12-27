@@ -7025,6 +7025,44 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         # 卷重建后 Chrome 至少会重新创建目标目录；Chrome 运行中也只 mkdir 不替换软链
         self.assertNotIn("rm -f \"$src\"", link_fn)
 
+    def test_u183_io_vram_avg_collapsible_and_runtime_fallback(self):
+        """U183：读写卡显存盘行+内存盘/显存盘今日均速、实时大字；面板明细可折叠；内存盘写满时运行时指标兜底。"""
+        core = read(SRC)
+        cv = read(CONTENTVIEW)
+        io = read(os.path.join(ROOT, "Engine", ".ram_io.py"))
+        vol = read(os.path.join(ROOT, "Engine", ".ram_vramfs.py"))
+        for needle in ('label: "显存盘"', 'icon: "sparkles.rectangle.stack.fill"',
+                       'readAvg: "均读 "', 'writeAvg: "均写 "',
+                       'let ramAvgR = fmtRate(', 'let ramAvgW = fmtRate(',
+                       'let vramAvgR = vv.todayHasStats ? "均读 "',
+                       'let vramAvgW = vv.todayHasStats ? "均写 "',
+                       'todayAvgReadBps', 'todayAvgWriteBps',
+                       'rateColumn(arrow: "arrow.up.circle.fill"',
+                       'rateColumn(arrow: "arrow.down.circle.fill"',
+                       'size: 17.5, weight: .heavy'):
+            self.assertIn(needle, core, needle)
+        for needle in ("struct CollapsibleBox", "DisclosureGroup(isExpanded:",
+                       "private var showPartitions = false", "private var showSchedule = false",
+                       "private var showProjects = false", "private var showClean = false"):
+            self.assertIn(needle, core, needle)
+        for needle in ("expanded: $showTierRows", "expanded: $showClients", "expanded: $showNotes",
+                       "usageDataText", "vol.dataMiB > 0", "todayHasStats", "今日累计 读取中"):
+            self.assertIn(needle, cv, needle)
+        vd = read(os.path.join(ROOT, "Engine", ".ram_vramfs_daemon.py"))
+        for needle in ('"today_read_bytes"', '"today_write_bytes"', '"data_mib"', '"day"'):
+            self.assertIn(needle, vd, needle)
+        for needle in ('"today_read_bytes"', '"today_write_bytes"', '"data_mib"'):
+            self.assertIn(needle, vol, needle)
+        for needle in ("_runtime_fallback_dir", "_write_runtime_json", "_read_runtime_json",
+                       "_kernel_runtime_fallback", "_phys_runtime_fallback", "WB_RAM_IO_RUNTIME_FALLBACK_DIR"):
+            self.assertIn(needle, io, needle)
+        for needle in ("WB_RAM_IO_RUNTIME_FALLBACK_DIR", "readObjAt(fbDir", "tb > ta ? b : a"):
+            self.assertIn(needle, core, needle)
+        self.assertIn("_PYBYTEARRAY_NEW(None, length)", vol)
+        tier = read(os.path.join(ROOT, "Engine", ".ram_vram_tier.py"))
+        for needle in ("CACHE_DENY_NAMES", "WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB", "seen_roots"):
+            self.assertIn(needle, tier, needle)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

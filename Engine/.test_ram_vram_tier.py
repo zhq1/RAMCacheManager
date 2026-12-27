@@ -47,7 +47,8 @@ class VramTierTests(unittest.TestCase):
                   "WB_VRAM_TIER_TARGETS", "WB_VRAM_TIER_SCAN_HOME", "WB_VRAM_TIER_AUTO_DISCOVER",
                   "WB_VRAM_TIER_MEM_AVAIL_MIB", "WB_VRAM_TIER_RAM_BUDGET_MIB",
                   "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_RAM_SHARE",
-                  "WB_VRAM_TIER_DISCOVER_MIN_MIB"):
+                  "WB_VRAM_TIER_DISCOVER_MIN_MIB",
+                  "WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB"):
             os.environ.pop(k, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -567,6 +568,38 @@ class VramTierTests(unittest.TestCase):
         self.assertEqual(len(sk), 1, rep["skipped"])
         self.assertIn("超过显存卷上限", sk[0]["reason"])
         self.assertAlmostEqual(sk[0]["size_mib"], true_mib, places=2)
+
+
+    def test_t20_discover_top_level_arbitrary_projects_and_generic_caches(self):
+        """T20：自动发现覆盖任意顶层项目目录与 ~/Library/Caches 通用应用缓存；系统缓存/小目录排除。"""
+        m = self.m
+        fake = os.path.join(self.root, "fake20")
+        big = b"x" * (1200 * 1024)
+        proj = self._files(os.path.join(fake, "ArbitraryProj", "sub", "target"), {"debug/a.rlib": big})
+        generic = self._files(os.path.join(fake, "Library", "Caches", "SomeAppData"), {"blob.bin": big})
+        denied = self._files(os.path.join(fake, "Library", "Caches", "PassKit"), {"blob.bin": big})
+        small = self._files(os.path.join(fake, "Library", "Caches", "TinyAppData"), {"blob.bin": b"x" * 1024})
+        hidden = self._files(os.path.join(fake, ".hidden", "target"), {"a.o": big})
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_SCAN_HOME"] = fake
+        os.environ["WB_VRAM_TIER_DISCOVERED"] = os.path.join(self.state, "vram_tier_discovered20.json")
+        os.environ["WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB"] = "1.0"
+        old_root = m.REPO_BUILD_ROOT
+        m.REPO_BUILD_ROOT = os.path.join(self.state, "own_build")
+        try:
+            disc = m.discover(force=True)
+            paths = {it["path"]: it for it in disc["items"]}
+            self.assertIn(os.path.abspath(proj), paths, "任意顶层项目中的 target 应被发现")
+            self.assertEqual(paths[os.path.abspath(proj)]["category"], "自动发现·构建产物")
+            self.assertIn(os.path.abspath(generic), paths, "~/Library/Caches 通用应用缓存应被发现")
+            self.assertEqual(paths[os.path.abspath(generic)]["category"], "自动发现·应用缓存")
+            self.assertNotIn(os.path.abspath(denied), paths, "系统框架缓存（PassKit 等）不得发现")
+            self.assertNotIn(os.path.abspath(small), paths, "小于阈值的缓存不得发现")
+            self.assertNotIn(os.path.abspath(hidden), paths, "隐藏顶层目录不得扫描")
+            self.assertGreaterEqual(disc["skipped"]["small"], 1)
+        finally:
+            m.REPO_BUILD_ROOT = old_root
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ final class VramVolumeModel: ObservableObject {
     }()
     static let desiredPath = stateDir + "/vramfs_desired.json"
     static let statusPath = stateDir + "/vramfs_status.json"
+    static let statsPath = stateDir + "/vramfs_stats.json"
 
     // 用户期望（desired.json，App 独占写入）
     @Published private(set) var enabled: Bool = false
@@ -88,6 +89,12 @@ final class VramVolumeModel: ObservableObject {
     @Published private(set) var writeBytes: Double = 0
     @Published private(set) var readBps: Double = 0
     @Published private(set) var writeBps: Double = 0
+    // 当日累计（来自 vramfs_stats.json 的 today_* 字段；同日重启续接、跨日归零）
+    @Published private(set) var todayReadBytes: Double = 0
+    @Published private(set) var todayWriteBytes: Double = 0
+    @Published private(set) var todayHasStats: Bool = false
+    // 卷内有效数据（文件大小之和；区别于按 1MiB 块分配的 usedMiB/allocatedMiB）
+    @Published private(set) var dataMiB: Double = 0
     @Published private(set) var fileCount: Int = 0
     @Published private(set) var serverPid: Int = 0
     @Published private(set) var lastError: String = ""
@@ -143,8 +150,11 @@ final class VramVolumeModel: ObservableObject {
     private var manualWork: DispatchWorkItem?
     private var lastSignature: String = ""
     private var lastTierSig: String = ""
+    private var lastStatsSig: String = ""
     private var lastGpuFetch: TimeInterval = 0
     private var lastClientsFetch: TimeInterval = 0
+    private var lastContentScan: TimeInterval = 0
+    private var lastContentKey: String = ""
     private var lastDesiredRaw: String = ""
 
     init() {
@@ -434,9 +444,58 @@ final class VramVolumeModel: ObservableObject {
         tierUpdatedAt = ts
     }
 
+    private static func dayString(_ d: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: d)
+    }
+
+    /// 读取显存服务每秒写入的统计快照：当日累计读写与有效数据量。
+    /// 旧版服务无 today_* 字段时：若服务是今天启动的，则本次挂载累计即今日累计。
+    private func loadVramStats() {
+        var tr = 0.0, tw = 0.0, dm = 0.0
+        var has = false
+        let today = Self.dayString()
+        if let data = FileManager.default.contents(atPath: Self.statsPath),
+           let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            dm = Self.num(j, "data_mib")
+            if let day = j["day"] as? String, !day.isEmpty {
+                if day == today {
+                    tr = Self.num(j, "today_read_bytes")
+                    tw = Self.num(j, "today_write_bytes")
+                    has = true
+                }
+            } else if j["today_read_bytes"] != nil {
+                tr = Self.num(j, "today_read_bytes")
+                tw = Self.num(j, "today_write_bytes")
+                has = true
+            }
+        }
+        if !has && mounted && uptimeS > 0 {
+            let started = Date().timeIntervalSince1970 - uptimeS
+            if Self.dayString(Date(timeIntervalSince1970: started)) == today {
+                tr = readBytes
+                tw = writeBytes
+                has = true
+            }
+        }
+        if !mounted && !statusEnabled {
+            tr = 0; tw = 0; has = false; dm = 0
+        }
+        let sig = "\(has)|\(Int(tr))|\(Int(tw))|\(String(format: "%.2f", dm))|\(mounted)|\(statusEnabled)"
+        if sig == lastStatsSig { return }
+        lastStatsSig = sig
+        todayReadBytes = tr
+        todayWriteBytes = tw
+        todayHasStats = has
+        dataMiB = dm
+    }
+
     func refresh() {
         let now = Date().timeIntervalSince1970
         loadTierStatus()
+        loadVramStats()
         syncDesiredFromDisk()
         guard let data = FileManager.default.contents(atPath: Self.statusPath),
               let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -538,6 +597,14 @@ final class VramVolumeModel: ObservableObject {
         lastGpuFetch = now
         let mp = mountPoint
         let mountedNow = mounted
+        // 内容明细只在挂载且用量变化或满 20s 时扫描，避免每 3s 全卷枚举制造大量 NFS RPC
+        let contentKey = "\(mountedNow)|\(Int(usedMiB))|\(Int(allocatedMiB))|\(quotaMiB)"
+        let nowMain = Date().timeIntervalSince1970
+        let scanContent = mountedNow && (nowMain - lastContentScan >= 20.0 || contentKey != lastContentKey)
+        if scanContent {
+            lastContentScan = nowMain
+            lastContentKey = contentKey
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
@@ -572,36 +639,40 @@ final class VramVolumeModel: ObservableObject {
                 if let f = val("\"vramFreeBytes\"=(\\d+)", in: statsLine) { free = f / 1048576.0 }
                 break
             }
-            // 显存卷内容明细（仅挂载时扫描；卷很小，跳过隐藏文件）
-            var dirBytes: [String: (Double, Int)] = [:]
-            var fileList: [(String, Double)] = []
-            if mountedNow, let en = FileManager.default.enumerator(at: URL(fileURLWithPath: mp, isDirectory: true),
-                                                                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                                                                  options: [.skipsHiddenFiles]) {
-                var n = 0
-                for case let u as URL in en {
-                    n += 1
-                    if n > 6000 { break }
-                    guard let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                          v.isRegularFile == true else { continue }
-                    let size = Double(v.fileSize ?? 0)
-                    let rel = u.path.hasPrefix(mp) ? String(u.path.dropFirst(mp.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : u.lastPathComponent
-                    let top = rel.split(separator: "/").first.map(String.init) ?? "(root)"
-                    var e = dirBytes[top] ?? (0, 0)
-                    e.0 += size; e.1 += 1
-                    dirBytes[top] = e
-                    fileList.append((rel, size))
+            // 显存卷内容明细（按需扫描；跳过隐藏文件，最多 6000 项）
+            var dirsOut: [VramDirUsage]? = nil
+            var topOut: [VramFileUsage]? = nil
+            if scanContent {
+                var dirBytes: [String: (Double, Int)] = [:]
+                var fileList: [(String, Double)] = []
+                if let en = FileManager.default.enumerator(at: URL(fileURLWithPath: mp, isDirectory: true),
+                                                          includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                                                          options: [.skipsHiddenFiles]) {
+                    var n = 0
+                    for case let u as URL in en {
+                        n += 1
+                        if n > 6000 { break }
+                        guard let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                              v.isRegularFile == true else { continue }
+                        let size = Double(v.fileSize ?? 0)
+                        let rel = u.path.hasPrefix(mp) ? String(u.path.dropFirst(mp.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : u.lastPathComponent
+                        let top = rel.split(separator: "/").first.map(String.init) ?? "(root)"
+                        var e = dirBytes[top] ?? (0, 0)
+                        e.0 += size; e.1 += 1
+                        dirBytes[top] = e
+                        fileList.append((rel, size))
+                    }
                 }
+                dirsOut = dirBytes.map { VramDirUsage(name: $0.key, bytes: $0.value.0, files: $0.value.1) }
+                    .sorted { $0.bytes > $1.bytes }
+                topOut = Array(fileList.sorted { $0.1 > $1.1 }.prefix(4)
+                    .map { VramFileUsage(path: $0.0, bytes: $0.1) })
             }
-            let dirs = dirBytes.map { VramDirUsage(name: $0.key, bytes: $0.value.0, files: $0.value.1) }
-                .sorted { $0.bytes > $1.bytes }
-            let topFiles = fileList.sorted { $0.1 > $1.1 }.prefix(4)
-                .map { VramFileUsage(path: $0.0, bytes: $0.1) }
 
-            // GPU 调用进程（每 6s 拉一次，避免高频读大 ioreg）
+            // GPU 调用进程（每 20s 拉一次：ioreg -l -w 0 输出很大，降低频率减少 CPU/IO 开销）
             var clients: [GpuClientUsage]? = nil
             let nowT = Date().timeIntervalSince1970
-            if nowT - (self?.lastClientsFetch ?? 0) >= 6.0 {
+            if nowT - (self?.lastClientsFetch ?? 0) >= 20.0 {
                 self?.lastClientsFetch = nowT
                 let p2 = Process()
                 p2.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
@@ -632,8 +703,8 @@ final class VramVolumeModel: ObservableObject {
                 self?.gpuInUseMiB = used
                 self?.gpuReclaimMiB = reclaim
                 self?.gpuFreeMiB = free
-                self?.vramDirs = mountedNow ? dirs : []
-                self?.vramTopFiles = mountedNow ? Array(topFiles) : []
+                if let d = dirsOut { self?.vramDirs = d }
+                if let t = topOut { self?.vramTopFiles = t }
                 if let c = clients { self?.gpuClients = c }
             }
         }
@@ -683,6 +754,20 @@ final class VramVolumeModel: ObservableObject {
         if s < 3600 { return "\(s / 60) 分 \(s % 60) 秒" }
         return "\(s / 3600) 时 \((s % 3600) / 60) 分"
     }
+
+    /// 今日已过秒数（用于今日平均 IO 速度 = 今日累计字节 / 今日已过秒数）
+    private var secondsSinceDayStart: Double {
+        let now = Date()
+        let start = Calendar.current.startOfDay(for: now)
+        return max(1.0, now.timeIntervalSince(start))
+    }
+
+    var todayReadMiB: Double { todayReadBytes / 1048576.0 }
+    var todayWriteMiB: Double { todayWriteBytes / 1048576.0 }
+
+    /// 今日平均读/写速度（字节/秒）：今日累计 / 今日已过秒数；无今日数据时为 0
+    var todayAvgReadBps: Double { todayHasStats ? todayReadBytes / secondsSinceDayStart : 0 }
+    var todayAvgWriteBps: Double { todayHasStats ? todayWriteBytes / secondsSinceDayStart : 0 }
 
     /// 系统口径 GPU 显存总量 = 活跃已用 + 系统可回收缓存 + 空闲（设备总量近似）
     var gpuTotalMiB: Double { gpuInUseMiB + gpuReclaimMiB + gpuFreeMiB }

@@ -48,11 +48,62 @@ BACKING_EVENT_KEEP = 120.0
 KERNEL_RUNTIME = os.environ.get(
     "WB_RAM_IO_KERNEL_RUNTIME",
     os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"), ".wb_runtime", "ram_io_kernel.json"))
+# 内存盘写满（ENOSPC）时 runtime 无法更新会导致实时速率整屏冻结（source=runtime-stale）。
+# 备选目录见 _runtime_fallback_dir()：物理盘上的小型 runtime 目录，仅在内存盘写入失败时兜底，正常时零 SSD 写入。
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
 KERNEL_RUNTIME_MAX_AGE = float(os.environ.get("WB_RAM_IO_KERNEL_MAX_AGE", "8"))
 KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_PERSIST_INTERVAL", "15"))
 _LAST_KERNEL_PERSIST = 0.0
 PHYS_KERNEL_RUNTIME = os.path.join(os.path.dirname(KERNEL_RUNTIME), "ram_io_phys_kernel.json")
+
+
+def _runtime_fallback_dir():
+    """兜底 runtime 目录：优先环境变量；否则与 STATE 同根（RAM_HOME/runtime），测试改 STATE 时自动隔离。"""
+    d = os.environ.get("WB_RAM_IO_RUNTIME_FALLBACK_DIR")
+    if d:
+        return d
+    st = globals().get("STATE") or os.path.join(RAM_HOME, "日志", "ram_io_stats.json")
+    return os.path.join(os.path.dirname(os.path.dirname(st)), "runtime")
+
+
+def _kernel_runtime_fallback():
+    return os.path.join(_runtime_fallback_dir(), "ram_io_kernel.json")
+
+
+def _phys_runtime_fallback():
+    return os.path.join(_runtime_fallback_dir(), "ram_io_phys_kernel.json")
+
+
+def _write_runtime_json(primary, fallback, data):
+    """优先写内存盘 runtime；失败（如内存盘 100% 满 ENOSPC）时写备选 runtime 目录。"""
+    for fp in (primary, fallback):
+        tmp = fp + ".tmp.%d" % os.getpid()
+        try:
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, fp)
+            return True
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            continue
+    return False
+
+
+def _read_runtime_json(primary, fallback):
+    """读 runtime：内存盘与备选目录各读一份，按 ts 取较新且有效的一份。"""
+    a = _json(primary, {})
+    b = _json(fallback, {})
+    a_ok = isinstance(a, dict) and bool(a)
+    b_ok = isinstance(b, dict) and bool(b)
+    if a_ok and b_ok:
+        return b if float(b.get("ts", 0) or 0) > float(a.get("ts", 0) or 0) else a
+    if b_ok:
+        return b
+    return a if a_ok else {}
 # 重启后内存盘 runtime 会被清空，物理盘当日累计必须在 SSD 低频节流留档（约 300B/60s）
 # 才能跨同日重启续接，否则当日读写会在重启瞬间归零。
 PHYS_KERNEL_PERSIST = os.environ.get("WB_RAM_IO_PHYS_PERSIST",
@@ -190,25 +241,23 @@ def _kernel_state_path():
 
 
 def _kernel_lock():
-    """内存盘内轻量文件锁（保证守护与 helper 并发不会重复累计）。"""
-    lp = _kernel_runtime_path() + ".lock"
-    try:
-        os.makedirs(os.path.dirname(lp), exist_ok=True)
-    except OSError:
-        pass
-    try:
-        f = open(lp, "a+")
-    except OSError:
-        return None
-    try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return f
-    except Exception:
+    """轻量文件锁（保证守护与 helper 并发不会重复累计）；内存盘写满打不开锁文件时改用备选目录锁。"""
+    for lp in (_kernel_runtime_path() + ".lock", _kernel_runtime_fallback() + ".lock"):
         try:
-            f.close()
+            os.makedirs(os.path.dirname(lp), exist_ok=True)
+            f = open(lp, "a+")
         except OSError:
-            pass
-        return None
+            continue
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except Exception:
+            try:
+                f.close()
+            except OSError:
+                pass
+            return None
+    return None
 
 
 def _kernel_estimate_today(now):
@@ -238,15 +287,7 @@ def _kernel_write_runtime(now, day, today_r, today_w, rate_r, rate_w, devices):
         "devices": devices,
         "source": "ioreg-kernel",
     }
-    try:
-        os.makedirs(os.path.dirname(fp), exist_ok=True)
-        tmp = fp + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, fp)
-        return True
-    except OSError:
-        return False
+    return _write_runtime_json(fp, _kernel_runtime_fallback(), data)
 
 
 def kernel_sample(now=None, raw=None, force_persist=False):
@@ -276,7 +317,7 @@ def kernel_sample(now=None, raw=None, force_persist=False):
         # 重启/并发恢复：内存盘 runtime（最新 2s 摘要）比节流落盘的 STATE 更新时，先接续 runtime，
         # 避免守护重启后把上次落盘以来的增量重复计入
         try:
-            rt = _json(_kernel_runtime_path(), {})
+            rt = _read_runtime_json(_kernel_runtime_path(), _kernel_runtime_fallback())
             rts = float(rt.get("ts", 0) or 0) if isinstance(rt, dict) else 0.0
         except Exception:
             rt, rts = {}, 0.0
@@ -373,7 +414,7 @@ def kernel_sample(now=None, raw=None, force_persist=False):
 def kernel_summary(now=None, read_state=False):
     """读取内核级今日累计与实时速度（优先内存盘 runtime；过期/缺失回退 state）。"""
     now = now if now is not None else time.time()
-    data = {} if read_state else _json(_kernel_runtime_path(), {})
+    data = {} if read_state else _read_runtime_json(_kernel_runtime_path(), _kernel_runtime_fallback())
     day = time.strftime("%F", time.localtime(now))
     if not data:
         try:
@@ -412,7 +453,7 @@ def kernel_summary(now=None, read_state=False):
 def kernel_runtime_fresh(now=None):
     now = now if now is not None else time.time()
     try:
-        d = _json(_kernel_runtime_path(), {})
+        d = _read_runtime_json(_kernel_runtime_path(), _kernel_runtime_fallback())
         return bool(d) and now - float(d.get("ts", 0) or 0) <= KERNEL_RUNTIME_MAX_AGE \
             and d.get("day") == time.strftime("%F", time.localtime(now))
     except Exception:
@@ -477,7 +518,7 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
     day = time.strftime("%F", time.localtime(now))
     boot = _boot_time()
     boot_today = bool(boot and time.strftime("%F", time.localtime(boot)) == day)
-    prev = _json(PHYS_KERNEL_RUNTIME, {})
+    prev = _read_runtime_json(PHYS_KERNEL_RUNTIME, _phys_runtime_fallback())
     disk_prev = _json(_phys_persist_file(), {})
     valid_prev = (isinstance(prev, dict) and prev.get("day") == day
                   and _phys_same_boot(prev, boot)
@@ -566,14 +607,7 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
         "carry_r": carry_r, "carry_w": carry_w,
         "samples": samples[-12:], "source": "ioreg-phys-kernel",
     }
-    try:
-        os.makedirs(os.path.dirname(PHYS_KERNEL_RUNTIME), exist_ok=True)
-        tmp = PHYS_KERNEL_RUNTIME + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, PHYS_KERNEL_RUNTIME)
-    except OSError:
-        pass
+    _write_runtime_json(PHYS_KERNEL_RUNTIME, _phys_runtime_fallback(), out)
     # 崩溃安全 WAL + 低频 SSD 留档：重启后接续当日累计
     if force_persist or now - _LAST_PHYS_PERSIST >= PHYS_KERNEL_PERSIST_INTERVAL:
         try:
@@ -614,7 +648,7 @@ def physical_kernel_summary(now=None):
     """
     now = now if now is not None else time.time()
     day = time.strftime("%F", time.localtime(now))
-    d = _json(PHYS_KERNEL_RUNTIME, {})
+    d = _read_runtime_json(PHYS_KERNEL_RUNTIME, _phys_runtime_fallback())
     fallback = False
     if not isinstance(d, dict) or not d.get("ok") or d.get("day") != day:
         d = _json(_phys_persist_file(), {})

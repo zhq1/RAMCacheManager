@@ -1232,6 +1232,41 @@ class TestKernelIo(unittest.TestCase):
             self.assertAlmostEqual(k2["today_write_mib"], 84.0, places=2)
 
 
+    def test_p22c_kernel_runtime_fallback_when_ram_disk_full(self):
+        """内存盘写满（runtime 路径不可写）时内核 IO 指标改写物理盘兜底目录，实时速率不冻结。"""
+        with tempfile.TemporaryDirectory() as base:
+            m = load("wb_test_io_kernel_fallback", ".ram_io.py")
+            # 用普通文件占住主 runtime 目录路径 → 所有主路径 open/makedirs 均 ENOTDIR
+            blocker = os.path.join(base, "full")
+            with open(blocker, "w") as f:
+                f.write("x")
+            m.STATE = os.path.join(base, "log", "ram_io_stats.json")
+            m.KERNEL_RUNTIME = os.path.join(blocker, "ram_io_kernel.json")
+            m.PHYS_KERNEL_RUNTIME = os.path.join(blocker, "ram_io_phys_kernel.json")
+            fbdir = os.path.join(base, "fb")
+            os.environ["WB_RAM_IO_RUNTIME_FALLBACK_DIR"] = fbdir
+            self.addCleanup(os.environ.pop, "WB_RAM_IO_RUNTIME_FALLBACK_DIR", None)
+            m._MEM_STATE = None
+            m._LAST_KERNEL_PERSIST = 0.0
+            t0 = time.time()
+            ssd = lambda r, w: self._drv("0x100000b5d", "APPLE SSD AP0512Z", r, w)
+            raw = self._drv("0xa", "Apple 读/写 Media", 1000, 2000) + ssd(100, 200)
+            m.kernel_sample(now=t0, raw=raw, force_persist=True)
+            raw2 = self._drv("0xa", "Apple 读/写 Media", 1000 + 2 * 1048576, 2000 + 4 * 1048576) + ssd(100 + 1048576, 200 + 2 * 1048576)
+            k = m.kernel_sample(now=t0 + 2, raw=raw2)
+            self.assertTrue(os.path.isfile(os.path.join(fbdir, "ram_io_kernel.json")), "主 runtime 不可写时必须写兜底目录")
+            self.assertAlmostEqual(k["read_rate_mibps"], 1.0, places=2)
+            self.assertAlmostEqual(k["write_rate_mibps"], 2.0, places=2)
+            s = m.kernel_summary(now=t0 + 3)
+            self.assertEqual(s["source"], "ioreg-kernel")
+            self.assertAlmostEqual(s["read_rate_mibps"], 1.0, places=2)
+            self.assertTrue(m.kernel_runtime_fresh(now=t0 + 3))
+            # 物理盘 runtime 同样落到兜底目录且可被 summary 读到
+            self.assertTrue(os.path.isfile(os.path.join(fbdir, "ram_io_phys_kernel.json")))
+            ps = m.physical_kernel_summary(now=t0 + 3)
+            self.assertTrue(ps.get("ok"))
+
+
 class TestDiskIoParse(unittest.TestCase):
     def setUp(self):
         self._wal_bak = os.environ.get("WB_RAM_DAILY_WAL")
