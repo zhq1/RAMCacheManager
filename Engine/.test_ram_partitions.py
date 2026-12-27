@@ -36,12 +36,20 @@ class PartitionTests(unittest.TestCase):
         self.m.SHARED_MNT = os.path.join(self.tmp, "shared_ram")
         self.m.part_root = lambda: self.m.PART_ROOT
         self.m.index_path = lambda: self.m.INDEX_PATH
-        self.env_bak = {k: os.environ.get(k) for k in ("WB_RAM_PARTITION_INDEX", "WB_RAM_PARTITION_ROOT",
-                                                        "WB_RAM_PARTITIONS_FAKE", "WB_RAM_MNT")}
+        self.env_bak = {k: os.environ.get(k) for k in (
+            "WB_RAM_PARTITION_INDEX", "WB_RAM_PARTITION_ROOT", "WB_RAM_PARTITIONS_FAKE", "WB_RAM_MNT",
+            "WB_RAM_MEM_PHYS_MIB", "WB_RAM_MEM_AVAIL_MIB", "WB_RAM_MEM_SWAP_USED_MIB",
+            "WB_RAM_MEM_SWAPOUT_PPS", "WB_RAM_MEM_SWAPIN_PPS")}
         os.environ["WB_RAM_PARTITION_INDEX"] = self.m.INDEX_PATH
         os.environ["WB_RAM_PARTITION_ROOT"] = self.m.PART_ROOT
         os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
         os.environ["WB_RAM_MNT"] = self.m.SHARED_MNT
+        # 固定内存压力口径：测试不随宿主/CI 机器可用内存波动
+        os.environ["WB_RAM_MEM_PHYS_MIB"] = "16384"
+        os.environ["WB_RAM_MEM_AVAIL_MIB"] = "8192"
+        os.environ["WB_RAM_MEM_SWAP_USED_MIB"] = "0"
+        os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "0"
+        os.environ["WB_RAM_MEM_SWAPIN_PPS"] = "0"
         os.makedirs(self.m.PART_ROOT, exist_ok=True)
 
     def tearDown(self):
@@ -1574,6 +1582,43 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(e2["vol_key"], "dev")
             self.assertEqual(os.readlink(src), borrow_link)
             self.assertEqual(self.m.reconcile()["returned"], [])
+        finally:
+            self.m.free_mib = orig_free
+
+
+    def test_p92_memory_pressure_blocks_new_volume_and_grow(self):
+        """P92：活跃 swap 或可用内存偏低时，创建应用卷/扩容必须被内存门控拒绝，不得挤占 RAM 推高 swap。"""
+        # 1) 可用内存充足：正常创建
+        idx = self.m.load_index()
+        rec, err = self.m._ensure_app_volume("Demo", {"vol_key": "demo", "size_mib": 64}, idx, need_mib=0)
+        self.assertIsNone(err)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["size_mib"], 64)
+        # 2) 活跃 swap（每秒换出页面远超阈值）：拒绝新建
+        os.environ["WB_RAM_MEM_AVAIL_MIB"] = "8192"
+        os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "500"
+        idx = self.m.load_index()
+        rec2, err2 = self.m._ensure_app_volume("Fresh", {"vol_key": "fresh", "size_mib": 64}, idx, need_mib=0)
+        self.assertIsNone(rec2)
+        self.assertIn("memory pressure", err2 or "")
+        self.assertNotIn("fresh", self.m.load_index()["volumes"])
+        # 3) 可用内存偏低（PRESSURE/CRITICAL）：拒绝新建
+        os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "0"
+        os.environ["WB_RAM_MEM_AVAIL_MIB"] = "200"
+        rec3, err3 = self.m._ensure_app_volume("Low", {"vol_key": "low", "size_mib": 64}, idx, need_mib=0)
+        self.assertIsNone(rec3)
+        self.assertIn("memory pressure", err3 or "")
+        # 4) 已有卷需要扩容时同样拒绝，原卷容量保持不变
+        os.environ["WB_RAM_MEM_AVAIL_MIB"] = "192"
+        os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "0"
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: 4.0
+        try:
+            idx = self.m.load_index()
+            rec4, err4 = self.m._ensure_app_volume("Demo", {"vol_key": "demo", "size_mib": 64}, idx, need_mib=20)
+            self.assertIsNone(rec4)
+            self.assertIn("memory pressure blocked grow", err4 or "")
+            self.assertEqual(self.m.load_index()["volumes"]["demo"]["size_mib"], 64)
         finally:
             self.m.free_mib = orig_free
 

@@ -157,7 +157,11 @@ def snapshot():
         if _libc.proc_pid_rusage(pid, RUSAGE_INFO_V4, rb) != 0:
             continue
         try:
-            start, rd, wr = struct.unpack_from("<QQQ", rb.raw, OFF_START)
+            # 三个字段不连续：start=80，diskio_read=144，diskio_written=152；
+            # 之前从 80 连续解包会误把 child_user_time(96) 当成写盘字节，导致逻辑写虚高几个数量级。
+            start = struct.unpack_from("<Q", rb.raw, OFF_START)[0]
+            rd = struct.unpack_from("<Q", rb.raw, OFF_READ)[0]
+            wr = struct.unpack_from("<Q", rb.raw, OFF_WRITE)[0]
         except struct.error:
             continue
         m = _libc.proc_pidpath(pid, pb, len(pb))
@@ -316,9 +320,8 @@ def _physical_summary():
 def summary(now=None):
     """返回当日进程级逻辑读写（rusage）与真实块设备写（ioreg）。
 
-    重要口径说明：rusage 的 ri_diskio_byteswritten 是进程向内核提交的逻辑写入，
-    含页缓存合并前重复写、RAM 盘写入与内核写放大，本机实测可比真实物理盘写入高 3 个数量级
-    （如 5s 内 rusage 1505 MiB vs ioreg 0.43 MiB）。因此：
+    重要口径说明：rusage 的 ri_diskio_byteswritten 是内核按进程记账的磁盘写入字节
+    （块设备层，活动监视器同源；RAM 盘写入也计入），不等于物理 SSD 净写入。因此：
       - 真实物理盘写入只看 physical_write_mib（ioreg 块设备 Bytes (Write) 差分）
       - by_app 仅作进程活跃度参考，不得当作「真实磁盘写入量」展示
     """

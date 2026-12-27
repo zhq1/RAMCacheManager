@@ -794,6 +794,19 @@ def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
     return plan
 
 
+def _growth_gate(delta_mib):
+    """新增/扩容内存盘前过内存压力门控：活跃 swap 或可用内存偏低时拒绝，避免 RAM 盘挤占导致系统加 swap。"""
+    p = os.path.join(HERE, ".ram_memguard.py")
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_partitions_memguard", p)
+        mg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mg)
+        ok, info = mg.allow_grow(float(delta_mib))
+        return bool(ok), info
+    except Exception as e:
+        return True, {"reason": "memguard unavailable: %r" % (e,)}
+
+
 def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
     reserve = FREE_RESERVE_MIB + 8
@@ -814,6 +827,9 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
                 want_mib = min(MAX_VOL_MIB,
                                max(int(rec["size_mib"]) + TIER_STEP_MIB,
                                    _round_up_mib(need_total, 32)))
+                ok_grow, ginfo = _growth_gate(want_mib - int(rec["size_mib"]))
+                if not ok_grow:
+                    return None, "memory pressure blocked grow: %s" % (ginfo.get("reason") or "insufficient memory headroom")
                 grow = resize_volume(key, want_mib, idx)
                 if not grow.get("ok"):
                     return None, grow.get("error")
@@ -821,6 +837,9 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
         rec["app"] = app
         save_index(idx)
         return rec, None
+    ok_new, ninfo = _growth_gate(want)
+    if not ok_new:
+        return None, "memory pressure blocked create: %s" % (ninfo.get("reason") or "insufficient memory headroom")
     r = create_volume(key, want, idx)
     if not r.get("ok"):
         return None, r.get("error")
