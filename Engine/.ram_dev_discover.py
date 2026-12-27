@@ -8,6 +8,8 @@
 import argparse
 import json
 import os
+import plistlib
+import re
 import sys
 import time
 
@@ -16,7 +18,7 @@ RAM_HOME = os.environ.get("WB_RAM_HOME",
                           os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 CACHE_FILE = os.environ.get("WB_RAM_DEV_DISCOVER_CACHE",
                             os.path.join(RAM_HOME, "logs", "dev_discovered.json"))
-TTL = int(os.environ.get("WB_RAM_DEV_DISCOVER_TTL", "3600"))
+TTL = int(os.environ.get("WB_RAM_DEV_DISCOVER_TTL", "300"))
 APP_SCAN_ROOTS = ("/Applications", os.path.join(HOME, "Applications"))
 DEV_APP_HINTS = ("workbuddy", "xcode", "cargo", "rust", "node", "python", "flutter",
                  "dart", "docker", "jetbrains", "pycharm", "vscode", "cursor", "trae",
@@ -66,8 +68,102 @@ CATALOG = (
     ("办公与媒体", "VS Code", ("~/Library/Caches/com.microsoft.VSCode",), ""),
     ("办公与媒体", "JetBrains", ("~/Library/Caches/JetBrains",), ""),
     ("办公与媒体", "Figma", ("~/Library/Caches/com.figma.Desktop",), ""),
+    ("浏览器", "360极速浏览器", ("~/Library/Containers/com.qihoo.litebrowserx/Data/Library/Caches",), ""),
+    ("浏览器", "360安全浏览器", ("~/Library/Application Support/360se/Cache",), ""),
+    ("浏览器", "QQ浏览器", ("~/Library/Containers/com.tencent.qqbrowser/Data/Library/Caches",), ""),
+    ("浏览器", "搜狗浏览器", ("~/Library/Application Support/Sogou/Cache",), ""),
+    ("浏览器", "Opera", ("~/Library/Caches/com.operasoftware.Opera",), ""),
+    ("浏览器", "Vivaldi", ("~/Library/Caches/com.vivaldi.Vivaldi",), ""),
+    ("浏览器", "Yandex", ("~/Library/Caches/Yandex",), ""),
+    ("浏览器", "DuckDuckGo", ("~/Library/Containers/com.duckduckgo.macos.browser/Data/Library/Caches",), ""),
+    ("开发", "Android Studio", ("~/Library/Caches/Google/AndroidStudio",), ""),
+    ("开发", "Raycast", ("~/Library/Caches/com.raycast.macos",), ""),
+    ("办公与媒体", "CleanUp", ("~/Library/Caches/com.macpaw.CleanMyMac4",), ""),
     ("系统", "系统/输入法", ("~/Library/Caches/WeType", "~/Library/Caches/com.apple.helpd", "~/Library/Caches/GeoServices"), ""),
 )
+
+# 已安装应用缓存候选的通用语义提示（不绑定具体账号、厂商或本机应用清单）
+BROWSER_HINTS = ("browser", "chrome", "firefox", "edge", "safari", "opera", "vivaldi",
+                 "brave", "arc", "360", "sogou", "maxthon", "duckduckgo", "chromium", "浏览器")
+CACHE_APP_HINTS = BROWSER_HINTS + (
+    "jetbrains", "android studio", "xcode", "docker", "node", "python", "flutter",
+    "dart", "cargo", "rust", "gradle", "maven", "cocoapods", "pnpm", "npm", "bun",
+    "yarn", "uv", "pip", "vscode", "cursor", "trae", "figma", "wps", "adobe",
+    "wetype", "cleanup", "cleanmymac", "workbuddy", "electron",
+)
+CANDIDATE_PROTECTED = ("cookie", "login", "keychain", "credential", "password",
+                       "session", "preference", "account", "database", "wallet", "records")
+
+
+def _safe_key(s):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(s)).strip("._") or "app"
+
+
+def installed_app_candidates(home=None, app_roots=None):
+    """按已安装 .app 的 CFBundleIdentifier 推导标准缓存候选（含尚未产生缓存的观测项）。
+
+    不创建任何目录、不修改系统、不绑定特定账号或应用；已存在目录标记 ready，
+    尚未产生缓存的标记 observed，供 UI 展示与学习样本持续观察。
+    """
+    home = home or os.path.expanduser("~")
+    roots = list(app_roots) if app_roots is not None else [
+        "/Applications", os.path.join(home, "Applications")]
+    out, seen = [], set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.endswith(".app") or os.path.islink(os.path.join(root, entry)):
+                continue
+            plist = os.path.join(root, entry, "Contents", "Info.plist")
+            try:
+                with open(plist, "rb") as f:
+                    meta = plistlib.load(f)
+            except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+                continue
+            bid = str(meta.get("CFBundleIdentifier") or "")
+            name = str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or entry[:-4])
+            low = (bid + " " + name + " " + entry).lower()
+            interesting = any(h in low for h in CACHE_APP_HINTS)
+            if not interesting:
+                continue
+            bare = _safe_key(bid.split(".")[-1] if bid else entry[:-4])
+            rels = (
+                "Library/Containers/%s/Data/Library/Caches" % bid,
+                "Library/Containers/%s/Data/Library/Application Support/%s/Cache" % (bid, bid),
+                "Library/Caches/%s" % bid,
+                "Library/Caches/%s" % bare,
+                "Library/Application Support/%s/Cache" % bid,
+                "Library/Application Support/%s" % bid,
+            )
+            first_for_bid = True
+            for rel in rels:
+                if not bid or any(tok in rel.lower() for tok in CANDIDATE_PROTECTED):
+                    continue
+                p = os.path.join(home, rel)
+                rp = os.path.realpath(p)
+                if rp in seen:
+                    first_for_bid = False
+                    continue
+                seen.add(rp)
+                if not any(k in rel.lower() for k in ("cache", "store", "deriveddata", "_cacache")):
+                    continue
+                ready = os.path.isdir(p) and not os.path.islink(p)
+                is_browser = any(h in low for h in BROWSER_HINTS)
+                out.append({
+                    "name": "dev/auto_app_" + _safe_key(bid or entry),
+                    "title": name + " 缓存（已安装应用）",
+                    "path": p, "source": "installed_app:" + bid,
+                    "category": "浏览器" if is_browser else "开发",
+                    "verified_by": ["installed_app"], "observed": True,
+                    "ready": ready, "primary": first_for_bid, "size_mib": 0.0,
+                })
+                first_for_bid = False
+    return out
 
 
 def catalog():
@@ -235,9 +331,11 @@ def discover(force=False, include_apps=True):
             static = {os.path.realpath(t["src"]) for t in m.TARGETS}
         except Exception:
             pass
+    observations = installed_app_candidates() if include_apps else []
     probes = _config_paths() + _env_paths() + _catalog_paths()
     if include_apps:
         probes += _app_internal_paths()
+        probes += [x for x in observations if x.get("ready")]
     for item in probes:
         rp = os.path.realpath(item["path"])
         if rp in static or any(rp.startswith(s + os.sep) for s in static):
@@ -256,13 +354,34 @@ def discover(force=False, include_apps=True):
         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
         tmp = CACHE_FILE + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"ts": now, "found": found}, f, ensure_ascii=False, indent=2)
+            json.dump({"ts": now, "found": found, "observations": observations},
+                  f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CACHE_FILE)
     except OSError:
         pass
     return found
+
+
+def load_cached():
+    """只读返回缓存的 found 列表（供 UI 与迁移引擎使用）。"""
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("found", []) if isinstance(d, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+def load_observations():
+    """只读返回已安装应用缓存候选观测（含未生成目录）。"""
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("observations", []) if isinstance(d, dict) else []
+    except (OSError, ValueError):
+        return []
 
 
 def main():

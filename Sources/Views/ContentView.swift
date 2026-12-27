@@ -66,6 +66,9 @@ struct ContentView: View {
         .onChange(of: showDesktopWidget) { visible in
             AppDelegate.shared?.setDesktopWidgetVisible(visible)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .wbDesktopWidgetVisibilityChanged)) { note in
+            if let visible = note.object as? Bool { showDesktopWidget = visible }
+        }
     }
 }
 
@@ -494,12 +497,12 @@ struct VramMetricsCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 ReadWriteRow(
                     label: "显存热缓存",
-                    read: VramAccelerator.byteText(vram.bytesRead),
-                    readSub: "读 \(vram.reads) 次",
+                    read: VramAccelerator.byteText(vram.totalBytesRead),
+                    readSub: "读 \(vram.totalReads) 次",
                     readTint: cLightBlue,
-                    readHint: "从显存热缓存读取并校验的字节数（含写入/读回自检）；不是真实硬盘读取。",
-                    write: VramAccelerator.byteText(vram.bytesWritten),
-                    writeSub: "写 \(vram.writes) 次",
+                    readHint: "当天从显存热缓存读取并校验的累计字节数（含写入/读回自检；同一天重启保留、跨天归零）；不是真实硬盘读取。",
+                    write: VramAccelerator.byteText(vram.totalBytesWritten),
+                    writeSub: "写 \(vram.totalWrites) 次",
                     writeTint: cOrange,
                     writeHint: "写入显存热缓存的字节数（热数据镜像 + 写入/读回自检）；不是真实硬盘写入。")
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
@@ -534,6 +537,169 @@ struct VramMetricsCard: View {
             }
         }
         .help("显存加速（预研）数据仪表：按当天统计（同一天重启保留、跨天归零）；显存热缓存读/写字节与次数；真实硬盘读/写恒为 0（热数据不落盘、不回写）；与内存盘相互独立：不占用内存盘容量、不承载浏览器缓存/日志/图片目录、不作为内存盘回写后端。显存仅缓存本程序小型可再生热索引；实测 Metal 同步往返约 0.5–1 ms，不用于日志/图片/浏览器缓存等随机读写。")
+    }
+}
+
+
+// MARK: - 显存卷（VRAM NFS）设置卡
+
+/// 显存卷独立开关 + 自动/手动容量：守护以 root 运行（安装时授权一次），之后开关直接生效不再弹密码。
+struct VramVolumeSettingsCard: View {
+    @ObservedObject var vol = VramVolumeModel.shared
+
+    var body: some View {
+        CacheCard(title: "显存卷（VRAM NFS · 易失缓存）", subtitle: vol.stateSummary,
+                  icon: "externaldrive.connected.to.line.below.fill", tint: cPurple) {
+            AccentToggle(label: "启用显存卷", isOn: Binding(
+                get: { vol.enabled },
+                set: { vol.setEnabled($0) }
+            ), color: NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1),
+               disabled: !vol.installed || vol.installing)
+            .accessibilityIdentifier("vramVolEnable")
+            .help("打开开关即启动显存 NFS 卷并挂载到 /Volumes/RAMCacheVRAM；关闭即卸载并用 clReleaseMemObject 归还显存。开关不弹密码：安装时已授权一次 root 守护。")
+
+            if !vol.installed {
+                Text("尚未安装显存卷后台守护。点下方按钮授权一次管理员权限，之后 App 内开关与容量调节直接生效。")
+                    .font(.caption2).foregroundColor(cAmber)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(vol.installing ? "正在安装…" : "安装显存卷守护（仅一次管理员授权）") { vol.installDaemon() }
+                    .buttonStyle(.bordered).tint(cPurple)
+                    .disabled(vol.installing)
+                    .accessibilityIdentifier("vramVolInstall")
+                    .help("把 local.wb.ram-vramfs LaunchDaemon 安装到 /Library/LaunchDaemons 并启动；之后无需再输入密码")
+            }
+
+            AccentToggle(label: "自动调节容量（推荐）", isOn: Binding(
+                get: { vol.auto },
+                set: { vol.setAuto($0) }
+            ), color: NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1),
+               disabled: !vol.installed)
+            .accessibilityIdentifier("vramVolAuto")
+            .help("默认开启：后台按显存卷实际占用峰值学习 p90，持续高占用自动扩大配额、低占用 30 秒后自动缩回，文件系统热更新不卸载；关掉后使用手动档位。")
+
+            if vol.auto {
+                Text("当前配额：\(vol.quotaMiB > 0 ? "\(vol.quotaMiB) MiB" : "待启动后学习")\(vol.hardLimitMiB > 0 ? "（设备上限 \(vol.hardLimitMiB) MiB）" : "")（按占用与峰值自动扩缩）")
+                    .font(.caption).foregroundColor(cText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolAutoQuota")
+            } else {
+                Slider(value: Binding(
+                    get: { Double(vol.manualMib) },
+                    set: { vol.setManualMib(Int($0.rounded())) }
+                ), in: 64...1024, step: 64)
+                .tint(cPurple)
+                .accessibilityIdentifier("vramVolSlider")
+                Text("手动容量：\(vol.manualMib) MiB\(vol.hardLimitMiB > 0 ? "（设备上限 \(vol.hardLimitMiB) MiB，超出自动截断）" : "")")
+                    .font(.caption).foregroundColor(cText)
+                    .accessibilityIdentifier("vramVolManualText")
+            }
+
+            Divider().background(cCardStroke)
+
+            Group {
+                Text("设备：\(vol.device.isEmpty ? "未探测到 GPU" : vol.device)\(vol.gpuGlobalMiB > 0 ? " · 显存 \(vol.gpuGlobalMiB) MiB" : "")")
+                    .font(.caption2).foregroundColor(cText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(vol.usageSummary)
+                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolUsage")
+                Text("实时速率：读 \(VramVolumeModel.rate(vol.readBps)) · 写 \(VramVolumeModel.rate(vol.writeBps))（累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))）")
+                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolRates")
+                Text("挂载：\(vol.mounted ? vol.mountPoint : "未挂载") · 文件 \(vol.fileCount) 个")
+                    .font(.caption2).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(vol.gpuSummary)
+                    .font(.caption2).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolGpu")
+            }
+
+            if vol.installing || vol.busy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(vol.message.isEmpty ? "正在处理…" : vol.message)
+                        .font(.caption2).foregroundColor(cAmber)
+                }
+                .accessibilityIdentifier("vramVolProgress")
+            } else if !vol.message.isEmpty {
+                Text(vol.message)
+                    .font(.caption2).foregroundColor(vol.lastError.isEmpty ? cGreen : cRed)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolMessage")
+            }
+            Text("显存卷把独显显存以用户态 NFSv3（仅 127.0.0.1）挂成透明目录，只适合可重建缓存/编译中间产物，不落 SSD；显存易失，关闭/重启/驱动重置后内容清空（系统与其它程序可立即回收显存）。删除文件或关闭开关立即归还显存；不替换系统 swap，不接管进程匿名内存。自动调节默认开启，按实际占用学习默认容量并动态扩缩。")
+                .font(.caption2).foregroundColor(cSub)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - 状态页 · 显存卷数据仪表
+
+/// 显存卷占用与读写速率直观展示（与显存加速热缓存卡分开：这是真实的 NFS 显存卷）。
+struct VramVolumeMetricsCard: View {
+    @ObservedObject var vol = VramVolumeModel.shared
+
+    private var ratio: Double {
+        guard vol.quotaMiB > 0 else { return 0 }
+        return max(0, min(1, vol.usedMiB / Double(vol.quotaMiB)))
+    }
+
+    var body: some View {
+        SectionCard(title: "显存卷（VRAM NFS）", subtitle: vol.stateSummary,
+                    icon: "externaldrive.connected.to.line.below.fill", tint: cPurple) {
+            VStack(alignment: .leading, spacing: 4) {
+                ReadWriteRow(
+                    label: "显存卷读写",
+                    read: VramAccelerator.byteText(Int(vol.readBytes)),
+                    readSub: "实时 " + VramVolumeModel.rate(vol.readBps),
+                    readTint: cLightBlue,
+                    readHint: "从显存卷（NFSv3 挂载的显存文件系统）读取的累计字节与实时速率；由服务端按 NFS READ 实际返回字节统计，页面缓存命中时客户端可能不产生新的 NFS 读。",
+                    write: VramAccelerator.byteText(Int(vol.writeBytes)),
+                    writeSub: "实时 " + VramVolumeModel.rate(vol.writeBps),
+                    writeTint: cOrange,
+                    writeHint: "写入显存卷的累计字节与实时速率；数据实际写入 GPU 显存 cl_mem 块，不落 SSD。")
+                HStack(spacing: 4) {
+                    Text("显存卷占用").font(.system(size: 9.5, weight: .semibold)).foregroundColor(cSub)
+                    Spacer(minLength: 4)
+                    Text(vol.quotaMiB > 0
+                         ? String(format: "已用 %.1f MiB / 配额 %d MiB（已分配 %.1f MiB）", vol.usedMiB, vol.quotaMiB, vol.allocatedMiB)
+                         : "未开启")
+                        .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cText)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.10))
+                        Capsule().fill(ratio >= 0.85 ? cRed : (ratio >= 0.70 ? cAmber : cPurple))
+                            .frame(width: max(2, g.size.width * CGFloat(ratio)))
+                    }
+                }
+                .frame(height: 5)
+                .accessibilityIdentifier("vramVolUsageBar")
+                Text("设备：\(vol.device.isEmpty ? "—" : vol.device)\(vol.gpuGlobalMiB > 0 ? " · \(vol.gpuGlobalMiB) MiB" : "") · 挂载：\(vol.mounted ? vol.mountPoint : "未挂载")")
+                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(vol.gpuSummary)
+                    .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("vramVolGpuMetric")
+                if !vol.lastError.isEmpty {
+                    Text(vol.lastError)
+                        .font(.caption2).foregroundColor(cRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !vol.enabled {
+                    Text(vol.installed ? "显存卷未开启：在「设置 → 显存卷」打开开关即可挂载（无需密码）。"
+                                       : "显存卷守护未安装：在「设置 → 显存卷」授权一次即可。")
+                        .font(.caption2).foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .help("显存卷（VRAM NFS）：显存占用=按 1 MiB 块实际分配在 GPU 的容量；已用/配额/已分配均实时刷新；读写为服务端统计的累计字节与每秒速率；显卡显存来自 ioreg 系统口径。显存易失，仅用于可重建缓存；关闭即卸载并归还显存。")
     }
 }
 
@@ -579,13 +745,14 @@ struct SettingsView: View {
                 Group {
                     AppearanceSettingsCard()
                     VramSettingsCard(model: model, cache: cache)
+                    VramVolumeSettingsCard()
                 }
 
                 CacheCard(title: "界面与显示", icon: "rectangle.on.rectangle.angled", tint: cBlue) {
                     AccentToggle(label: "显示桌面空间", isOn: $showDesktopWidget,
                                  color: NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1))
                     .accessibilityIdentifier("showDesktopWidget")
-                    .help("控制桌面空间面板显示：开启后桌面显示可拖动、可缩放的实时空间面板；点击卡片临时置顶（不抢键盘焦点，空闲约 8 秒自动回落桌面层），方便拖动")
+                    .help("常驻桌面空间（设置页/菜单 D 控制、点外不隐藏）与状态栏悬浮（左键图标显示、点外自动隐藏）相互独立。面板可拖动/缩放，点击卡片临时置顶，空闲约 8 秒回落桌面层")
                     AccentToggle(label: "GPU 图像加速",
                                  isOn: Binding(get: { appearance.gpuAccel },
                                                set: { on in

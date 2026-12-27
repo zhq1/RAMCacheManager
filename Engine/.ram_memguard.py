@@ -83,7 +83,7 @@ def _state_path():
     p = os.environ.get("WB_RAM_MEMGUARD_STATE")
     if p:
         return p
-    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
     d = os.path.join(mnt, ".wb_runtime")
     if os.path.isdir(d):
         return os.path.join(d, "memguard_swap_state.json")

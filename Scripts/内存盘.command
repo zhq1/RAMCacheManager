@@ -28,8 +28,8 @@ resolve_python() {
   command -v python3 2>/dev/null || echo /usr/bin/python3
 }
 PY="$(resolve_python)"
-export WB_RAM_MNT="${WB_RAM_MNT:-/Volumes/${WB_RAM_VOLUME_NAME:-ChromeRAMCache}}"
-export WB_RAM_VOLUME_NAME="${WB_RAM_VOLUME_NAME:-ChromeRAMCache}"
+export WB_RAM_MNT="${WB_RAM_MNT:-/Volumes/${WB_RAM_VOLUME_NAME:-RAMcache}}"
+export WB_RAM_VOLUME_NAME="${WB_RAM_VOLUME_NAME:-RAMcache}"
 
 WB="$REPO/Engine/.ram_writeback.py"
 APPS="$REPO/Engine/.ram_apps.py"
@@ -53,7 +53,7 @@ usage() {
 
 守护与展示:
   agent [hud|writeback|apps|social|trace|all]  安装/刷新 LaunchAgent（默认 all）
-  ext                    加载并固定「ChromeRAMCache 状态」扩展
+  ext                    加载并固定「RAMcache 状态」扩展
 
 CleanUp 纳管:
   cleanup migrate        备份迁移 CleanUp 缓存/高频记录到内存盘
@@ -302,7 +302,7 @@ cmd_agent_trace() {
   launchctl bootout "gui/$u/local.wb.ram-write-trace" 2>/dev/null || true
   launchctl bootstrap "gui/$u" "$agent" 2>/dev/null || launchctl load "$agent" 2>/dev/null || true
   if launchctl print "gui/$u/local.wb.ram-write-trace" >/dev/null 2>&1; then
-    echo "已安装并启动写入跟踪守护：${agent}（日志 /Volumes/ChromeRAMCache/.wb_runtime/write_trace.log）"
+    echo "已安装并启动写入跟踪守护：${agent}（日志 /Volumes/RAMcache/.wb_runtime/write_trace.log）"
   else
     echo "当前环境无法加载 LaunchAgent（沙箱限制）；配置已写入 ${agent}，请在真实终端执行：bash Scripts/内存盘.command agent trace"
   fi

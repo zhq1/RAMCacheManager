@@ -32,6 +32,7 @@ extension UserDefaults: AppAppearanceStore {}
 
 extension Notification.Name {
     static let wbGPUAccelChanged = Notification.Name("wb.ram.ui.gpu.accel.changed")
+    static let wbDesktopWidgetVisibilityChanged = Notification.Name("wb.ram.ui.desktop.widget.visibility")
 }
 
 final class AppAppearance: ObservableObject {

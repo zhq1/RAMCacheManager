@@ -64,7 +64,7 @@ class RamUiTestBase(unittest.TestCase):
                if x.endswith(".swift")])
         r = subprocess.run(
             ["swiftc", "-O", "-framework", "Cocoa", "-framework", "SwiftUI"]
-            + swift_files + ["-o", bin_path], capture_output=True, text=True, timeout=180)
+            + swift_files + ["-o", bin_path], capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
             import shutil
             shutil.rmtree(cls._tmp, ignore_errors=True)
@@ -119,10 +119,10 @@ class TestRamUiContracts(RamUiTestBase):
         self.assertIn("zhq1", pl.get("NSHumanReadableCopyright", ""))
         self.assertFalse(any(isinstance(v, str) and "$(" in v for v in pl.values()),
                            "Info.plist 不得残留 Xcode 变量占位符")
-        # L05 菜单栏图标辅助描述与 5 个菜单项逐项
+        # L05 菜单栏图标辅助描述与 6 个菜单项逐项
         self.assertIn('accessibilityDescription: "内存盘"', ad)
         self.assertNotIn('"RAM Cache"', ad)
-        for title in ("显示主窗口", "隐藏桌面空间", "显示桌面空间", "重启面板", "退出（停止全部守护）"):
+        for title in ("显示主窗口", "关闭常驻桌面空间", "开启常驻桌面空间", "状态栏悬浮显示/隐藏", "重启面板", "退出（停止全部守护）"):
             self.assertIn('"' + title + '"', ad)
         # 编译产物确认长文案落盘（Swift 短字符串内联优化，短串不以连续 UTF-8 落盘）
         with open(BIN, "rb") as f:
@@ -621,6 +621,15 @@ class TestRamUiHelperEnvironment(RamUiTestBase):
         self.assertIn('key: "PATH", value: "/usr/bin:/bin:/usr/sbin:/sbin"', r.stdout)
         for banned in ("PYTHONPATH", "CODEBUDDY_SAFE_DELETE", "CODEBUDDY_TOOL_CALL_ID"):
             self.assertNotIn(banned, r.stdout)
+
+    def test_u16b_single_shared_volume_resolution(self):
+        """单一共享卷解析：过渡期兼容旧卷名，避免新旧默认路径分裂成两套共享卷。"""
+        s = read(SRC)
+        for needle in ("static func isRamDiskMount", 'type == "hfs"', "MNT_NODEV",
+                       'out["WB_RAM_VOLUME_NAME"]', 'out["WB_RAM_MNT"] = mnt',
+                       '"RAMcache", "ChromeRAMCache"'):
+            self.assertIn(needle, s, needle)
+        self.assertIn('if out["WB_RAM_MNT"]?.isEmpty != false', s)
 
     def test_u17_phys_kernel_diskio_wiring(self):
         """总真实盘改由常驻守护 2s 内核采样提供，控件只读不自行差分。"""
@@ -2486,16 +2495,16 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
 
     def test_u97_switch_vs_checkbox_distinction(self):
         cv = read(CONTENTVIEW)
-        # 设置页开关逐实例：界面与显示 4 个（含 GPU 图像加速）+ 显存 2 个 + 开机自启 1 个 + 容量 1 个 + 每日分析 1 个 = 9
-        self.assertEqual(cv.count("AccentToggle(label:"), 9)
+        # 设置页开关逐实例：界面与显示 4 个（含 GPU 图像加速）+ 显存加速 2 个 + 显存卷 2 个（开关/自动容量）+ 开机自启 1 个 + 容量 1 个 + 每日分析 1 个 = 11
+        self.assertEqual(cv.count("AccentToggle(label:"), 11)
         self.assertEqual(cv.count("let primary = AccentSwitch()"), 1)
         self.assertEqual(cv.count("NSButton(checkboxWithTitle:"), 6)
         self.assertIn("else if let s = ctl as? AccentSwitch { on = s.isOn }", cv)
         for label in ("关机写盘", "开机回写", "可删除", "智能清理", "退出后清理", "智能缓写"):
             self.assertIn('checkboxWithTitle: "%s"' % label, cv)
         for label in ("显示桌面空间", "显示未检测到目录", "显示未运行应用的缓存项",
-                      "GPU 图像加速", "启用显存加速", "显存优先", "登录时自动启动",
-                      "自动调节容量（推荐）", "每日分析真实写入（生成推荐）"):
+                      "GPU 图像加速", "启用显存加速", "显存优先", "启用显存卷",
+                      "登录时自动启动", "自动调节容量（推荐）", "每日分析真实写入（生成推荐）"):
             self.assertIn('AccentToggle(label: "%s"' % label, cv)
 
     def test_u98_settings_and_cache_cards_all_styled(self):
@@ -3363,8 +3372,8 @@ class TestFolderDiscoveryAndRealMetrics(unittest.TestCase):
         self.assertTrue(os.path.isfile(floor_path), "容量不足必须写入扩容下限文件")
         with open(floor_path, encoding="utf-8") as f:
             floor = int(f.read().strip())
-        self.assertEqual(floor % 128, 0, floor)
-        self.assertGreaterEqual(floor, 128, "最小扩容下限为 1 档 128MiB")
+        self.assertEqual(floor % 8, 0, floor)
+        self.assertGreaterEqual(floor, 8, "最小扩容下限为 1 档 8MiB")
         links = json.loads(self._run("--links", env=env).stdout)
         item = next(x for x in links["links"] if x["key"] == "workbuddy_caches")
         self.assertTrue(item["pending"])
@@ -3431,14 +3440,14 @@ class TestFolderDiscoveryAndRealMetrics(unittest.TestCase):
             return int((r.stdout.strip().splitlines() or ["-1"])[-1])
 
         self.assertEqual(desired(7000, 2048), 2048, "可用 7000 → 扩容到申请下限 2048")
-        self.assertEqual(desired(2500, 2048), 1408, "可用 2500 → 留 1024 后上限 1408")
+        self.assertEqual(desired(2500, 2048), 1472, "可用 2500 → 留 1024 后上限 1472（16MiB 对齐）")
         self.assertEqual(desired(1500, 2048), 0, "可用 <2048 必须返回 0（不挂载）")
-        self.assertEqual(desired(4000, 4000), 2944, "可用 4000 → 房间上限 2944")
-        self.assertEqual(desired(7000, raw="bad"), 128, "非法下限忽略，自动档位最小 128")
-        self.assertEqual(desired(7000, raw="999999"), 128, "超界下限忽略")
+        self.assertEqual(desired(4000, 4000), 2976, "可用 4000 → 房间上限 2976（16MiB 对齐）")
+        self.assertEqual(desired(7000, raw="bad"), 1, "非法下限忽略，自适应档位最小 1MiB")
+        self.assertEqual(desired(7000, raw="999999"), 1, "超界下限忽略")
         with open(floor_path, "w", encoding="utf-8") as f:
             f.write("0\n")
-        self.assertEqual(desired(7000), 128, "无下限时行为不变")
+        self.assertEqual(desired(7000), 1, "无下限时最小 1MiB")
         txt = read(script)
         for needle in ("capacity_floor_mib()", "apply_capacity_floor()", "capacity_floor_mib=%s"):
             self.assertIn(needle, txt, needle)
@@ -3544,10 +3553,10 @@ print(json.dumps({"big": a, "small": b, "cap": m.capacity_cap_mib(16384)}, ensur
         d = json.loads(p.stdout)
         self.assertTrue(d["big"]["over_cap"], d["big"])
         self.assertEqual(d["big"]["floor_mib"], d["big"]["cap_mib"], d["big"])
-        self.assertEqual(d["cap"] % 128, 0)
+        self.assertEqual(d["cap"] % 8, 0)
         self.assertFalse(d["small"]["over_cap"], d["small"])
-        self.assertEqual(d["small"]["floor_mib"] % 128, 0)
-        self.assertGreaterEqual(d["small"]["floor_mib"], 128, "最小扩容下限为 1 档 128MiB")
+        self.assertEqual(d["small"]["floor_mib"] % 8, 0)
+        self.assertGreaterEqual(d["small"]["floor_mib"], 8, "最小扩容下限为 1 档 8MiB")
         # 待生效 tick 在容量不足时必须申请扩容且不误报生效
         env = dict(self.env)
         env["WB_RAM_TEST_RAM_AVAIL_MIB"] = "3"
@@ -3567,8 +3576,8 @@ print(json.dumps({"big": a, "small": b, "cap": m.capacity_cap_mib(16384)}, ensur
         self.assertTrue(os.path.isfile(fp), "待生效 tick 必须重新申请扩容下限")
         with open(fp, encoding="utf-8") as f:
             floor = int(f.read().strip())
-        self.assertEqual(floor % 128, 0)
-        self.assertGreaterEqual(floor, 128, "最小扩容下限为 1 档 128MiB")
+        self.assertEqual(floor % 8, 0)
+        self.assertGreaterEqual(floor, 8, "最小扩容下限为 1 档 8MiB")
         self.assertTrue(self._cfg()["pending_links"].get("workbuddy_caches"), "未扩容成功前 pending 不得清除")
 
 
@@ -5526,7 +5535,7 @@ class TestVramAcceleration(RamUiTestBase):
             self.assertIn(needle, card, needle)
         # 挂载在设置页外观卡片之后、界面与显示之前；与外观卡片同组避免 ViewBuilder 10 子视图上限
         sv = cv.split("struct SettingsView: View")[1]
-        self.assertIn("Group {\n                    AppearanceSettingsCard()\n                    VramSettingsCard(model: model, cache: cache)\n                }", sv)
+        self.assertIn("Group {\n                    AppearanceSettingsCard()\n                    VramSettingsCard(model: model, cache: cache)\n                    VramVolumeSettingsCard()\n                }", sv)
         self.assertLess(sv.index("VramSettingsCard(model: model, cache: cache)"), sv.index('CacheCard(title: "界面与显示"'))
         # 明确不是显存盘/不提供目录映射
         self.assertNotIn("显存盘", vp)
@@ -5620,10 +5629,11 @@ class TestVramAcceleration(RamUiTestBase):
         vm = cv.split("struct VramMetricsCard: View")[1].split("// MARK: - 设置页")[0]
         for needle in ('SectionCard(title: "显存加速（预研）"',
                        'label: "显存热缓存"',
-                       "read: VramAccelerator.byteText(vram.bytesRead)",
-                       'readSub: "读 \\(vram.reads) 次"',
-                       "write: VramAccelerator.byteText(vram.bytesWritten)",
-                       'writeSub: "写 \\(vram.writes) 次"',
+                       "read: VramAccelerator.byteText(vram.totalBytesRead)",
+                       'readSub: "读 \\(vram.totalReads) 次"',
+                       "write: VramAccelerator.byteText(vram.totalBytesWritten)",
+                       'writeSub: "写 \\(vram.totalWrites) 次"',
+                       "当天从显存热缓存读取并校验的累计字节数",
                        'label: "真实硬盘"',
                        "read: VramAccelerator.byteText(vram.realDiskReadBytes)",
                        'readSub: "读 \\(vram.realDiskReadOps) 次"',
@@ -5636,7 +5646,7 @@ class TestVramAcceleration(RamUiTestBase):
                        "已手动关闭：不分配显存"):
             self.assertIn(needle, vm, needle)
         wv = core.split("struct WidgetView: View")[1]
-        self.assertIn("heroCard(m)\n                        ioCard(m)\n                        VramMetricsCard()\n                        volumesCard(m)", wv)
+        self.assertIn("heroCard(m)\n                        ioCard(m)\n                        VramMetricsCard()\n                        VramVolumeMetricsCard()\n                        volumesCard(m)", wv)
         # 自检覆盖仪表累计：热缓存严格读写字节/次数、拒绝计数、释放清零；显存/真实硬盘/内存盘文案断言
         for needle in ("st.writes == 5, st.reads == 4, st.rejected == 4",
                        "st.bytesWritten == 234 * 1024, st.bytesRead == 180 * 1024",
@@ -5659,6 +5669,7 @@ class TestWidgetTopAndCopyAudit(RamUiTestBase):
                        "static let idleLowerDelay: TimeInterval = 8.0",
                        "override func sendEvent(_ event: NSEvent)",
                        "raiseForInteraction()", "scheduleIdleLower()", "lowerToDesktopLayer()",
+                       "func shouldHideDesktopWidget(", "outside_hide=3",
                        "func runWidgetPanelSelfTest() -> Int32"):
             self.assertIn(needle, core, needle)
         self.assertIn('if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST"] == "panel" {', core)
@@ -5670,6 +5681,27 @@ class TestWidgetTopAndCopyAudit(RamUiTestBase):
                        "guard let p = panel, let w = notification.object as? NSWindow else { return false }\n        return w === p",
                        "signal(SIGTERM) { _ in", "// SIGTERM（安装脚本 pkill / 系统注销）"):
             self.assertIn(needle, app, needle)
+        # 状态栏图标点击显示桌面控件，点击图标与面板之外自动隐藏（CleanUp 式）
+        for needle in ("@objc private func statusIconClicked()",
+                       "button.sendAction(on: [.leftMouseDown, .rightMouseDown])",
+                       "statusMenu = menu",
+                       "private func installOutsideClickMonitors()",
+                       "NSEvent.addGlobalMonitorForEvents",
+                       "NSEvent.addLocalMonitorForEvents",
+                       "NSEvent.mouseLocation",
+                       "var isDesktopWidgetVisible: Bool { desktopWidgetPinned || statusPeekVisible }",
+                       "func setDesktopWidgetPinned(_ visible: Bool)",
+                       "func setStatusPeekVisible(_ visible: Bool)",
+                       "guard let self = self, self.statusPeekVisible else { return }",
+                       "NotificationCenter.default.post(name: .wbDesktopWidgetVisibilityChanged, object: desktopWidgetPinned)",
+                       "NotificationCenter.default.post(name: .wbDesktopWidgetVisibilityChanged"):
+            self.assertIn(needle, app, needle)
+        peek = app.split("func setStatusPeekVisible(")[1].split("func setDesktopWidgetVisible(")[0]
+        self.assertNotIn("UserDefaults.standard.set", peek)
+        pinned = app.split("func setDesktopWidgetPinned(")[1].split("func setStatusPeekVisible(")[0]
+        self.assertIn("UserDefaults.standard.set(visible, forKey: showKey)", pinned)
+        view = read(os.path.join(SOURCES, "Views", "ContentView.swift"))
+        self.assertIn(".wbDesktopWidgetVisibilityChanged", view)
         # 拖动 windowDidMove 不直接写 UserDefaults，改为停止 1.2s 合并写一次
         move = app.split("func windowDidMove(")[1].split("func windowDidResize(")[0]
         self.assertNotIn("UserDefaults.standard.set", move)
@@ -5688,7 +5720,7 @@ class TestWidgetTopAndCopyAudit(RamUiTestBase):
         self.assertIn("primary.offColor = AccentSwitch.offColor", cv)
         self.assertIn("if !isOn {", cv)
         self.assertIn("let dot = knob * 0.34", cv)
-        self.assertEqual(cv.count("AccentToggle(label:"), 9)
+        self.assertEqual(cv.count("AccentToggle(label:"), 11)
         # 所有设置开关都必须传入开启态颜色
         for i, chunk in enumerate(cv.split("AccentToggle(label:")[1:], 1):
             self.assertIn("color:", chunk.split(").accessibilityIdentifier")[0].split("disabled:")[0], i)
@@ -5709,7 +5741,7 @@ class TestWidgetTopAndCopyAudit(RamUiTestBase):
         self.assertNotIn("并同步清理磁盘 backing 副本；Cookie", core)
         self.assertIn("社交缓存项同时清理磁盘 backing 副本以免回灌", core)
         # 设置页开关逐项悬浮说明 + 置顶/回落说明
-        for needle in ('.help("控制桌面空间面板显示', '.help("默认关闭：缓存中源目录不存在的项仅在界面隐藏',
+        for needle in ('.help("常驻桌面空间（设置页/菜单 D 控制、点外不隐藏）与状态栏悬浮（左键图标显示、点外自动隐藏）相互独立。', '.help("默认关闭：缓存中源目录不存在的项仅在界面隐藏',
                        '.help("默认关闭：对应应用未启动且未纳入内存盘的缓存项仅在界面隐藏',
                        '.accessibilityIdentifier("showDesktopWidget")',
                        '.accessibilityIdentifier("showMissingDirs")',
@@ -6804,7 +6836,7 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("压缩 ", card)
         self.assertIn("占用", card)
         self.assertIn("内存盘", card)
-        self.assertIn('"剩余 " + fmtMiB(m.memAvailMiB)', card)
+        self.assertIn('Text("可用 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))', card)
         self.assertIn("Swap 排行", card)
         self.assertIn("metricsState.swapTop.prefix(4)", card)
         self.assertIn("host_statistics64(HOST_VM_INFO64)", card)

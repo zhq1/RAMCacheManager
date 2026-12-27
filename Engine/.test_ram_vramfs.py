@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""VRAM/NFSv3 用户态服务协议层逐项回归（HostStore，无 GPU 也可在 CI 运行）。"""
+import importlib.util
+import os
+import struct
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class VramfsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.v = load("wb_vramfs_test", ".ram_vramfs.py")
+
+    def setUp(self):
+        self.store = self.v.HostStore(max_bytes=16 << 20)
+        self.vfs = self.v.Vfs(self.store)
+        self.h = self.v.NfsHandler(self.vfs)
+        self.srv = self.v.TcpRpcServer(self.h, 0, 0)
+        self.np = self.srv.nfs_port
+        self.mp = self.srv.mount_port
+
+    def tearDown(self):
+        self.srv.close()
+        self.store.close()
+
+    # --- helpers ---
+    def nfs(self, proc, args=b""):
+        return self.v.rpc_call(self.np, self.v.PROG_NFS, 3, proc, args)
+
+    def mount_mnt(self):
+        body = self.v.rpc_call(self.mp, self.v.PROG_MOUNT, 3, 1, self.v.pstr(b"/"))
+        st, o = self.v.u32(body, 0)
+        self.assertEqual(st, 0)
+        fh, o = self.v.uopaque(body, o)
+        return fh, body, o
+
+    def mkdir(self, pfh, name, mode=0o755):
+        sattr = self.v.p32(1) + self.v.p32(mode) + self.v.p32(0) * 5
+        body = self.nfs(9, self.v.pop_(pfh) + self.v.pstr(name) + sattr)
+        st, o = self.v.u32(body, 0)
+        self.assertEqual(st, 0, "MKDIR %r -> %d" % (name, st))
+        follow, o = self.v.u32(body, o)
+        self.assertEqual(follow, 1, "MKDIR post_op_fh3 missing")
+        cfh, o = self.v.uopaque(body, o)
+        return cfh
+
+    def create(self, pfh, name, mode=0o644):
+        sattr = self.v.p32(1) + self.v.p32(mode) + self.v.p32(0) * 5
+        body = self.nfs(8, self.v.pop_(pfh) + self.v.pstr(name) + self.v.p32(0) + sattr)
+        st, o = self.v.u32(body, 0)
+        self.assertEqual(st, 0, "CREATE %r -> %d" % (name, st))
+        follow, o = self.v.u32(body, o)
+        self.assertEqual(follow, 1)
+        return self.v.uopaque(body, o)[0]
+
+    def lookup(self, pfh, name):
+        return self.nfs(3, self.v.pop_(pfh) + self.v.pstr(name))
+
+    def write(self, fh, off, data):
+        return self.nfs(7, self.v.pop_(fh) + self.v.p64(off) + self.v.p32(len(data))
+                        + self.v.p32(0) + self.v.pop_(data))
+
+    def read(self, fh, off, count):
+        return self.nfs(6, self.v.pop_(fh) + self.v.p64(off) + self.v.p32(count))
+
+    def readdir(self, fh, cookie=0, count=4096, plus=False):
+        if plus:
+            args = self.v.pop_(fh) + self.v.p64(cookie) + b"\0" * 8 + self.v.p32(16384) + self.v.p32(count)
+            body = self.nfs(17, args)
+        else:
+            args = self.v.pop_(fh) + self.v.p64(cookie) + b"\0" * 8 + self.v.p32(count)
+            body = self.nfs(16, args)
+        return body
+
+    # --- V01 自检 ---
+    def test_v01_selftest_host_store_passes(self):
+        st = self.v.HostStore(max_bytes=64 << 20)
+        try:
+            res = self.v.selftest(st)
+            self.assertTrue(res["ok"])
+            self.assertEqual(st.used_bytes, 0)
+        finally:
+            st.close()
+
+    # --- V02 多目录项 READDIR/READDIRPLUS 链表编码 ---
+    def test_v02_readdir_multi_entry_chain_no_shift(self):
+        fh, _, _ = self.mount_mnt()
+        for n in (b"alpha", b"mid", b"zeta"):
+            self.create(fh, n)
+        for plus in (False, True):
+            body = self.readdir(fh, plus=plus)
+            st, ents, eof = self.v.decode_readdir(body, plus)
+            self.assertEqual(st, 0)
+            self.assertTrue(eof)
+            self.assertEqual([e[1] for e in ents], [b"alpha", b"mid", b"zeta"])
+            self.assertEqual([e[2] for e in ents], [1, 2, 3])
+            self.assertEqual(len({e[0] for e in ents}), 3)
+        # 原始编码检查：entries present(1) + entry1 + next(1) + entry2 ... + next(0) + eof(1)
+        body = self.readdir(fh, plus=False)
+        o = 4 + 4 + 84 + 8
+        head, o = self.v.u32(body, o)
+        self.assertEqual(head, 1)
+        fid1, o = self.v.u64(body, o)
+        name1, o = self.v.uopaque(body, o)
+        cookie1, o = self.v.u64(body, o)
+        self.assertEqual((fid1, name1, cookie1), (2, b"alpha", 1))
+        nxt, o = self.v.u32(body, o)
+        self.assertEqual(nxt, 1)
+        fid2, o = self.v.u64(body, o)
+        self.assertEqual(fid2, 3)
+
+    # --- V03 LOOKUP 成功回复 object 必须是裸 fh（无 present 布尔） ---
+    def test_v03_lookup_reply_object_is_bare_fh(self):
+        root, _, _ = self.mount_mnt()
+        cfh = self.mkdir(root, b"dir")
+        body = self.lookup(root, b"dir")
+        st = struct.unpack_from(">I", body, 0)[0]
+        self.assertEqual(st, 0)
+        # 紧跟状态字的就是 opaque 长度 8（若误加 post_op_fh3 前缀这里会是 1）
+        self.assertEqual(struct.unpack_from(">I", body, 4)[0], 8)
+        ofh, o = self.v.uopaque(body, 4)
+        self.assertEqual(ofh, cfh)
+        fa, o = self.v.u32(body, o)
+        self.assertEqual(fa, 1)
+        o += 84
+        da, o = self.v.u32(body, o)
+        self.assertEqual(da, 1)
+        self.assertEqual(o + 84, len(body))
+        # 不存在：NOENT + 仅父目录属性
+        miss = self.lookup(root, b"nope")
+        self.assertEqual(struct.unpack_from(">I", miss, 0)[0], self.v.NFSERR_NOENT)
+        self.assertEqual(len(miss), 4 + 4 + 84)
+
+    # --- V04 SETATTR（utime/chmod）返回状态 0，不能崩连接 ---
+    def test_v04_setattr_utime_chmod_returns_status0(self):
+        root, _, _ = self.mount_mnt()
+        fh = self.create(root, b"t.txt")
+        # 只改 mode（0600）
+        body = self.nfs(2, self.v.pop_(fh) + self.v.p32(1) + self.v.p32(0o600)
+                        + self.v.p32(0) * 3 + self.v.p32(0) + self.v.p32(0)
+                        + self.v.p32(0) + self.v.p32(0))
+        st = struct.unpack_from(">I", body, 0)[0]
+        self.assertEqual(st, 0)
+        # 改 mtime/atime 为固定值（SET_TO_CLIENT_TIME=2）
+        mt, at = 1700000100, 1700000000
+        args = (self.v.pop_(fh) + self.v.p32(0) + self.v.p32(0) + self.v.p32(0) + self.v.p32(0)
+                + self.v.p32(2) + self.v.p32(at) + self.v.p32(0)
+                + self.v.p32(2) + self.v.p32(mt) + self.v.p32(0) + self.v.p32(0))
+        body = self.nfs(2, args)
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        ga = self.nfs(1, self.v.pop_(fh))
+        self.assertEqual(struct.unpack_from(">I", ga, 0)[0], 0)
+        # GETATTR3resok: status(4) + fattr3(84)，无 post_op_attr 布尔
+        mode = struct.unpack_from(">I", ga, 4 + 4)[0]
+        self.assertEqual(mode, 0o600)
+        mt_sec = struct.unpack_from(">I", ga, 4 + 68)[0]
+        at_sec = struct.unpack_from(">I", ga, 4 + 60)[0]
+        self.assertEqual((at_sec, mt_sec), (at, mt))
+        # 再写文件确认连接存活
+        w = self.write(fh, 0, b"ok")
+        self.assertEqual(struct.unpack_from(">I", w, 0)[0], 0)
+
+    # --- V05 多级目录 + 非空目录错误码 ---
+    def test_v05_nested_directory_and_mkdir_reply(self):
+        root, _, _ = self.mount_mnt()
+        afh = self.mkdir(root, b"a")
+        bfh = self.mkdir(afh, b"b")
+        cfh = self.mkdir(bfh, b"c")
+        self.assertNotEqual(len({root, afh, bfh, cfh}), 1)
+        names = [e[1] for e in self.v.decode_readdir(self.readdir(cfh), False)[1]]
+        self.assertEqual(names, [])
+        # RMDIR 非空目录 -> NOTEMPTY
+        body = self.nfs(13, self.v.pop_(afh) + self.v.pstr(b"b"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_NOTEMPTY)
+        # 删除空目录成功
+        body = self.nfs(13, self.v.pop_(bfh) + self.v.pstr(b"c"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        body = self.nfs(13, self.v.pop_(afh) + self.v.pstr(b"b"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+
+    # --- V06 READDIR 小缓冲分页（cookie 续读） ---
+    def test_v06_readdir_pagination_by_cookie(self):
+        root, _, _ = self.mount_mnt()
+        want = [b"f%02d" % i for i in range(12)]
+        for n in want:
+            self.create(root, n)
+        seen = []
+        cookie = 0
+        pages = 0
+        while True:
+            pages += 1
+            self.assertLess(pages, 30, "分页未收敛")
+            body = self.readdir(root, cookie=cookie, count=180)
+            st, ents, eof = self.v.decode_readdir(body, False)
+            self.assertEqual(st, 0)
+            for fid, name, ck in ents:
+                self.assertEqual(ck, cookie + 1)
+                cookie = ck
+                seen.append(name)
+            if eof:
+                break
+        self.assertEqual(seen, want)
+        self.assertGreaterEqual(pages, 2)
+
+    # --- V07 RENAME 覆盖 + REMOVE/RMDIR 错误码 ---
+    def test_v07_rename_overwrite_and_remove_errors(self):
+        root, _, _ = self.mount_mnt()
+        a = self.create(root, b"a.txt")
+        self.write(a, 0, b"old-data")
+        b = self.create(root, b"b.txt")
+        self.write(b, 0, b"new-data-longer")
+        body = self.nfs(14, self.v.pop_(root) + self.v.pstr(b"a.txt")
+                        + self.v.pop_(root) + self.v.pstr(b"b.txt"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        names = [e[1] for e in self.v.decode_readdir(self.readdir(root), False)[1]]
+        self.assertEqual(names, [b"b.txt"])
+        # REMOVE 目录 -> ISDIR；RMDIR 文件 -> NOTDIR；REMOVE 缺失 -> NOENT
+        dfh = self.mkdir(root, b"d")
+        body = self.nfs(12, self.v.pop_(root) + self.v.pstr(b"d"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_ISDIR)
+        body = self.nfs(13, self.v.pop_(root) + self.v.pstr(b"b.txt"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_NOTDIR)
+        body = self.nfs(12, self.v.pop_(root) + self.v.pstr(b"ghost"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_NOENT)
+        body = self.nfs(13, self.v.pop_(dfh) + self.v.pstr(b"d"))  # 用父 fh 才能删
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_NOENT)
+
+    # --- V08 符号链接 ---
+    def test_v08_symlink_and_readlink(self):
+        root, _, _ = self.mount_mnt()
+        target = b"../some/where"
+        sattr = self.v.p32(0) * 6
+        body = self.nfs(10, self.v.pop_(root) + self.v.pstr(b"ln")
+                        + sattr + self.v.pstr(target))
+        st, o = self.v.u32(body, 0)
+        self.assertEqual(st, 0)
+        follow, o = self.v.u32(body, o)  # SYMLINK3resok: post_op_fh3 带 present 布尔
+        self.assertEqual(follow, 1)
+        self.v.uopaque(body, o)
+        body = self.lookup(root, b"ln")
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        lfh, o = self.v.uopaque(body, 4)
+        rl = self.nfs(5, self.v.pop_(lfh))
+        self.assertEqual(struct.unpack_from(">I", rl, 0)[0], 0)
+        fa, o = self.v.u32(rl, 4)
+        self.assertEqual(fa, 1)
+        o += 84
+        tgt, o = self.v.uopaque(rl, o)
+        self.assertEqual(tgt, target)
+        g = self.nfs(1, self.v.pop_(lfh))
+        ftype = struct.unpack_from(">I", g, 4)[0]
+        self.assertEqual(ftype, 5)
+        # READLINK 普通文件 -> INVAL
+        f = self.create(root, b"plain")
+        rl = self.nfs(5, self.v.pop_(f))
+        self.assertEqual(struct.unpack_from(">I", rl, 0)[0], self.v.NFSERR_INVAL)
+
+    # --- V09 非法名 / 配额耗尽映射 NOSPC ---
+    def test_v09_bad_name_and_quota_nospc(self):
+        root, _, _ = self.mount_mnt()
+        sattr = self.v.p32(1) + self.v.p32(0o644) + self.v.p32(0) * 5
+        for bad in (b"a/b", b".", b"..", b"x\x00y"):
+            body = self.nfs(8, self.v.pop_(root) + self.v.pstr(bad) + self.v.p32(0) + sattr)
+            self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_INVAL, bad)
+        # 配额 2 块：写 3MiB 必须 NOSPC，不崩溃
+        st2 = self.v.HostStore(max_bytes=2 << 20)
+        try:
+            vfs = self.v.Vfs(st2)
+            srv = self.v.TcpRpcServer(self.v.NfsHandler(vfs), 0, 0)
+            try:
+                body = self.v.rpc_call(srv.mount_port, self.v.PROG_MOUNT, 3, 1, self.v.pstr(b"/"))
+                fh, o = self.v.uopaque(body, 4)
+                sattr = self.v.p32(1) + self.v.p32(0o644) + self.v.p32(0) * 5
+                body = self.v.rpc_call(srv.nfs_port, self.v.PROG_NFS, 3, 8,
+                                       self.v.pop_(fh) + self.v.pstr(b"big") + self.v.p32(0) + sattr)
+                self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+                ffh, o = self.v.uopaque(body, 8)
+                payload = b"q" * (3 << 20)
+                body = self.v.rpc_call(srv.nfs_port, self.v.PROG_NFS, 3, 7,
+                                       self.v.pop_(ffh) + self.v.p64(0) + self.v.p32(len(payload))
+                                       + self.v.p32(0) + self.v.pop_(payload))
+                self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_NOSPC)
+            finally:
+                srv.close()
+        finally:
+            st2.close()
+
+    # --- V10 处理异常兜底回 IO 错误而非断连挂死 ---
+    def test_v10_handler_exception_returns_io_not_hang(self):
+        class Boom(object):
+            def handle(self, prog, vers, proc, args):
+                raise RuntimeError("boom")
+
+        srv = self.v.TcpRpcServer(Boom(), 0, 0)
+        try:
+            body = self.v.rpc_call(srv.nfs_port, self.v.PROG_NFS, 3, 1, b"", timeout=5)
+            self.assertEqual(struct.unpack_from(">I", body, 0)[0], self.v.NFSERR_IO)
+        finally:
+            srv.close()
+
+    # --- V11 MOUNT 回复与 FSSTAT/FSINFO/PATHCONF 长度 ---
+    def test_v11_mount_and_fsinfo_layout(self):
+        fh, body, o = self.mount_mnt()
+        self.assertEqual(len(fh), 8)
+        n, o = self.v.u32(body, o)
+        self.assertEqual(n, 2)
+        flavors = struct.unpack_from(">II", body, o)
+        self.assertEqual(flavors, (0, 1))
+        st = self.nfs(18, self.v.pop_(fh))
+        self.assertEqual(struct.unpack_from(">I", st, 0)[0], 0)
+        # status4 + post_attr(4+84) + 6*u64 + u32
+        self.assertEqual(len(st), 4 + 88 + 48 + 4)
+        fi = self.nfs(19, self.v.pop_(fh))
+        self.assertEqual(len(fi), 4 + 88 + 7 * 4 + 8 + 8 + 4)
+        pc = self.nfs(20, self.v.pop_(fh))
+        self.assertEqual(len(pc), 4 + 88 + 24)
+        # NFS NULL
+        self.assertEqual(self.nfs(0), b"")
+        # COMMIT
+        cfh = self.create(fh, b"c.txt")
+        cm = self.nfs(21, self.v.pop_(cfh) + self.v.p64(0) + self.v.p32(0))
+        self.assertEqual(struct.unpack_from(">I", cm, 0)[0], 0)
+        self.assertEqual(len(cm), 4 + 92 + 8)  # status + wcc(pre bool+post attr) + verf
+
+    # --- V12 池复用与空间回收 ---
+    def test_v12_store_pool_accounting_and_reuse(self):
+        root, _, _ = self.mount_mnt()
+        fh = self.create(root, b"x.bin")
+        data = b"Z" * (1 << 20)
+        self.assertEqual(struct.unpack_from(">I", self.write(fh, 0, data), 0)[0], 0)
+        self.assertEqual(self.store.used_bytes, 1 << 20)
+        body = self.read(fh, 0, 4096)
+        st, o = self.v.u32(body, 0)
+        self.assertEqual(st, 0)
+        o += 4 + 84
+        cnt, o = self.v.u32(body, o)
+        o += 4
+        got, o = self.v.uopaque(body, o)
+        self.assertEqual(cnt, 4096)
+        self.assertEqual(got, b"Z" * 4096)
+        body = self.nfs(12, self.v.pop_(root) + self.v.pstr(b"x.bin"))
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        self.assertEqual(self.store.used_bytes, 0)
+        # 释放语义：删除即释放底层块（显存 clReleaseMemObject / 主机块删除），不做常驻池化占用
+        self.assertEqual(len(self.store._bufs), 0)
+        f2 = self.create(root, b"y.bin")
+        self.write(f2, 0, data)
+        self.assertEqual(len(self.store._bufs), 1)
+        self.assertEqual(self.store.used_bytes, 1 << 20)
+        body = self.read(f2, 0, 4)
+        st, o = self.v.u32(body, 0)
+        o += 4 + 84
+        cnt, o = self.v.u32(body, o)
+        o += 4
+        got, o = self.v.uopaque(body, o)
+        self.assertEqual((st, cnt, got), (0, 4, b"Z" * 4))
+
+    # --- V13 删除/截断释放块 ---
+    def test_v13_truncate_and_unlink_free_chunks(self):
+        root, _, _ = self.mount_mnt()
+        fh = self.create(root, b"z.bin")
+        self.write(fh, 0, b"a" * (2 << 20))
+        self.assertEqual(self.store.used_bytes, 2 << 20)
+        # SETATTR size=0
+        args = (self.v.pop_(fh) + self.v.p32(0) + self.v.p32(0) + self.v.p32(0)
+                + self.v.p32(1) + self.v.p64(0) + self.v.p32(0) + self.v.p32(0)
+                + self.v.p32(0) + self.v.p32(0))
+        body = self.nfs(2, args)
+        self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
+        self.assertEqual(self.store.used_bytes, 0)
+
+    # --- V14 错误参数不崩溃 ---
+    def test_v14_malformed_args_return_inval(self):
+        r = self.nfs(3, b"\x00\x00\x00\x08\x00\x00\x00")  # 截断的 LOOKUP
+        self.assertEqual(struct.unpack_from(">I", r, 0)[0], self.v.NFSERR_INVAL)
+        r = self.nfs(99, b"")
+        self.assertEqual(struct.unpack_from(">I", r, 0)[0], self.v.NFSERR_NOTSUPP)
+        # 程序号/版本错误
+        body = self.v.rpc_call(self.np, 123456, 3, 0)
+        self.assertEqual(body, b"")  # PROG_UNAVAIL accept_stat=1 无 body
+
+    # --- V15 回归：空分片回复不得误关连接 ---
+    def test_v15_zero_length_reply_part_keeps_connection_alive(self):
+        """NFS NULL 回复 body 为空（分段发送含 0 长分片），同连接后续 RPC 必须仍可用。"""
+        import socket as _socket
+        import time as _time
+        s = _socket.create_connection(("127.0.0.1", self.np), timeout=3)
+        try:
+            def one(xid, proc, args=b""):
+                msg = (struct.pack(">6I", xid, 0, 2, self.v.PROG_NFS, 3, proc)
+                       + b"\0" * 16 + args)
+                s.sendall(struct.pack(">I", 0x80000000 | len(msg)) + msg)
+                hdr = b""
+                while len(hdr) < 4:
+                    c = s.recv(4 - len(hdr))
+                    self.assertTrue(c, "server closed connection after xid=%d" % xid)
+                    hdr += c
+                n = struct.unpack(">I", hdr)[0] & 0x7FFFFFFF
+                data = b""
+                while len(data) < n:
+                    c = s.recv(n - len(data))
+                    self.assertTrue(c, "server closed connection mid-reply xid=%d" % xid)
+                    data += c
+                return data
+            r1 = one(101, 0)
+            self.assertEqual(len(r1), 24)  # RPC 头，NULL body 为空
+            _time.sleep(0.05)  # 给服务端机会暴露 sendmsg(空 iov) 误关连接
+            r2 = one(102, 1, self.v.pop_(struct.pack(">Q", 1)))  # GETATTR root
+            self.assertEqual(struct.unpack_from(">I", r2, 24)[0], 0)
+            r3 = one(103, 16, self.v.pop_(struct.pack(">Q", 1)) + self.v.p64(0)
+                     + b"\0" * 8 + self.v.p32(4096))  # READDIR 多分片回复后连接仍活
+            self.assertEqual(struct.unpack_from(">I", r3, 24)[0], 0)
+        finally:
+            s.close()
+
+    # --- V16 动态配额：扩容/缩容不卸载，缩容不低于已用块 ---
+    def test_v16_set_quota_grow_shrink_clamped_to_used_and_hard_limit(self):
+        st = self.v.HostStore(max_bytes=8 << 20)
+        try:
+            idxs = [st.alloc() for _ in range(6)]  # 6 MiB 已用
+            self.assertEqual(st.set_quota(4 << 20), 6 << 20)   # 不能低于已占用
+            self.assertEqual(st.max_bytes, 6 << 20)
+            self.assertEqual(st.set_quota(2 << 20), 6 << 20)
+            self.assertEqual(st.set_quota(7 << 20), 7 << 20)   # 扩容
+            self.assertEqual(st.set_quota(32 << 20), 8 << 20)  # 不超过设备硬上限
+            for i in idxs:
+                st.free(i)
+            self.assertEqual(st.used_bytes, 0)
+            self.assertEqual(len(st._bufs), 0)
+            self.assertEqual(st.set_quota(4 << 20), 4 << 20)   # 释放后可缩容
+            self.assertEqual(st.max_chunks, 4)
+        finally:
+            st.close()
+
+    # --- V17 实时统计：读写计数/字节/速率字段完整，配额字段随 set_quota 变化 ---
+    def test_v17_stats_snapshot_reports_usage_counters_and_rates(self):
+        import time as _time
+        root, _, _ = self.mount_mnt()
+        fh = self.create(root, b"stat.bin")
+        payload = b"S" * (256 << 10)
+        self.assertEqual(struct.unpack_from(">I", self.write(fh, 0, payload), 0)[0], 0)
+        r = self.read(fh, 0, 4096)
+        st, o = self.v.u32(r, 0)
+        self.assertEqual(st, 0)
+        self.store.set_quota(12 << 20)
+        snap = self.v.stats_snapshot(self.store, self.vfs, self.srv, _time.time() - 2.0,
+                                     [_time.time() - 1.0, 0, 0])
+        self.assertEqual(snap["kind"], "host")
+        self.assertEqual(snap["quota_mib"], 12.0)
+        self.assertEqual(snap["hard_limit_mib"], 16.0)
+        self.assertEqual(snap["used_mib"], 1.0)  # 按 1MiB 块分配
+        self.assertEqual(snap["allocated_chunks"], 1)
+        self.assertEqual(snap["writes"], 1)
+        self.assertEqual(snap["write_bytes"], 256 << 10)
+        self.assertEqual(snap["reads"], 1)
+        self.assertEqual(snap["read_bytes"], 4096)
+        self.assertGreater(snap["write_bps"], 0)
+        self.assertGreater(snap["read_bps"], 0)
+        self.assertEqual(snap["ports"]["nfs"], self.np)
+        self.assertGreaterEqual(snap["files"], 2)
+
+    # --- V18 自动容量学习：扩容、封顶、持续低占用缩容、样本上限 ---
+    def test_v18_auto_quota_plan_grow_cap_shrink_and_sample_window(self):
+        dm = load("wb_vramfs_daemon_test", ".ram_vramfs_daemon.py")
+        # 64MiB 配额、占用 60MiB（>=85%）→ 立即扩容（used*1.5+32=122 → 128MiB）
+        q, st = dm.plan_auto({}, 60.0, 64, 460, 1000.0)
+        self.assertEqual(q, 128)
+        self.assertEqual(st["p90_mib"], 60.0)
+        # 继续高占用 → 不允许超过设备硬上限
+        q2, st2 = dm.plan_auto(st, 400.0, q, 460, 1002.0)
+        self.assertEqual(q2, 460)
+        # 低占用首次只记 low_since，不立即缩
+        low = {"samples": [10.0], "peak_mib": 10.0, "quota_mib": 256, "low_since": 0.0}
+        q3, st3 = dm.plan_auto(low, 10.0, 256, 460, 2000.0)
+        self.assertEqual(q3, 256)
+        self.assertEqual(st3["low_since"], 2000.0)
+        # 持续低占用 >=30s → 缩到学习目标（p90≈10 → base=64）
+        q4, st4 = dm.plan_auto(st3, 10.0, 256, 460, 2031.0)
+        self.assertEqual(q4, 64)
+        self.assertGreaterEqual(st4["low_since"], 2031.0)
+        # 中等占用不扩容不缩容，且清零 low_since
+        mid = {"samples": [10.0], "peak_mib": 10.0, "quota_mib": 128, "low_since": 123.0}
+        q5, st5 = dm.plan_auto(mid, 50.0, 128, 460, 3000.0)
+        self.assertEqual(q5, 128)
+        self.assertEqual(st5["low_since"], 0.0)
+        # 样本窗口 ≤288
+        big = {"samples": [1.0] * 400}
+        q6, st6 = dm.plan_auto(big, 2.0, 128, 460, 4000.0)
+        self.assertEqual(len(st6["samples"]), dm.AUTO_MAX_SAMPLES)
+        self.assertEqual(q6, 128)
+
+        # 历史高占用样本（p90 高）也不得阻止空闲 30s 后的缩容
+        hist = {"samples": [120.0] * 200, "peak_mib": 120.0, "quota_mib": 224, "low_since": 0.0}
+        q_hi, st_hi = dm.plan_auto(hist, 0.0, 224, 460, 6000.0, sample=False)
+        self.assertEqual(q_hi, 224)  # 第一次仅开始计时
+        self.assertEqual(st_hi["low_since"], 6000.0)
+        q_lo, st_lo = dm.plan_auto(st_hi, 0.0, 224, 460, 6031.0, sample=False)
+        self.assertEqual(q_lo, dm.AUTO_MIN_MIB)
+        self.assertEqual(st_lo["p90_mib"], 120.0)  # 学习 p90 仍保留用于参考
+
+        # 手动/上限边界：hard < 64 时也不得返回低于 64 的非法值
+        q7, _ = dm.plan_auto({}, 10.0, 32, 32, 5000.0)
+        self.assertGreaterEqual(q7, dm.AUTO_MIN_MIB)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

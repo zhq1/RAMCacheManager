@@ -32,7 +32,7 @@ import time
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 VOLATILE_MNT = os.environ.get("WB_RAM_VOLATILE_MNT", os.path.join(RAM_HOME, "WBVolatileLogs"))
 RAM_ROOT = os.environ.get("WB_RAM_APPS_ROOT", os.path.join(MNT, "Apps"))
 BACK_ROOT = os.environ.get("WB_RAM_APPS_BACKING", os.path.join(RAM_HOME, "内存盘应用数据"))
@@ -187,7 +187,7 @@ def build_targets():
 
     # 注意：禁止在此纳管 ~/Library/Caches/Google/Chrome（原 system/chrome_caches 目标已移除）。
     # Chrome 缓存统一由 Scripts/chrome_ram_disk.sh 的 ensure_profile_cache_links 管理：
-    # 仅把 <profile>/{Cache,Code Cache,GPUCache,Dawn*} 子目录软链到 ChromeRAMCache/Default/Default。
+    # 仅把 <profile>/{Cache,Code Cache,GPUCache,Dawn*} 子目录软链到 RAMcache/Default/Default。
     # 若 apps 迁移整个目录到 Apps/system_chrome_caches，会与子目录软链互相覆盖，且面板统计不到。
 
     # Safari 沙盒缓存（严格跳过 CloudKit 同步数据）
@@ -390,7 +390,7 @@ def log_throttled(key, msg, interval=60):
 
 
 def ram_mounted():
-    return os.path.isdir(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+    return os.path.isdir(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
 
 
 def _run(cmd, timeout=15):
@@ -972,7 +972,7 @@ def _clean_auto_clean_identities(acfg, dry_run=False):
             continue
         paths = []
         age_h, limit_mib = 24.0, 256
-        mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+        mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
         if ident.startswith("chrome:"):
             prof = ident[len("chrome:"):]
             if prof == "Default":
@@ -1214,10 +1214,10 @@ def ram_avail_bytes():
 
 
 # ---- 内存盘容量驱动（按需扩容，修复「内存盘只有 256MiB 导致勾选全部失败」）----
-CAP_TIER_STEP_MIB = 128
-CAP_HEADROOM_MIB = 128
+CAP_TIER_STEP_MIB = 8
+CAP_HEADROOM_MIB = 8
 CAP_MAX_MIB = 16384
-CAP_RESERVE_MIN_MIB = 64
+CAP_RESERVE_MIN_MIB = 1
 CAP_RESERVE_MAX_MIB = 256
 
 
@@ -2064,14 +2064,14 @@ def boot_guard():
     """
     if ram_mounted():
         return {"ok": True, "mounted": True, "restored": []}
-    mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+    mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
     restored = []
     for t in TARGETS:
         src = t["src"]
         if not os.path.islink(src):
             continue
         rp = os.path.realpath(src)
-        if not (rp == mnt or rp.startswith(mnt + os.sep) or "ChromeRAMCache" in rp):
+        if not (rp == mnt or rp.startswith(mnt + os.sep) or "RAMcache" in rp):
             continue
         try:
             back = t["backing"]
@@ -2550,7 +2550,7 @@ def daemon():
                 last_kernel = now
             if now - last_major >= max(1, int(TICK)):
                 last_major = now
-                mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+                mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
                 if ram_mounted() and not health_check(mnt):
                     log("HEALTH_CHECK_FAIL %s" % mnt)
                 flush_all(force=False)

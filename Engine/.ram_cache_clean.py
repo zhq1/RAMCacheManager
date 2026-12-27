@@ -81,7 +81,7 @@ def scan(mnt, max_age_hours):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mnt", default=os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+    p.add_argument("--mnt", default=os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
     p.add_argument("--reserve-mib", type=int, default=96)
     p.add_argument("--max-age-hours", type=float, default=24.0)
     p.add_argument("--dry-run", action="store_true")

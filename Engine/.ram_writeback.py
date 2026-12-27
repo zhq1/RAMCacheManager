@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CleanUp 内存盘主副本 + 磁盘延迟回写。
 
-程序通过符号链接读写 /Volumes/ChromeRAMCache/CleanUp 下的主副本；
+程序通过符号链接读写 /Volumes/RAMcache/CleanUp 下的主副本；
 磁盘保留 backing 副本，达到变更量/时间阈值后增量同步。
 
 子命令：
@@ -32,7 +32,7 @@ import time
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 RAM_ROOT = os.path.join(MNT, "CleanUp")
 BACK_ROOT = os.path.join(RAM_HOME, "内存盘回写")
 STATE = os.path.join(RAM_HOME, "日志", "ram_writeback.state")

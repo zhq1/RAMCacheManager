@@ -41,7 +41,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 STATE = os.environ.get("WB_RAM_LEARN_STATE",
                        os.path.join(RAM_HOME, "日志", "ram_learn.state"))
 SNAP = os.environ.get("WB_RAM_LEARN_SNAP",
@@ -994,8 +994,33 @@ def update_classes(state, delta, backoff):
     return classes
 
 
+def predict_usage_growth_mib(state, alpha=0.35, max_growth_mib=32):
+    """按占用历史做 EWMA 增长趋势预测（下降趋势返回 0），避免只凭写热度空转扩容。"""
+    history = (state or {}).get("history") or {}
+    ewma_sum = 0.0
+    for rec in history.values():
+        pts = (rec or {}).get("recent") or []
+        vals = [float(p[1]) for p in pts[-8:]
+                if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1] is not None]
+        if len(vals) < 3:
+            continue
+        ewma = 0.0
+        for a, b in zip(vals, vals[1:]):
+            ewma = alpha * max(0.0, b - a) + (1.0 - alpha) * ewma
+        ewma_sum += ewma
+    return round(min(max_growth_mib, ewma_sum), 1)
+
+
+def _adaptive_boost_mib(need_mib):
+    need = max(0.0, float(need_mib))
+    if need <= 0:
+        return 0
+    step = 1 if need <= 16 else 2 if need <= 64 else 4 if need <= 256 else 8
+    return int(math.ceil(need / step) * step)
+
+
 def learned_boost_mib(state, backoff):
-    """写热类增量 -> 共享卷学习扩容（仅 NORMAL 且预算仍有余量时生效）。"""
+    """写热增量与占用增长趋势取大，按 1MiB 起自适应档位量化（仅 NORMAL 且预算有余量）。"""
     if backoff["level"] != "NORMAL":
         return 0
     shared_cap = backoff["shared_cap_mib"]
@@ -1008,8 +1033,9 @@ def learned_boost_mib(state, backoff):
     for key, st in state.get("classes", {}).items():
         if st.get("decision") in ("grow", "grow+evict") and key.startswith("shared:"):
             total += int(st.get("bytes_ewma", 0) or 0)
-    boost = int(math.ceil(total * 2 / 1048576.0 / 128.0) * 128)
-    return min(boost, LEARN_BOOST_MAX_MIB)
+    write_boost = total * 2 / 1048576.0
+    trend_boost = predict_usage_growth_mib(state)
+    return min(_adaptive_boost_mib(max(write_boost, trend_boost)), LEARN_BOOST_MAX_MIB)
 
 
 def _record_backing(to_disk=0, from_disk=0):

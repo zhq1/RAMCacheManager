@@ -2,8 +2,8 @@
 """共享内存盘状态指标（Chrome 扩展 + 只读 CDP 浮层，不改 cookie）。
 
 仅读取本机指标：
-- Chrome 缓存占用：内存盘 /Volumes/ChromeRAMCache/Default（挂载时），否则默认 Chrome 缓存目录
-- 整卷已用 / 剩余 / 总容量：df -k /Volumes/ChromeRAMCache
+- Chrome 缓存占用：内存盘 /Volumes/RAMcache/Default（挂载时），否则默认 Chrome 缓存目录
+- 整卷已用 / 剩余 / 总容量：df -k /Volumes/RAMcache
 - 其它项目占用：整卷已用 - Chrome 缓存占用
 - 系统可用内存：vm_stat（macOS）
 - 系统磁盘剩余：df -k $HOME
@@ -27,7 +27,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 DEFAULT_USER_DATA = os.path.join(HOME, "Library/Application Support/Google/Chrome")
 DEFAULT_PROFILE = os.path.join(DEFAULT_USER_DATA, "Default")
 PROFILE_CACHE_SUBS = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache")
@@ -35,7 +35,7 @@ PROFILE_CACHE_SUBS = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "D
 DEFAULT_HTTP_CACHE = os.path.join(HOME, "Library/Caches/Google/Chrome/Default")
 STATE_FILE = os.environ.get(
     "WB_RAM_STATE_FILE", os.path.join(RAM_HOME, "日志", "chrome_ram_disk.state"))
-RAM_RESERVE_MIB = 64
+RAM_RESERVE_MIB = 1
 CHROME_CACHE_MIN_MIB = 48
 LOCK_FILE = os.path.join(RAM_HOME, "日志", ".ram_hud.lock")
 DESKTOP = os.path.join(HOME, "Desktop")
@@ -142,7 +142,7 @@ def read_ram_state():
 
 def free_target_mib(peak_total_mib):
     """与 chrome_ram_disk.sh 同口径的外部程序可用余量目标。"""
-    return max(128, int(peak_total_mib or 0) * 25 // 100)
+    return max(1, int(peak_total_mib or 0) * 0 // 100)
 
 
 def chrome_cache_limit_mib(total_mib, other_mib):
@@ -372,7 +372,7 @@ def format_text(m):
 
 
 def volume_label(m):
-    """生成桌面 ChromeRAMCache 卷内的状态文件名（Finder 直接可见）。"""
+    """生成桌面 RAMcache 卷内的状态文件名（Finder 直接可见）。"""
     used = max(0, m["ram_total_mib"] - m["ram_avail_mib"])
     return "已用 %s · 剩余 %s（共 %s）.txt" % (
         fmt_size(used), fmt_size(m["ram_avail_mib"]), fmt_size(m["ram_total_mib"]))
@@ -397,7 +397,7 @@ def sync_desktop_label(m, desktop=DESKTOP):
         olds = []
         for old in os.listdir(desktop):
             is_own = ((old.startswith("已用") and " 剩" in old and old.endswith(".txt"))
-                      or (old.startswith("ChromeRAMCache 已用 ") and old.endswith(".txt")))
+                      or (old.startswith("RAMcache 已用 ") and old.endswith(".txt")))
             if is_own and old != name:
                 olds.append(old)
         if olds and not os.path.exists(target):
@@ -449,7 +449,7 @@ def sync_volume_label(m, mount=MNT):
 
 def _is_label_name(name):
     return (((name.startswith("已用") and (" 剩" in name or "剩余" in name))
-             or name.startswith("ChromeRAMCache 已用 ")) and name.endswith(".txt"))
+             or name.startswith("RAMcache 已用 ")) and name.endswith(".txt"))
 
 
 def cleanup_legacy_labels(desktop=DESKTOP, mount=MNT):

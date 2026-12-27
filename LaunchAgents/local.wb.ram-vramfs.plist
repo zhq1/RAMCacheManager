@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.wb.ram-vramfs</string>
+    <!-- 显存卷（VRAM NFS）root 守护：安装时授权一次，之后 App 开关/调容量无需密码 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>-B</string>
+        <string>__REPO__/Engine/.ram_vramfs_daemon.py</string>
+        <string>--repo</string>
+        <string>__REPO__</string>
+        <string>--state-dir</string>
+        <string>__RAM_HOME__</string>
+        <string>--mount-point</string>
+        <string>/Volumes/RAMCacheVRAM</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>__RAM_HOME__/logs/vramfs_daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>__RAM_HOME__/logs/vramfs_daemon.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+</dict>
+</plist>

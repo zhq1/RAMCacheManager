@@ -104,7 +104,7 @@ class TestLearnContracts(unittest.TestCase):
 
     def test_l10_backoff_levels_and_monotonic_budget(self):
         m = self.m
-        vols = [{"path": "/Volumes/ChromeRAMCache", "size_mib": 128, "used_mib": 0, "shared": True}]
+        vols = [{"path": "/Volumes/RAMcache", "size_mib": 128, "used_mib": 0, "shared": True}]
         # A 组：可用内存递减，预算单调不增（阈值按 16GiB 物理内存比例：25%/12%/6%）
         cases = [
             ("NORMAL", 10000, 1, 0, 2621),
@@ -134,7 +134,7 @@ class TestLearnContracts(unittest.TestCase):
         self.assertEqual(swap_b["budget_mib"], 1834)
         # C 组：全部内存卷容量超过预算分级退避（按最坏预占容量保守口径）
         for size, level in ((2700, "CAUTION"), (3300, "PRESSURE"), (5300, "CRITICAL")):
-            v = [{"path": "/Volumes/ChromeRAMCache", "size_mib": size,
+            v = [{"path": "/Volumes/RAMcache", "size_mib": size,
                   "used_mib": 100, "shared": True}]
             b = m.backoff_decision({"ok": True, "phys_mib": 16384, "avail_mib": 10000,
                                     "pressure": 1, "swap_used_mib": 0}, v)
@@ -143,7 +143,7 @@ class TestLearnContracts(unittest.TestCase):
 
     def test_l10b_capacity_over_budget_low_usage_stays_normal(self):
         m = self.m
-        vols = [{"path": "/Volumes/ChromeRAMCache", "size_mib": 384, "used_mib": 217, "shared": True},
+        vols = [{"path": "/Volumes/RAMcache", "size_mib": 384, "used_mib": 217, "shared": True},
                 {"path": "/u/qq/.wx_ramdisk", "size_mib": 896, "used_mib": 673, "shared": False},
                 {"path": "/u/wx/.wx_ramdisk", "size_mib": 192, "used_mib": 20, "shared": False},
                 {"path": "/u/wy/.wx_ramdisk", "size_mib": 192, "used_mib": 58, "shared": False},
@@ -174,7 +174,7 @@ class TestLearnContracts(unittest.TestCase):
 
     def test_l12_shared_cap_deducts_other_volumes(self):
         m = self.m
-        vols = [{"path": "/Volumes/ChromeRAMCache", "size_mib": 384, "shared": True},
+        vols = [{"path": "/Volumes/RAMcache", "size_mib": 384, "shared": True},
                 {"path": "/u/qq/.wx_ramdisk", "size_mib": 896, "shared": False},
                 {"path": "/u/wx/.wx_ramdisk", "size_mib": 192, "shared": False}]
         mem = {"ok": True, "phys_mib": 16384, "avail_mib": 10000,
@@ -410,6 +410,7 @@ class TestLearnBehavior(unittest.TestCase):
                 "WB_RAM_PHYS_MIB": "16384",
                 "WB_RAM_PEAK_TOTAL_MIB": "200",
                 "WB_RAM_PEAK_OTHER_MIB": "20",
+                "WB_RAM_CAPACITY_FLOOR_MIB": "128",  # 与本机状态解耦，固定容量下限
                 "WB_RAM_LEARN_STATE": os.path.join(d, "ram_learn.state"),
             })
 
@@ -420,7 +421,7 @@ class TestLearnBehavior(unittest.TestCase):
                 return dict(l.split("=", 1) for l in r.stdout.strip().splitlines() if "=" in l)
 
             o = call()
-            self.assertEqual(o["desired_tier_mib"], "384")
+            self.assertEqual(o["desired_tier_mib"], "204")
             self.assertEqual(o["learn_boost_mib"], "0")
             self.assertEqual(o["backoff_level"], "NORMAL")
             with open(env["WB_RAM_LEARN_STATE"], "w", encoding="utf-8") as f:
@@ -429,14 +430,14 @@ class TestLearnBehavior(unittest.TestCase):
             o = call()
             self.assertEqual(o["learn_boost_mib"], "256")
             self.assertEqual(o["backoff_cap_mib"], "1536")
-            self.assertEqual(int(o["desired_tier_mib"]), 640, "写热学习扩容 +256")
+            self.assertEqual(int(o["desired_tier_mib"]), 464, "写热学习扩容 +256")
             with open(env["WB_RAM_LEARN_STATE"], "w", encoding="utf-8") as f:
                 json.dump({"learn_boost_mib": 256, "backoff_cap_mib": 256,
                            "backoff": {"level": "PRESSURE"}}, f)
             o = call()
             self.assertEqual(o["learn_boost_mib"], "0", "压力期禁止学习扩容")
             self.assertEqual(o["backoff_level"], "PRESSURE")
-            self.assertEqual(int(o["desired_tier_mib"]), 256, "共享卷受全局预算上限约束")
+            self.assertEqual(int(o["desired_tier_mib"]), 204, "共享卷受全局预算上限约束")
             with open(env["WB_RAM_LEARN_STATE"], "w", encoding="utf-8") as f:
                 json.dump({"learn_boost_mib": 0, "backoff_cap_mib": 0,
                            "backoff": {"level": "CRITICAL"}}, f)
@@ -475,12 +476,28 @@ class TestLearnBehavior(unittest.TestCase):
     def test_l16_learned_boost_normal_only(self):
         m = self.m
         state = {"classes": {"shared:write_cache": {"decision": "grow+evict", "bytes_ewma": 2 * 1048576}}}
-        self.assertEqual(m.learned_boost_mib(state, {"level": "NORMAL", "shared_cap_mib": 512}), 128)
+        self.assertEqual(m.learned_boost_mib(state, {"level": "NORMAL", "shared_cap_mib": 512}), 4,
+                         "2MiB 写热按 1MiB 起自适应档位量化为 4MiB，不再强跳 128MiB")
         self.assertEqual(m.learned_boost_mib(state, {"level": "CAUTION", "shared_cap_mib": 512}), 0)
         self.assertEqual(m.learned_boost_mib(state, {"level": "NORMAL", "shared_cap_mib": 384}), 0,
                          "已到全局预算上限不再扩容")
         self.assertEqual(m.learned_boost_mib(state, {"level": "NORMAL", "shared_cap_mib": 0}), 0,
                          "预算已被其它卷占满时禁止扩容")
+
+    def test_l16b_predict_usage_growth_and_adaptive_boost(self):
+        """L16b：占用历史 EWMA 趋势预测与 1MiB 起自适应 boost 量化逐实例覆盖。"""
+        m = self.m
+        rising = {"history": {"shared": {"recent": [[0, 10], [60, 12], [120, 15], [180, 19]]}}}
+        falling = {"history": {"shared": {"recent": [[0, 30], [60, 25], [120, 20], [180, 15]]}}}
+        sparse = {"history": {"shared": {"recent": [[0, 10], [60, 12]]}}}
+        capped = {"history": {"shared": {"recent": [[i * 60, i * 20] for i in range(8)]}}}
+        self.assertGreater(m.predict_usage_growth_mib(rising), 0)
+        self.assertEqual(m.predict_usage_growth_mib(falling), 0)
+        self.assertEqual(m.predict_usage_growth_mib(sparse), 0)
+        self.assertEqual(m.predict_usage_growth_mib(capped), 19.0)
+        for need, want in ((0, 0), (0.2, 1), (5, 5), (20, 20), (100, 100), (500, 504)):
+            with self.subTest(need=need):
+                self.assertEqual(m._adaptive_boost_mib(need), want)
 
     def test_l17_observe_reads_only_read_static(self):
         m = self.m
@@ -803,6 +820,7 @@ class TestQuotaLearning(unittest.TestCase):
                 "WB_RAM_PHYS_MIB": "16384",
                 "WB_RAM_PEAK_TOTAL_MIB": "600",
                 "WB_RAM_PEAK_OTHER_MIB": "20",
+                "WB_RAM_CAPACITY_FLOOR_MIB": "128",  # 与本机状态解耦
                 "WB_RAM_LEARN_STATE": os.path.join(d, "ram_learn.state"),
             })
 
@@ -828,7 +846,8 @@ class TestQuotaLearning(unittest.TestCase):
                            "quota_shared_target_mib": 1024}, f)
             env["WB_RAM_PEAK_TOTAL_MIB"] = "200"
             o = call()
-            self.assertEqual(o["desired_tier_mib"], "1024", "学习配额扩容抬高档位")
+            self.assertEqual(o["desired_tier_mib"], "128",
+                             "学习配额扩容受真实占用+余量目标约束，未知占用时只保留容量下限")
             with open(env["WB_RAM_LEARN_STATE"], "w", encoding="utf-8") as f:
                 json.dump({"learn_boost_mib": 0, "backoff_cap_mib": 1536,
                            "backoff": {"level": "PRESSURE"},
@@ -836,8 +855,8 @@ class TestQuotaLearning(unittest.TestCase):
                            "quota_shared_target_mib": 1024}, f)
             o = call()
             self.assertEqual(o["quota_shared_action"], "hold", "退避期学习配额只允许缩减/保持")
-            self.assertEqual(o["desired_tier_mib"], "384",
-                             "退避期不得应用学习扩容档位 1024，仅按基础公式 200+64 向上取整到 384")
+            self.assertEqual(o["desired_tier_mib"], "204",
+                             "退避期不得应用学习扩容档位 1024，仅按基础公式 200+1 自适应取整到 204")
 
     def test_q05_run_once_writes_quota_fields(self):
         m = self.m

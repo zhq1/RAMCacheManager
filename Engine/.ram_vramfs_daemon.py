@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""显存卷（VRAM NFS）root 守护：一次安装/一次管理员授权，App 内开关与容量调节不再弹密码。
+
+职责：
+  - 监听 App 写入的 vramfs_desired.json（enabled / auto / size_mib）；
+  - enabled=true 时启动 Engine/.ram_vramfs.py --serve（OpenCL 显存块 + 用户态 NFSv3），
+    以 root 身份执行 mount_nfs 挂载到 /Volumes/RAMCacheVRAM，并写状态/统计给 App 读取；
+  - 默认 auto=true：按显存卷实际占用峰值（p90）学习并动态扩/缩配额（写 quota 文件，服务热更新，不卸载）；
+  - enabled=false 时先卸载卷再停服务，clReleaseMemObject 立即归还显存；
+  - 服务异常退出：卸载后自动重建并重新挂载（显存易失，缓存数据会丢失）。
+
+写入文件（state-dir 由安装脚本传入，通常为 ~/Library/Application Support/RAMCacheManager）：
+  vramfs_desired.json   App 写，守护读
+  vramfs_status.json    守护写，App 读（含挂载/配额/已用/读写速率/错误）
+  vramfs_stats.json     vramfs 服务每秒写
+  vramfs_quota.txt      当前配额 MiB，服务每 0.25s 热更新
+  vramfs_auto.json      自动调节学习状态（样本/p90/峰值/配额），持久化
+"""
+import argparse
+import json
+import math
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+AUTO_MIN_MIB = 64
+AUTO_STEP_MIB = 32
+AUTO_MAX_MIB = 1024
+AUTO_GROW_RATIO = 0.85
+AUTO_SHRINK_RATIO = 0.25
+AUTO_SHRINK_HOLD_S = 30.0
+AUTO_SAMPLE_INTERVAL_S = 2.0
+AUTO_MAX_SAMPLES = 288
+PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
+
+def now_ts():
+    return time.time()
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, obj, mode=0o644):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def write_text_atomic(path, text, mode=0o644):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def p90(values):
+    xs = sorted(float(v) for v in values)
+    if not xs:
+        return 0.0
+    idx = int(math.ceil(0.9 * len(xs))) - 1
+    return xs[max(0, min(len(xs) - 1, idx))]
+
+
+def round_up_step(v, step=AUTO_STEP_MIB):
+    return int(math.ceil(float(v) / step) * step)
+
+
+def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True):
+    """自动配额决策（纯函数，可单测）。
+
+    - 记录 used_mib 样本（≤288 条），学习 p90（st["p90_mib"] 供参考/首次默认）；
+    - 占用 ≥ 85% 配额：立即扩容（+32 或 used*1.5+32，上限 hard）；
+    - 占用 < 25% 配额且持续 ≥30s：按当前占用缩容（used*1.5+32 向上取 32 对齐，下限 64），
+      不等旧峰值样本过期，保证空闲后尽快把显存还回去；
+    - 返回 (new_quota_mib, new_state)。
+    """
+    st = dict(state or {})
+    hard = max(AUTO_MIN_MIB, int(hard_mib))
+    samples = list(st.get("samples") or [])
+    if sample:
+        samples.append(round(float(used_mib), 2))
+        samples = samples[-AUTO_MAX_SAMPLES:]
+    st["samples"] = samples
+    st["peak_mib"] = round(max(float(st.get("peak_mib") or 0.0), float(used_mib)), 2)
+    p = p90(samples)
+    st["p90_mib"] = round(p, 2)
+    base = round_up_step(max(AUTO_MIN_MIB, min(hard, p * 1.5 + 32.0)))
+    base = max(AUTO_MIN_MIB, min(hard, base))
+    q = int(quota_mib) if quota_mib and quota_mib > 0 else min(base, hard)
+    q = max(AUTO_MIN_MIB, min(hard, q))
+    new_q = q
+    if used_mib >= AUTO_GROW_RATIO * q and q < hard:
+        grown = round_up_step(max(q + AUTO_STEP_MIB, used_mib * 1.5 + 32.0))
+        new_q = max(q, min(hard, grown))
+        st["low_since"] = 0.0
+    elif used_mib < AUTO_SHRINK_RATIO * q and q > AUTO_MIN_MIB:
+        low_since = float(st.get("low_since") or 0.0)
+        if low_since <= 0.0:
+            st["low_since"] = float(now)
+        elif float(now) - low_since >= AUTO_SHRINK_HOLD_S:
+            floor_now = max(AUTO_MIN_MIB, min(hard, round_up_step(used_mib * 1.5 + 32.0)))
+            new_q = max(AUTO_MIN_MIB, min(q, floor_now))
+            st["low_since"] = float(now)
+    else:
+        st["low_since"] = 0.0
+    new_q = max(AUTO_MIN_MIB, min(hard, int(new_q)))
+    st["quota_mib"] = new_q
+    st["updated"] = float(now)
+    return new_q, st
+
+
+class VramfsDaemon(object):
+    def __init__(self, args):
+        self.repo = os.path.abspath(args.repo)
+        self.state_dir = os.path.abspath(args.state_dir)
+        self.mount_point = args.mount_point
+        self.nfs_port = int(args.port)
+        self.mount_port = int(args.mount_port)
+        self.interval = 0.5
+        self.vramfs = os.path.join(self.repo, "Engine", ".ram_vramfs.py")
+        self.desired_path = os.path.join(self.state_dir, "vramfs_desired.json")
+        self.status_path = os.path.join(self.state_dir, "vramfs_status.json")
+        self.stats_path = os.path.join(self.state_dir, "vramfs_stats.json")
+        self.quota_path = os.path.join(self.state_dir, "vramfs_quota.txt")
+        self.auto_path = os.path.join(self.state_dir, "vramfs_auto.json")
+        self.pid_path = os.path.join(self.state_dir, "vramfs_server.pid")
+        self.log_path = os.path.join(self.state_dir, "vramfs_server.log")
+        self.proc = None
+        self.server_started = 0.0
+        self.quota_mib = 0
+        self.auto_state = read_json(self.auto_path, {}) or {}
+        self.last_status = {}
+        self.last_status_write = 0.0
+        self.last_auto_sample = 0.0
+        self.last_auto_persist = 0.0
+        self.mount_error = ""
+        self.last_error = ""
+        self.device_info = {}
+        self.last_probe = 0.0
+        self.stopping = False
+        self.known_hard_mib = 0
+        self.was_auto = True
+        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.state_dir, "logs"), exist_ok=True)
+
+    # ---------- logging ----------
+    def log(self, msg):
+        try:
+            sys.stderr.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    # ---------- mount helpers ----------
+    def is_mounted(self):
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout
+        except Exception:
+            return False
+        return (" on %s (nfs" % self.mount_point) in out
+
+    def unmount(self):
+        if not self.is_mounted():
+            return True
+        for cmd in (["/sbin/umount", "-f", self.mount_point],
+                    ["/usr/sbin/diskutil", "unmount", "force", self.mount_point]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            if not self.is_mounted():
+                return True
+        return not self.is_mounted()
+
+    def mount(self):
+        if self.is_mounted():
+            return True
+        try:
+            os.makedirs(self.mount_point, exist_ok=True)
+            opts = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
+                    "rsize=1048576,wsize=1048576" % (self.mount_port, self.nfs_port))
+            r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
+                               capture_output=True, text=True, timeout=25)
+            if r.returncode != 0:
+                self.mount_error = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
+                return False
+            time.sleep(0.15)
+            if not self.is_mounted():
+                self.mount_error = "mount_nfs 返回成功但挂载点未出现"
+                return False
+            self.mount_error = ""
+            return True
+        except Exception as e:
+            self.mount_error = "mount_nfs 异常: %r" % (e,)
+            return False
+
+    # ---------- server helpers ----------
+    def _port_open(self, port):
+        s = socket.socket()
+        s.settimeout(0.4)
+        try:
+            return s.connect_ex(("127.0.0.1", port)) == 0
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def _pid_alive(self, pid, must_contain=".ram_vramfs.py"):
+        if not pid or pid <= 1:
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        try:
+            out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="],
+                                 capture_output=True, text=True, timeout=5).stdout
+            return must_contain in out
+        except Exception:
+            return False
+
+    def cleanup_orphan_server(self):
+        """上一次守护退出遗留的 vramfs 服务：先杀服务再卸载，避免端口占用。"""
+        try:
+            with open(self.pid_path, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+        except (OSError, ValueError):
+            return
+        if self._pid_alive(pid):
+            self.log("清理遗留显存服务 pid=%d" % pid)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(20):
+                if not self._pid_alive(pid):
+                    break
+                time.sleep(0.1)
+            if self._pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            os.unlink(self.pid_path)
+        except OSError:
+            pass
+
+    def stop_server(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                        self.proc.wait(timeout=3)
+                    except Exception:
+                        pass
+            self.proc = None
+        self.server_started = 0.0
+        try:
+            os.unlink(self.pid_path)
+        except OSError:
+            pass
+
+    def start_server(self):
+        if not os.path.exists(self.vramfs):
+            self.last_error = "缺少 %s" % self.vramfs
+            return False
+        if self._port_open(self.nfs_port) or self._port_open(self.mount_port):
+            self.last_error = "端口 %d/%d 被其它进程占用" % (self.nfs_port, self.mount_port)
+            return False
+        if not self.quota_mib:
+            self.quota_mib = int(self.auto_state.get("quota_mib") or 128)
+        write_text_atomic(self.quota_path, "%d\n" % self.quota_mib)
+        cmd = [PY, "-I", "-B", self.vramfs, "--serve", "--store", "vram",
+               "--size-mib", "4096", "--port", str(self.nfs_port),
+               "--mount-port", str(self.mount_port),
+               "--quota-file", self.quota_path, "--stats-file", self.stats_path]
+        logf = open(self.log_path, "ab")
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=logf, stderr=logf,
+                                         stdin=subprocess.DEVNULL, start_new_session=True)
+        except Exception as e:
+            self.last_error = "启动显存服务失败: %r" % (e,)
+            logf.close()
+            return False
+        finally:
+            try:
+                logf.close()
+            except Exception:
+                pass
+        self.server_started = now_ts()
+        try:
+            write_text_atomic(self.pid_path, "%d\n" % self.proc.pid)
+        except OSError:
+            pass
+        self.log("已启动显存服务 pid=%d quota=%dMiB" % (self.proc.pid, self.quota_mib))
+        return True
+
+    def server_ready(self):
+        if self.proc is None or self.proc.poll() is not None:
+            return False
+        if not self._port_open(self.nfs_port):
+            return False
+        stats = read_json(self.stats_path, None)
+        if not stats:
+            return False
+        if float(stats.get("updated") or 0) < self.server_started - 1.5:
+            return False
+        return True
+
+    def probe_device(self):
+        """关闭状态也给出显卡信息；仅在守护启动时探测一次（非 root 无效则忽略）。"""
+        if self.device_info or time.time() - self.last_probe < 30:
+            return
+        self.last_probe = time.time()
+        try:
+            r = subprocess.run([PY, "-I", "-B", self.vramfs, "--probe"],
+                               capture_output=True, text=True, timeout=10)
+            devs = json.loads(r.stdout or "[]")
+            if devs:
+                d = sorted(devs, key=lambda x: -int(x.get("global_mib") or 0))[0]
+                self.device_info = {"device": d.get("device") or d.get("name") or "",
+                                    "gpu_global_mib": int(d.get("global_mib") or 0)}
+        except Exception:
+            pass
+
+    # ---------- status ----------
+    def base_status(self, desired, enabled, mounted, stats, now):
+        stats = stats or {}
+        auto = bool(desired.get("auto", True))
+        manual = int(desired.get("size_mib") or 256)
+        hard = int(stats.get("hard_limit_mib") or self.known_hard_mib or 0)
+        return {
+            "daemon": True, "version": 1,
+            "enabled": bool(enabled), "mounted": bool(mounted),
+            "mount_point": self.mount_point,
+            "auto": auto, "manual_mib": manual,
+            "quota_mib": (int(self.quota_mib or stats.get("quota_mib") or 0) if enabled else 0),
+            "hard_limit_mib": hard,
+            "used_mib": float(stats.get("used_mib") or 0.0) if enabled else 0.0,
+            "allocated_mib": float(stats.get("allocated_mib") or 0.0) if enabled else 0.0,
+            "allocated_chunks": int(stats.get("allocated_chunks") or 0) if enabled else 0,
+            "device": stats.get("device") or self.device_info.get("device", ""),
+            "gpu_global_mib": int(stats.get("gpu_global_mib") or self.device_info.get("gpu_global_mib") or 0),
+            "kind": stats.get("kind") or "vram",
+            "reads": int(stats.get("reads") or 0) if enabled else 0,
+            "writes": int(stats.get("writes") or 0) if enabled else 0,
+            "read_bytes": int(stats.get("read_bytes") or 0) if enabled else 0,
+            "write_bytes": int(stats.get("write_bytes") or 0) if enabled else 0,
+            "read_bps": float(stats.get("read_bps") or 0.0) if enabled else 0.0,
+            "write_bps": float(stats.get("write_bps") or 0.0) if enabled else 0.0,
+            "files": int(stats.get("files") or 0) if enabled else 0,
+            "uptime_s": float(stats.get("uptime_s") or 0.0) if enabled else 0.0,
+            "server_pid": int(stats.get("pid") or 0) if enabled else 0,
+            "last_error": self.last_error or self.mount_error,
+            "updated": now, "heartbeat": now,
+        }
+
+    def write_status(self, st, force=False):
+        now = now_ts()
+        if not force and now - self.last_status_write < 0.9:
+            return
+        try:
+            write_json_atomic(self.status_path, st)
+            self.last_status = st
+            self.last_status_write = now
+        except OSError as e:
+            self.log("写状态文件失败: %r" % (e,))
+
+    # ---------- main tick ----------
+    def stop_service(self, reason="已关闭"):
+        # 先卸载，再停服务：mount 上的客户端引用必须先消失，避免 NFS 僵死
+        if self.is_mounted():
+            if not self.unmount():
+                self.mount_error = "卸载失败（仍有文件被占用）"
+                self.last_error = self.mount_error
+                return False
+        self.mount_error = ""
+        self.last_error = ""
+        self.stop_server()
+        return True
+
+    def tick(self):
+        desired = read_json(self.desired_path, {}) or {}
+        enabled = bool(desired.get("enabled", False))
+        now = now_ts()
+        if not enabled:
+            if self.stop_service():
+                self.probe_device()
+                st = self.base_status(desired, False, False, {}, now)
+                # 关闭状态也要有设备信息；心跳每 5s 更新一次
+                st["hard_limit_mib"] = self.known_hard_mib
+                if (not self.last_status or self.last_status.get("enabled") or
+                        now - self.last_status_write >= 5.0):
+                    self.write_status(st, force=True)
+            return
+
+        # --- enabled ---
+        if self.proc is not None and self.proc.poll() is not None:
+            self.log("显存服务已退出 rc=%s，准备重建" % (self.proc.returncode,))
+            self.last_error = "显存服务异常退出，正在重建（缓存数据已丢失）"
+            self.unmount()
+            self.stop_server()
+            self.quota_mib = 0
+        if self.proc is None:
+            if self.is_mounted():
+                self.unmount()
+            if not self.start_server():
+                st = self.base_status(desired, True, False, {}, now)
+                self.write_status(st, force=True)
+                return
+        if not self.server_ready():
+            st = self.base_status(desired, True, self.is_mounted(), {}, now)
+            st["last_error"] = self.last_error or "显存服务启动中…"
+            self.write_status(st, force=True)
+            return
+
+        stats = read_json(self.stats_path, {}) or {}
+        hard = int(stats.get("hard_limit_mib") or 0)
+        if hard > 0:
+            self.known_hard_mib = hard
+        hard_eff = max(AUTO_MIN_MIB, min(AUTO_MAX_MIB, hard or AUTO_MAX_MIB))
+        used = float(stats.get("used_mib") or 0.0)
+        auto = bool(desired.get("auto", True))
+        manual = int(desired.get("size_mib") or 256)
+        if auto:
+            if not self.was_auto:
+                # 从手动切回自动：从学习到的配额（而非手动上限）重新开始，避免沿用旧手动大值
+                self.quota_mib = 0
+            if not self.quota_mib:
+                self.quota_mib = int(self.auto_state.get("quota_mib") or 128)
+                self.quota_mib = max(AUTO_MIN_MIB, min(hard_eff, self.quota_mib))
+            self.was_auto = True
+            if now - self.last_auto_sample >= AUTO_SAMPLE_INTERVAL_S:
+                old = self.quota_mib
+                new_q, self.auto_state = plan_auto(
+                    self.auto_state, used, self.quota_mib, hard_eff, now, sample=True)
+                self.quota_mib = new_q
+                self.last_auto_sample = now
+                if new_q != old:
+                    self.log("自动配额 %d -> %d MiB (used=%.1f p90=%.1f)" %
+                             (old, new_q, used, float(self.auto_state.get("p90_mib") or 0)))
+                if now - self.last_auto_persist >= 30.0:
+                    self.last_auto_persist = now
+                    try:
+                        write_json_atomic(self.auto_path, self.auto_state)
+                    except OSError:
+                        pass
+        else:
+            self.was_auto = False
+            self.quota_mib = max(AUTO_MIN_MIB, min(hard_eff, manual))
+        try:
+            old_txt = ""
+            try:
+                with open(self.quota_path, "r", encoding="utf-8") as f:
+                    old_txt = f.read().strip()
+            except OSError:
+                pass
+            if old_txt != str(self.quota_mib):
+                write_text_atomic(self.quota_path, "%d\n" % self.quota_mib)
+        except OSError:
+            pass
+
+        mounted = self.is_mounted()
+        if not mounted:
+            if not self.mount():
+                st = self.base_status(desired, True, False, stats, now)
+                st["last_error"] = self.last_error or self.mount_error or "挂载失败"
+                self.write_status(st, force=True)
+                return
+            mounted = True
+            self.log("已挂载显存卷 %s quota=%dMiB" % (self.mount_point, self.quota_mib))
+            self.last_error = ""
+
+        st = self.base_status(desired, True, mounted, stats, now)
+        st["quota_mib"] = self.quota_mib
+        st["last_error"] = self.last_error
+        self.write_status(st)
+
+    def run(self):
+        self.log("显存卷守护启动 repo=%s state=%s mount=%s" %
+                 (self.repo, self.state_dir, self.mount_point))
+        self.cleanup_orphan_server()
+        if self.is_mounted():
+            self.unmount()
+        while not self.stopping:
+            try:
+                self.tick()
+            except Exception as e:
+                self.last_error = "守护异常: %r" % (e,)
+                self.log(self.last_error)
+            time.sleep(self.interval)
+        # 退出清理
+        try:
+            if self.is_mounted():
+                self.unmount()
+        finally:
+            self.stop_server()
+            try:
+                write_json_atomic(self.auto_path, self.auto_state)
+            except OSError:
+                pass
+            self.log("显存卷守护退出")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ap.add_argument("--state-dir", default=os.path.expanduser("~/Library/Application Support/RAMCacheManager"))
+    ap.add_argument("--mount-point", default="/Volumes/RAMCacheVRAM")
+    ap.add_argument("--port", type=int, default=30490)
+    ap.add_argument("--mount-port", type=int, default=30491)
+    a = ap.parse_args()
+    d = VramfsDaemon(a)
+
+    def _stop(*_):
+        d.stopping = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    d.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

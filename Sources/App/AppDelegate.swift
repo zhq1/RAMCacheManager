@@ -11,7 +11,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = MonitorModel()
     var window: NSWindow?
     var statusItem: NSStatusItem?
+    var statusMenu: NSMenu?
     var panel: WidgetPanel?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var desktopWidgetPinned = false
+    private var statusPeekVisible = false
     private var timer: Timer?
     private var ioTimer: Timer?
     private var runtimeIOTimer: Timer?
@@ -32,16 +37,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let minSize = NSSize(width: 340, height: 440)
     private let maxSize = NSSize(width: 900, height: 1200)
 
-    var isDesktopWidgetVisible: Bool {
-        UserDefaults.standard.object(forKey: showKey) as? Bool ?? true
-    }
+    /// 双状态独立：pinned=设置页/菜单常驻开关（持久化，点外不隐藏）；
+    /// peek=状态栏图标临时悬浮（会话态，点外自动隐藏，零偏好写盘）。
+    var isDesktopWidgetVisible: Bool { desktopWidgetPinned || statusPeekVisible }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         NSApp.setActivationPolicy(.accessory)
+        desktopWidgetPinned = UserDefaults.standard.object(forKey: showKey) as? Bool ?? false
         setupMenuBar()
         setupMainWindow()
-        setDesktopWidgetVisible(isDesktopWidgetVisible)
+        installOutsideClickMonitors()
         startTimers()
         DaemonSupervisor.shared.start()
         NotificationCenter.default.addObserver(
@@ -132,24 +138,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let button = statusItem?.button {
             button.image = NSImage(systemSymbolName: "externaldrive.fill.badge.plus",
                                    accessibilityDescription: "内存盘")
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            button.target = self
+            button.action = #selector(statusIconClicked)
         }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "显示主窗口", action: #selector(showWindow), keyEquivalent: ""))
-        let toggle = NSMenuItem(title: isDesktopWidgetVisible ? "隐藏桌面空间" : "显示桌面空间",
+        let toggle = NSMenuItem(title: desktopWidgetPinned ? "关闭常驻桌面空间" : "开启常驻桌面空间",
                                 action: #selector(toggleDesktopWidget), keyEquivalent: "d")
         toggle.target = self
         menu.addItem(toggle)
+        let peek = NSMenuItem(title: "状态栏悬浮显示/隐藏",
+                              action: #selector(toggleStatusPeek), keyEquivalent: "p")
+        peek.target = self
+        menu.addItem(peek)
         menu.addItem(NSMenuItem.separator())
         let restart = NSMenuItem(title: "重启面板", action: #selector(restartPanel), keyEquivalent: "r")
         restart.target = self
         menu.addItem(restart)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "退出（停止全部守护）", action: #selector(quitApp), keyEquivalent: "q"))
-        statusItem?.menu = menu
+        // 不赋给 statusItem.menu：否则左键会被系统菜单吞掉，无法触发图标点击
+        statusMenu = menu
     }
 
-    func setDesktopWidgetVisible(_ visible: Bool) {
+    /// 左键点状态栏图标：只切换临时悬浮 peek，不影响常驻 pinned；右键：保留原菜单入口
+    @objc private func statusIconClicked() {
+        if NSApp.currentEvent?.type == .rightMouseDown,
+           let button = statusItem?.button, let menu = statusMenu {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+            return
+        }
+        setStatusPeekVisible(!statusPeekVisible)
+    }
+
+    /// CleanUp 式交互：点击状态栏图标展示桌面控件，点击图标与面板之外任意位置自动隐藏
+    private func installOutsideClickMonitors() {
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let handle: (NSEvent) -> Void = { [weak self] _ in
+            guard let self = self, self.statusPeekVisible else { return }
+            let pt = NSEvent.mouseLocation
+            let panelFrame = self.panel?.frame
+            var statusRect: NSRect?
+            if let button = self.statusItem?.button, let win = button.window {
+                statusRect = win.convertToScreen(button.convert(button.bounds, to: nil))
+            }
+            guard shouldHideDesktopWidget(clickPoint: pt, panelFrame: panelFrame,
+                                          statusRect: statusRect) else { return }
+            // 只关闭临时悬浮 peek；常驻 pinned 与 peek 相互独立，点外不得关闭常驻卡片
+            let next = nextWidgetVisibilityAfterOutsideClick(
+                pinned: self.desktopWidgetPinned, peek: self.statusPeekVisible)
+            self.desktopWidgetPinned = next.pinned
+            if next.peek != self.statusPeekVisible { self.setStatusPeekVisible(next.peek) }
+        }
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle)
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            handle(event)
+            return event
+        }
+    }
+
+    func setDesktopWidgetPinned(_ visible: Bool) {
+        desktopWidgetPinned = visible
         UserDefaults.standard.set(visible, forKey: showKey)
+        applyDesktopWidgetVisibility()
+    }
+
+    func setStatusPeekVisible(_ visible: Bool) {
+        statusPeekVisible = visible
+        applyDesktopWidgetVisibility()
+    }
+
+    /// 兼容旧调用：等价于设置页常驻开关
+    func setDesktopWidgetVisible(_ visible: Bool) { setDesktopWidgetPinned(visible) }
+
+    private func applyDesktopWidgetVisibility() {
+        let visible = isDesktopWidgetVisible
         if visible {
             ensurePanel()
         } else {
@@ -157,8 +221,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel?.orderOut(nil)
             panel = nil
         }
-        statusItem?.menu?.items.first(where: { $0.action == #selector(toggleDesktopWidget) })?.title =
-            visible ? "隐藏桌面空间" : "显示桌面空间"
+        statusMenu?.items.first(where: { $0.action == #selector(toggleDesktopWidget) })?.title =
+            desktopWidgetPinned ? "关闭常驻桌面空间" : "开启常驻桌面空间"
+        // 只广播 pinned：设置页开关不受临时悬浮影响
+        NotificationCenter.default.post(name: .wbDesktopWidgetVisibilityChanged, object: desktopWidgetPinned)
     }
 
     private func ensurePanel() {
@@ -298,10 +364,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panelFramePersistWork = nil
         guard let p = panel else { return }
         let ud = UserDefaults.standard
-        ud.set(Double(p.frame.origin.x), forKey: posXKey)
-        ud.set(Double(p.frame.origin.y), forKey: posYKey)
-        ud.set(Double(p.frame.width), forKey: sizeWKey)
-        ud.set(Double(p.frame.height), forKey: sizeHKey)
+        let x = Double(p.frame.origin.x), y = Double(p.frame.origin.y)
+        let w = Double(p.frame.width), h = Double(p.frame.height)
+        // 自动隐藏频繁触发；位置尺寸未变则不写偏好（减少磁盘写入）
+        if (ud.object(forKey: posXKey) as? NSNumber)?.doubleValue == x,
+           (ud.object(forKey: posYKey) as? NSNumber)?.doubleValue == y,
+           (ud.object(forKey: sizeWKey) as? NSNumber)?.doubleValue == w,
+           (ud.object(forKey: sizeHKey) as? NSNumber)?.doubleValue == h {
+            return
+        }
+        ud.set(x, forKey: posXKey)
+        ud.set(y, forKey: posYKey)
+        ud.set(w, forKey: sizeWKey)
+        ud.set(h, forKey: sizeHKey)
     }
 
     func confirmCleanAll() {
@@ -352,7 +427,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func toggleDesktopWidget() {
-        setDesktopWidgetVisible(!isDesktopWidgetVisible)
+        setDesktopWidgetPinned(!desktopWidgetPinned)
+    }
+
+    @objc private func toggleStatusPeek() {
+        setStatusPeekVisible(!statusPeekVisible)
     }
 
     @objc private func quitApp() {
@@ -360,6 +439,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
         timer?.invalidate()
         runtimeIOTimer?.invalidate()
         ioTimer?.invalidate()

@@ -12,7 +12,7 @@
 用法：
   .ram_write_scan.py --interval 60                # 常驻，每 60s 输出一窗口
   .ram_write_scan.py --interval 30 --seconds 180  # 采样 180s 后退出
-日志：/Volumes/ChromeRAMCache/.wb_runtime/write_scan.log（轮转保留 250 行）
+日志：/Volumes/RAMcache/.wb_runtime/write_scan.log（轮转保留 250 行）
 """
 import argparse
 import importlib.util
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/RAMcache")
 RUNTIME = os.path.join(MNT, ".wb_runtime")
 LOG = os.path.join(RUNTIME, "write_scan.log")
 SKIP_DIRS = frozenset((".wx_ramdisk", ".Trashes", ".Spotlight-V100", "__pycache__"))

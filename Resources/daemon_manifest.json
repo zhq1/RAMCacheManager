@@ -3,7 +3,8 @@
   "note": "全部常驻守护统一由主 App 的 DaemonSupervisor 托管；仅用户手动退出才级联停止。",
   "startup": [
     {"id": "ensure", "args": ["ensure"]},
-    {"id": "hide-desktop", "args": ["--hide-desktop-volumes"]}
+    {"id": "hide-desktop", "args": ["--hide-desktop-volumes"]},
+    {"id": "selfheal", "args": ["--self-heal"]}
   ],
   "daemons": [
     {"id": "chrome-watch", "label": "Chrome 退出边沿与容量调档", "program": "/bin/bash",
@@ -19,11 +20,14 @@
     {"id": "hud", "label": "Chrome 状态 HUD", "program": "/usr/bin/python3",
      "args": ["-I", "-B", "__REPO__/Engine/.ram_hud.py", "--daemon"], "restart_delay": 3},
     {"id": "write-trace", "label": "写入追踪", "program": "/usr/bin/python3",
-     "args": ["-I", "-B", "__REPO__/Engine/.ram_write_trace.py", "--interval", "15"], "restart_delay": 3}
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_write_trace.py", "--interval", "15"], "restart_delay": 3},
+    {"id": "coordinator", "label": "全区分段借调协同", "program": "/usr/bin/python3",
+     "args": ["-I", "-B", "__REPO__/Engine/.ram_coordinator.py", "--daemon"], "restart_delay": 3}
   ],
   "periodic": [
     {"id": "ensure-tick", "interval": 300, "args": ["ensure"]},
-    {"id": "boot-restore-tick", "interval": 300, "args": ["--boot-restore"]}
+    {"id": "boot-restore-tick", "interval": 300, "args": ["--boot-restore"]},
+    {"id": "selfheal-tick", "interval": 300, "args": ["--self-heal"]}
   ],
   "shutdown": [
     {"id": "flush-shutdown", "args": ["--flush-shutdown"]},

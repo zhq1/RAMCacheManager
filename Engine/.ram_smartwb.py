@@ -24,7 +24,7 @@ import time
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME",
                           os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 PHYS_RUNTIME = os.environ.get("WB_RAM_PHYS_KERNEL_RUNTIME",
                               os.path.join(MNT, ".wb_runtime", "ram_io_phys_kernel.json"))
 LEARN = os.environ.get("WB_RAM_SMART_LEARN", os.path.join(MNT, ".wb_runtime", "smart_learn.json"))

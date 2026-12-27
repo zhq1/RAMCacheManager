@@ -65,14 +65,14 @@ def chrome_probe():
 
 
 def runtime_path():
-    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
     return os.path.join(mnt, ".wb_runtime", "shared_metrics.json")
 
 
 def collect(now=None):
     """采集一次共享指标；全部只读，不创建目录。"""
     now = time.time() if now is None else now
-    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
     home = os.path.expanduser("~")
     ram = statvfs_mib(mnt) if os.path.isdir(mnt) else (0, 0, 0)
     disk = statvfs_mib(home)

@@ -333,7 +333,7 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(r["vol_key"], "qq")
         self.assertEqual(sorted(r["switched"]), sorted(keys))
         self.assertEqual(r["failed"], [])
-        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 2)
         for t in tgts:
             dest = os.path.join(self.m.mount_path("qq"), t["key"])
             self.assertEqual(os.readlink(t["src"]), dest)
@@ -390,7 +390,7 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "real")), {"x.txt": "REAL"})
 
     def test_p21_auto_grow_on_low_free(self):
-        """P21：专有卷剩余不足 16 MiB 时自动扩容一档。"""
+        """P21：专有卷剩余不足 1MiB 护栏时按自适应档位扩容。"""
         self._make_vol("qq", 64)
         orig_free = self.m.free_mib
         self.m.free_mib = lambda mnt: 1.0
@@ -398,8 +398,8 @@ class PartitionTests(unittest.TestCase):
             t = self._backing_target("qq_caches", "GROW")
             r = self.m.switch_app_volume("QQ", [t])
             self.assertTrue(r["ok"], r)
-            self.assertEqual(r["size_mib"], 128)
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+            self.assertEqual(r["size_mib"], 68)
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 68)
             self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "GROW"})
         finally:
             self.m.free_mib = orig_free
@@ -509,21 +509,21 @@ class PartitionTests(unittest.TestCase):
             os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
 
     def test_p32_p33_auto_scale_grow_and_shrink(self):
-        """P32/P33：剩余不足自动 +64 MiB，低负载自动缩容并留 32 MiB 余量。"""
+        """P32/P33：剩余小于 1MiB 护栏按自适应步长扩容，低负载按真实占用紧贴缩容。"""
         self._make_vol("qq", 128)
         orig_free = self.m.free_mib
-        self.m.free_mib = lambda mnt: 1.0
+        self.m.free_mib = lambda mnt: 0.5
         try:
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 128, "to": 192}])
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 192)
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 128, "to": 132}])
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 132)
         finally:
             self.m.free_mib = orig_free
-        self.m.free_mib = lambda mnt: 182.0  # used=10/192=5.2% < 40%
+        self.m.free_mib = lambda mnt: 122.0  # used=10/132=7.6% < 40%
         try:
             r2 = self.m.auto_scale_volumes()
-            self.assertEqual(r2["events"], [{"key": "qq", "action": "shrink", "from": 192, "to": 64}])
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+            self.assertEqual(r2["events"], [{"key": "qq", "action": "shrink", "from": 132, "to": 11}])
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 11)
             self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
         finally:
             self.m.free_mib = orig_free
@@ -653,7 +653,7 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
         orig_free = self.m.free_mib
         size = int(self.m.load_index()["volumes"]["qq"]["size_mib"])
-        self.m.free_mib = lambda mnt: float(size - 1)  # used=1MiB < 5%
+        self.m.free_mib = lambda mnt: float(size) - 0.05  # used=0.05MiB < 5%
         try:
             r = self.m.reclaim_idle_volume("qq", flush=lambda k: True)
             self.assertTrue(r["ok"], r)
@@ -780,13 +780,13 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(st2["QQ"]["pending_count"], 0)
 
     def test_p54_policy_initial_size_matches_steady_state(self):
-        """P54：策略初始卷 64 MiB，与稳定态一致，避免切回即缩容抖动。"""
+        """P54：策略标称上限 64 MiB，实际按待迁移体积紧贴定容，避免空占。"""
         pol = self.m.policies()
         self.assertEqual(pol["QQ"]["size_mib"], 64)
         self.assertEqual(pol["WorkBuddy"]["size_mib"], 64)
         t = self._backing_target("qq_caches", "INIT")
         self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
-        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+        self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 2)
 
     def test_p55_reconcile_links_fixes_index_drift(self):
         """P55：实链在共享卷而索引记 backing 时以真实软链回写；外部软链不接管。"""
@@ -995,7 +995,7 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
                              {"a.txt": "SAFE"})
             self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 2)
         finally:
             self.m.detach_volume = orig_detach
 
@@ -1101,7 +1101,7 @@ class PartitionTests(unittest.TestCase):
             self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
             self.assertIn(old_dev, self.mounts)
             self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "SAFE"})
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 64)
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 2)
             self.assertNotIn("qq__resize", self.m.load_index()["volumes"])
         finally:
             self.m.shutil.copy2 = orig_copy
@@ -1138,20 +1138,20 @@ class PartitionTests(unittest.TestCase):
         orig_free = self.m.free_mib
         orig_resize = self.m.resize_volume
         calls = []
-        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.free_mib = lambda mnt: 0.5 if mnt == self.m.mount_path("qq") else orig_free(mnt)
         self.m.resize_volume = lambda key, size, idx=None: (
             calls.append((key, size)) or {"ok": False, "error": "Resource busy"})
         try:
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
-            self.assertEqual(calls, [("qq", 128)])
+            self.assertEqual(calls, [("qq", 66)])
             self.m._RESIZE_FAIL_AT.clear()
             self.m.resize_volume = lambda key, size, idx=None: (
                 calls.append((key, size)) or orig_resize(key, size, idx))
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 128}])
-            self.assertEqual(calls[-1], ("qq", 128))
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 128)
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 66}])
+            self.assertEqual(calls[-1], ("qq", 66))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 66)
         finally:
             self.m.free_mib = orig_free
             self.m.resize_volume = orig_resize
@@ -1193,13 +1193,13 @@ class PartitionTests(unittest.TestCase):
         self._make_vol("qq", 64)
         orig_free, orig_resize, orig_pressure = self.m.free_mib, self.m.resize_volume, self.m._swap_pressure
         calls = []
-        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.free_mib = lambda mnt: 0.5 if mnt == self.m.mount_path("qq") else orig_free(mnt)
         self.m.resize_volume = lambda key, size, idx=None: calls.append((key, size)) or {"ok": True}
         self.m._swap_pressure = lambda: (2400.0, False)
         try:
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 128}])
-            self.assertEqual(calls, [("qq", 128)])
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 66}])
+            self.assertEqual(calls, [("qq", 66)])
             self.m._swap_pressure = lambda: (100.0, True)
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
         finally:
@@ -1301,7 +1301,7 @@ class PartitionTests(unittest.TestCase):
         orig_free = self.m.free_mib
         orig_resize = self.m.resize_volume
         calls = []
-        self.m.free_mib = lambda mnt: 4.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        self.m.free_mib = lambda mnt: 0.5 if mnt == self.m.mount_path("qq") else orig_free(mnt)
         self.m.resize_volume = lambda key, size, idx=None: calls.append(key) or {"ok": True}
         try:
             r = self.m.auto_scale_volumes(swap_mib=900)
@@ -1536,7 +1536,7 @@ class PartitionTests(unittest.TestCase):
         # donor 余量不足保留 20% 安全余量时，即使小目标也不借用，仍走自有卷创建
         orig_free = self.m.free_mib
         self.m.free_mib = lambda mnt: (
-            30.0 if os.path.realpath(mnt) == os.path.realpath(self.m.mount_path("wechat"))
+            24.0 if os.path.realpath(mnt) == os.path.realpath(self.m.mount_path("wechat"))
             else orig_free(mnt))
         try:
             t = self._bulk_target("qq_caches", "QQ", 4, "OWN")
@@ -1552,6 +1552,11 @@ class PartitionTests(unittest.TestCase):
 
     def test_p91_shared_target_borrow_owner_policy_no_oscillation(self):
         """P91：原本在共享卷上的目标借调到静默卷时，owner 必须取策略自有卷，不得被 reconcile 退回共享卷。"""
+        # 本用例专测借调 owner 与防振荡；固定微块池阈值避免默认 8MiB 分表抢先接管
+        old_thr = os.environ.get("WB_RAM_MICRO_POOL_THRESHOLD_MIB")
+        os.environ["WB_RAM_MICRO_POOL_THRESHOLD_MIB"] = "32"
+        self.addCleanup(lambda: (os.environ.pop("WB_RAM_MICRO_POOL_THRESHOLD_MIB", None)
+                                 if old_thr is None else os.environ.__setitem__("WB_RAM_MICRO_POOL_THRESHOLD_MIB", old_thr)))
         self._make_vol("dev", 128)
         self._make_vol("system", 64)
         sh = self._make_vol("shared", 256)
@@ -1611,7 +1616,7 @@ class PartitionTests(unittest.TestCase):
         rec, err = self.m._ensure_app_volume("Demo", {"vol_key": "demo", "size_mib": 64}, idx, need_mib=0)
         self.assertIsNone(err)
         self.assertIsNotNone(rec)
-        self.assertEqual(rec["size_mib"], 64)
+        self.assertEqual(rec["size_mib"], 3)
         # 2) 活跃 swap（每秒换出页面远超阈值）：拒绝新建
         os.environ["WB_RAM_MEM_AVAIL_MIB"] = "8192"
         os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "500"
@@ -1636,7 +1641,7 @@ class PartitionTests(unittest.TestCase):
             rec4, err4 = self.m._ensure_app_volume("Demo", {"vol_key": "demo", "size_mib": 64}, idx, need_mib=20)
             self.assertIsNone(rec4)
             self.assertIn("memory pressure blocked grow", err4 or "")
-            self.assertEqual(self.m.load_index()["volumes"]["demo"]["size_mib"], 64)
+            self.assertEqual(self.m.load_index()["volumes"]["demo"]["size_mib"], 3)
         finally:
             self.m.free_mib = orig_free
 
@@ -2066,6 +2071,83 @@ class PartitionTests(unittest.TestCase):
             self.m.free_mib = orig_free
             self._restore_env(bak)
 
+    def test_p104_shared_surplus_as_micro_borrow_donor(self):
+        """P104：微块高水位且余量不足时借共享卷富余空间，不新建物理卷；共享卷保留自身增长护栏。"""
+        bak = self._micro_env(block=8)
+        orig_free = self.m.free_mib
+        orig_ism = self.m.is_mounted
+        self.m.is_mounted = lambda mp: bool(mp and os.path.isdir(mp))
+        try:
+            idx = self.m.load_index()
+            mb = idx["volumes"].get("mb01") or idx["volumes"].setdefault("mb01", {})
+            mb.update({"status": "active", "kind": "micro", "size_mib": 8,
+                       "mount": os.path.join(self.tmp, "mb01"), "app": "MicroPool"})
+            os.makedirs(mb["mount"], exist_ok=True)
+            sh = idx["volumes"].setdefault("shared", {})
+            sh.update({"status": "active", "kind": "shared", "size_mib": 188,
+                       "mount": os.path.join(self.tmp, "shared2")})
+            os.makedirs(sh["mount"], exist_ok=True)
+            mb_m, sh_m = os.path.realpath(mb["mount"]), os.path.realpath(sh["mount"])
+            self.m.free_mib = lambda mnt: (1.0 if os.path.realpath(mnt or "") == mb_m else
+                                           130.0 if os.path.realpath(mnt or "") == sh_m else
+                                           orig_free(mnt))
+            self.assertAlmostEqual(self.m._shared_borrowable_mib(idx), 130 - 24, places=1)
+            item = {"tkey": "t1", "rel": "a.dat", "size": 4.0, "age": 3600,
+                    "type": "dir", "real": os.path.join(mb["mount"], "a.dat"),
+                    "link": os.path.join(self.tmp, "view", "a.dat"), "is_dir": False}
+            moves = []
+            self.m._pool_items_on_block = lambda i, k: [item] if k == "mb01" else []
+            self.m._move_pool_item = lambda i, it, dest, cfg: moves.append(dest)
+            res = self.m.micro_balance(idx, idle_sec=120)
+            self.assertEqual(moves, ["shared"], res)
+            self.assertEqual(res["created"], [])
+            self.assertEqual(res["moved"][0]["to"], "shared")
+        finally:
+            self.m.free_mib = orig_free
+            self.m.is_mounted = orig_ism
+            self._restore_env(bak)
+
+    def test_p105_auto_balance_can_borrow_from_shared_surplus(self):
+        """P105：专有卷不足时自动借共享卷富余空间，且共享卷只借出扣除护栏后的部分。"""
+        orig_free = self.m.free_mib
+        orig_borrow = self.m.borrow_target
+        orig_reconcile = self.m.reconcile
+        orig_ism = self.m.is_mounted
+        self.m.is_mounted = lambda mp: bool(mp and os.path.isdir(mp))
+        try:
+            idx = self.m.load_index()
+            dv = idx["volumes"].setdefault("dev", {})
+            dv.update({"status": "active", "kind": "app", "size_mib": 3,
+                       "mount": os.path.join(self.tmp, "dev_vol")})
+            os.makedirs(dv["mount"], exist_ok=True)
+            sh = idx["volumes"].setdefault("shared", {})
+            sh.update({"status": "active", "kind": "shared", "size_mib": 188,
+                       "mount": os.path.join(self.tmp, "shared2")})
+            os.makedirs(sh["mount"], exist_ok=True)
+            dv_m, sh_m = os.path.realpath(dv["mount"]), os.path.realpath(sh["mount"])
+            self.m.free_mib = lambda mnt: (1.0 if os.path.realpath(mnt or "") == dv_m else
+                                           130.0 if os.path.realpath(mnt or "") == sh_m else
+                                           orig_free(mnt))
+            real = os.path.join(self.tmp, "src_dev_real")
+            os.makedirs(real, exist_ok=True)
+            src = os.path.join(self.tmp, "src_dev")
+            os.symlink(real, src)
+            idx["targets"]["dev_cache"] = {"key": "dev_cache", "src": src, "dest": src,
+                                           "vol_key": "dev", "size_mib": 8, "app": "Dev"}
+            donors = []
+            def fake_borrow(t, donor, i=None, **kw):
+                donors.append(donor)
+                return {"ok": True, "donor": donor}
+            self.m.borrow_target = fake_borrow
+            self.m.reconcile = lambda i, **kw: {"ok": True, "returned": []}
+            res = self.m.auto_balance(idx, idle_sec=0)
+            self.assertEqual(donors, ["shared"], res)
+            self.assertEqual(res["borrowed"][0]["to"], "shared")
+        finally:
+            self.m.free_mib = orig_free
+            self.m.borrow_target = orig_borrow
+            self.m.reconcile = orig_reconcile
+            self.m.is_mounted = orig_ism
 
 
 if __name__ == "__main__":

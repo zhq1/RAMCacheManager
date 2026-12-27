@@ -39,7 +39,7 @@ def fmt_mib(mib):
     return "%.0f B" % b
 
 
-MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 SHARED_CACHE_ROOTS = (
     "Default/Default/Cache",
     "Default/Default/Code Cache",
@@ -1207,7 +1207,7 @@ def _parent_covered_target(t, apps):
 
 def _default_size_cache_path():
     """目录大小缓存路径：内存盘 runtime 优先（可再生缓存不写真实 SSD）；卷未就绪回退日志目录。"""
-    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+    mnt = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
     rt = os.path.join(mnt, ".wb_runtime")
     if os.path.isdir(rt):
         return os.path.join(rt, "link_sizes.json")
@@ -1408,6 +1408,37 @@ def links_data():
             "discovered": t["name"] in discovered,
             "source": discovered.get(t["name"], {}).get("source", ""),
         })
+    # 已安装应用但尚未产生缓存的观测项（每应用仅 1 条主候选），不创建目录、不参与迁移
+    if D:
+        known_src = {os.path.realpath(x.get("src_path") or "") for x in out}
+        for item in D.load_observations():
+            if not isinstance(item, dict) or item.get("ready") or not item.get("primary"):
+                continue
+            p = os.path.abspath(str(item.get("path") or ""))
+            if not p.startswith(os.path.expanduser("~") + os.sep) or os.path.realpath(p) in known_src:
+                continue
+            key = "observed_" + str(item.get("name") or os.path.basename(p))
+            out.append({
+                "id": key, "key": key, "name": item.get("name") or key,
+                "title": item.get("title") or (os.path.basename(p) + " 缓存"),
+                "group": "cache", "category": item.get("category") or "浏览器",
+                "pending": False, "pending_want": False, "policy": "cache",
+                "linked": False, "direct_link": False, "covered_by_parent": False,
+                "exists": False, "running": False, "app_running": False,
+                "visible": True, "inactive": False,
+                "reason": "已安装应用 · 待产生缓存后自动纳入（智能发现）",
+                "max_mib": 256, "auto_clean": True, "size_mib": 0.0,
+                "real_path": p, "on_ram": False,
+                "disk_write_mib": 0.0, "ram_write_mib": 0.0,
+                "proc_write_mib": 0.0, "proc_read_mib": 0.0,
+                "proc_source": "none", "src_path": p,
+                "src_display": p.replace(os.path.expanduser("~"), "~"),
+                "abs_path": p, "volume": "物理盘", "migrate_recommended": False,
+                "project": {"shutdown_writeback": False, "boot_restore": False,
+                            "deletable": True, "smart_writeback": True, "auto_clean": True},
+                "discovered": True, "source": "installed_app_watch", "observed": True,
+            })
+            known_src.add(os.path.realpath(p))
     # CleanUp 为独立软件：逐项展示其目录链接状态，不与浏览器缓存混组
     W = _load("wb_ui_writeback", ".ram_writeback.py")
     if W:
@@ -1799,7 +1830,7 @@ def plugin_status():
         "version": version,
         "path": EXT_DIR,
         "install_command": "bash Scripts/内存盘.command ext",
-        "hint": ("Chrome 多空间实时指标需加载「ChromeRAMCache 状态」扩展："
+        "hint": ("Chrome 多空间实时指标需加载「RAMcache 状态」扩展："
                  "终端执行 bash Scripts/内存盘.command ext 后，在 chrome://extensions 启用；"
                  "未安装不影响各空间缓存独立开关。"),
     }
@@ -2866,6 +2897,21 @@ def auto_clean_action(ident, enabled):
     return {"ok": True, "id": ident, "auto_clean": bool(enabled)}
 
 
+def self_heal():
+    """启动/定期统一自纠错：重复挂载、旧卷残留、悬空链、pending 卡死、孤儿守护、状态损坏等。"""
+    import importlib.util
+    p = os.path.join(HERE, ".ram_selfheal.py")
+    if not os.path.exists(p):
+        return {"ok": False, "error": "自愈模块缺失"}
+    try:
+        spec = importlib.util.spec_from_file_location("wb_ram_selfheal", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.self_heal()
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+
+
 def boot_restore():
     """开机按「开机自动回写」配置把磁盘备份恢复到内存盘（仅空目录恢复，不覆盖现有数据）。"""
     import shutil
@@ -3157,6 +3203,7 @@ def main():
     p.add_argument("--hide-desktop-volumes", action="store_true")
     p.add_argument("--daemons-status", action="store_true")
     p.add_argument("--boot-restore", action="store_true")
+    p.add_argument("--self-heal", action="store_true")
     p.add_argument("--flush-shutdown", action="store_true")
     p.add_argument("--proc-live", action="store_true")
     a = p.parse_args()
@@ -3249,6 +3296,9 @@ def main():
         return 0
     if a.boot_restore:
         print(json.dumps(boot_restore(), ensure_ascii=False))
+        return 0
+    if a.self_heal:
+        print(json.dumps(self_heal(), ensure_ascii=False))
         return 0
     if a.flush_shutdown:
         res = flush_shutdown()

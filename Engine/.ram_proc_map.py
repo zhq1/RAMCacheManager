@@ -124,6 +124,20 @@ def _is_shell_command(cmd):
     return name in ("sh", "bash", "zsh", "fish", "dash", "ksh") and " -c " in (" " + cmd + " ")
 
 
+def _is_background_service(cmd):
+    """系统 XPC / 扩展 / 常驻后台服务不代表应用主进程在运行。
+
+    Safari 退出后 macOS 仍保留 SafeBrowsing.Service 与 History.xpc 等常驻服务，
+    它们的 bundle id / 可执行路径含 com.apple.Safari，若计入 app_process_count
+    会导致 pending_links 永不消费、Safari 缓存永远无法进内存盘。
+    """
+    low = (cmd or "").lower()
+    return (".xpc/" in low or ".appex/" in low or "/plug-ins/" in low
+            or "/system/library/privateframeworks/" in low
+            or "/library/apple/system/library/stagedframeworks/" in low
+            or "safaribrowsing.service" in low)
+
+
 def identity_hints(ident, by_bundle=None, all_identities=None):
     """返回可唯一归属到该身份的精确线索；多身份共享的数据根不是身份证据。"""
     if by_bundle is None:
@@ -218,6 +232,7 @@ def match_identity(ident, procs=None, all_identities=None):
     if not ok:
         return {"running": True, "pids": [], "confidence": "unknown",
                 "conservative": True, "sources": ["proc_snapshot_failed"], "ambiguous_pids": []}
+    snap = [(p, c) for p, c in snap if not _is_background_service(c)]
     # 与批量判据完全一致：先排除其它身份已精确归属的 PID，再判定未归属进程
     if all_identities and len(all_identities) > 1:
         return match_all(all_identities, procs=snap)[ident["key"]]
@@ -238,6 +253,7 @@ def match_identity(ident, procs=None, all_identities=None):
 def match_all(identities, procs=None):
     """一次进程快照批量判定所有身份，返回 {key: match_identity 结果}。"""
     ok, snap = snapshot() if procs is None else (True, procs)
+    snap = [(p, c) for p, c in snap if not _is_background_service(c)]
     by_bundle, execs = app_bundles()
     if not ok:
         return {i["key"]: {"running": True, "pids": [], "confidence": "unknown",
@@ -318,6 +334,7 @@ def app_process_count(app, procs=None, by_bundle=None, execs=None):
     if not tokens:
         return 0
     return len([p for p, cmd in snap if not _is_shell_command(cmd)
+                and not _is_background_service(cmd)
                 and any(_contains_token(cmd.lower(), t.lower()) for t in tokens)])
 
 

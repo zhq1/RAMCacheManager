@@ -230,7 +230,7 @@ class RamHudTest(unittest.TestCase):
             self.assertEqual(n2, "已用8 剩120.txt")
             self.assertEqual(os.listdir(d), [n2])
             # 旧长文件名自动更名，不残留
-            with open(os.path.join(d, "ChromeRAMCache 已用 9 MiB · 剩余 119 MiB.txt"), "w"):
+            with open(os.path.join(d, "RAMcache 已用 9 MiB · 剩余 119 MiB.txt"), "w"):
                 pass
             n3 = rh.sync_desktop_label({"ram_total_mib": 128, "ram_avail_mib": 118}, d)
             self.assertEqual(n3, "已用10 剩118.txt")
@@ -319,23 +319,23 @@ class RamHudTest(unittest.TestCase):
         self.assertIn("内存盘剩余 57 MiB / 128 MiB", t)
 
     def test_chrome_cache_limit_mib(self):
-        self.assertEqual(rh.chrome_cache_limit_mib(128, 4), 60)
-        self.assertEqual(rh.chrome_cache_limit_mib(384, 20), 300)
-        self.assertEqual(rh.chrome_cache_limit_mib(1536, 1200), 272)
-        self.assertEqual(rh.chrome_cache_limit_mib(512, 100), 348)
+        self.assertEqual(rh.chrome_cache_limit_mib(128, 4), 112)
+        self.assertEqual(rh.chrome_cache_limit_mib(384, 20), 363)
+        self.assertEqual(rh.chrome_cache_limit_mib(1536, 1200), 335)
+        self.assertEqual(rh.chrome_cache_limit_mib(512, 100), 411)
         self.assertEqual(rh.chrome_cache_limit_mib(0, 0), 0)
 
     def test_ram_disk_capacity_matrix(self):
         """容量决策矩阵：C01-C07，全部走 plan 只读接口，不写 state、不改挂载。"""
         script = os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")
         cases = [
-            ("C01", 64, 4, 8000, 16384, 128, 60),
-            ("C02", 200, 20, 8000, 16384, 384, 300),
-            ("C03", 1400, 1200, 8000, 16384, 1536, 272),
-            ("C04", 64, 4, 3000, 16384, 128, 60),
-            ("C05", 1000, 900, 3000, 16384, 1024, 60),
+            ("C01", 64, 4, 8000, 16384, 68, 52),
+            ("C02", 200, 20, 8000, 16384, 204, 183),
+            ("C03", 1400, 1200, 8000, 16384, 1408, 207),
+            ("C04", 64, 4, 3000, 16384, 68, 52),
+            ("C05", 1000, 900, 3000, 16384, 1008, 107),
             ("C06", 1000, 0, 1000, 16384, 0, 0),
-            ("C07", 1400, 100, 8000, 2048, 512, 348),
+            ("C07", 1400, 100, 8000, 2048, 512, 411),
         ]
         with tempfile.TemporaryDirectory() as d:
             for cid, total, other, avail, phys, want, cache in cases:
@@ -363,11 +363,12 @@ class RamHudTest(unittest.TestCase):
 
     def test_ram_disk_shared_source_contract(self):
         s = read("Scripts/chrome_ram_disk.sh")
-        for token in ("peak_total_mib", "peak_other_mib", "HEADROOM_MIB=64",
+        for token in ("peak_total_mib", "peak_other_mib", "WB_RAM_HEADROOM_MIB:-1", "peak_eff_mib()",
                       "resize_ram()", "/usr/bin/ditto", "plan) print_plan ;;",
                       "printf '%s\\n%s\\n' \"$MNT/Default\" \"$bytes\"",
                       "remount_nobrowse", "-o nobrowse,noowners",
                       "mount -u -o nobrowse,noowners",
+                      '! -path "$MNT/.wb_runtime/*"', "peak_eff_mib()",
                       "LEARN_QUOTA_ACTION", "quota_shared_target_mib"):
             self.assertIn(token, s)
         self.assertNotIn("sample_peak() {\n  [ -d \"$MNT/Default\" ] || return 0", s)
@@ -501,7 +502,7 @@ class RamHudTest(unittest.TestCase):
             os.makedirs(mnt)
             own = ["已用63 剩449.txt", "已用221 剩163.txt",
                    "已用 63 MiB · 剩余 449 MiB（共 512 MiB）.txt",
-                   "ChromeRAMCache 已用 63 剩 449.txt"]
+                   "RAMcache 已用 63 剩 449.txt"]
             for n in own:
                 for base in (desk, mnt):
                     open(os.path.join(base, n), "w").close()
@@ -713,11 +714,54 @@ class TestChromeDuplicateMountGuard(unittest.TestCase):
                     self.assertNotIn("同路径挂载", log_text)
 
     def test_mount_entrypoints_call_duplicate_guard(self):
-        src = open(self.SCRIPT, encoding="utf-8").read()
+        with open(self.SCRIPT, encoding="utf-8") as f:
+            src = f.read()
         for fn in ("mount_ram", "resize_ram"):
             with self.subTest(fn=fn):
                 body = src.split("%s() {" % fn, 1)[1].split("\n}\n", 1)[0]
                 self.assertIn("guard_duplicate_mounts || return 1", body)
+
+    def test_resize_ram_aborts_when_old_volume_detach_fails(self):
+        """回归：旧盘被进程占用而卸载失败时，必须丢弃新盘并返回 1，禁止同路径叠卷。"""
+        with open(self.SCRIPT, encoding="utf-8") as f:
+            src = f.read()
+        body = src.split("resize_ram() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if ! detach_dev_strict \"$old_dev\"; then", body)
+        self.assertIn("detach_dev \"$dev\"", body)
+        self.assertIn("return 1", body)
+
+    def test_detach_dev_strict_return_code_each_case(self):
+        """逐实例验证严格卸载：hdiutil 成功 / diskutil 兜底成功 / 两者均失败。"""
+        tmp = tempfile.mkdtemp(prefix="ramcm-detach-")
+        try:
+            bindir = os.path.join(tmp, "bin")
+            home = os.path.join(tmp, "home")
+            os.makedirs(bindir)
+            os.makedirs(os.path.join(home, "logs"))
+            env = os.environ.copy()
+            env["WB_RAM_HOME"] = home
+            env["WB_RAM_MNT"] = "/Volumes/TestRAMCache"
+            env["PATH"] = bindir + ":" + env.get("PATH", "")
+            code = ('SRC="$1"; set -- testonly; source "$SRC" "$@"; '
+                    'detach_dev_strict /dev/disk9; echo "rc=$?"')
+            cases = [
+                ("hdiutil_ok", '#!/bin/sh\nexit 0\n', '#!/bin/sh\nexit 1\n', 0),
+                ("diskutil_fallback", '#!/bin/sh\nexit 1\n', '#!/bin/sh\nexit 0\n', 0),
+                ("both_fail", '#!/bin/sh\nexit 1\n', '#!/bin/sh\nexit 1\n', 1),
+            ]
+            for name, hdiutil_sh, diskutil_sh, want in cases:
+                with self.subTest(case=name):
+                    for tool, body in (("hdiutil", hdiutil_sh), ("diskutil", diskutil_sh)):
+                        p = os.path.join(bindir, tool)
+                        with open(p, "w", encoding="utf-8") as f:
+                            f.write(body)
+                        os.chmod(p, 0o755)
+                    r = subprocess.run(["bash", "-c", code, "_", self.SCRIPT],
+                                       capture_output=True, text=True, env=env, timeout=20)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("rc=%d" % want, r.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

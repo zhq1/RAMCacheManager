@@ -132,7 +132,7 @@ def sample(kind=""):
             links.append({"id": fid, "path": p, "islink": os.path.islink(p),
                           "target": os.readlink(p) if os.path.islink(p) else "",
                           "target_exists": os.path.isdir(os.path.realpath(p)) if os.path.islink(p) else os.path.isdir(p)})
-    rt = _json(os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"),
+    rt = _json(os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"),
                             ".wb_runtime", "ram_io_kernel.json"), {})
     ph = _json(os.path.join(RAM_HOME, "logs", "ram_io_phys_kernel_persist.json"), {})
     return {"ts": time.time(), "iso": time.strftime("%F %T"), "day": today_str(),

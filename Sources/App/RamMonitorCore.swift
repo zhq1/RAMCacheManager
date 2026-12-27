@@ -13,8 +13,24 @@ enum AppBuildInfo {
     static var buildNumber: String {
         (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "4"
     }
+    /// CI 产物写 "YYYY-MM-DD HH:MM:SS UTC"，展示层换算为本机时区，避免中文用户看到差 8 小时的 UTC 时间。
+    static func localizedBuildDate(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasSuffix(" UTC") else { return s }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        guard let d = df.date(from: String(s.dropLast(4))) else { return s }
+        let out = DateFormatter()
+        out.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        out.timeZone = TimeZone.current
+        out.locale = Locale(identifier: "en_US_POSIX")
+        return out.string(from: d)
+    }
     static var buildDate: String {
-        (Bundle.main.infoDictionary?["WBBuildDate"] as? String) ?? "2026-12-25"
+        let raw = (Bundle.main.infoDictionary?["WBBuildDate"] as? String) ?? "2026-12-25"
+        return localizedBuildDate(raw)
     }
     static var summary: String {
         "版本 \(version)（build \(buildNumber)） · 编译 \(buildDate)"
@@ -621,7 +637,7 @@ final class MonitorModel: ObservableObject {
     /// 跨日（day 不匹配）立即归零，避免过 0 点后仍显示昨日累计或长时间不刷新。
     func refreshRuntimeIO() {
         let env = ProcessInfo.processInfo.environment
-        let mnt = env["WB_RAM_MNT"] ?? "/Volumes/ChromeRAMCache"
+        let mnt = env["WB_RAM_MNT"] ?? "/Volumes/RAMcache"
         let dir = env["WB_RAM_IO_RUNTIME_DIR"] ?? (mnt + "/.wb_runtime")
         let today = MonitorModel.dayString(Date())
         let now = Date().timeIntervalSince1970
@@ -1012,7 +1028,33 @@ final class MonitorModel: ObservableObject {
             }
         }
         out["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        // 单一共享卷解析：切卷过渡期同时兼容新旧卷名，防止新旧默认路径分裂成两套共享卷、破坏多区协同。
+        // 显式 WB_RAM_MNT / WB_RAM_VOLUME_NAME 始终优先，保持任意电脑可移植。
+        if out["WB_RAM_MNT"]?.isEmpty != false {
+            let fm = FileManager.default
+            var names: [String] = []
+            if let n = out["WB_RAM_VOLUME_NAME"], !n.isEmpty { names.append(n) }
+            names += ["RAMcache", "ChromeRAMCache"]
+            for name in names {
+                let mnt = "/Volumes/" + name
+                if fm.fileExists(atPath: mnt), MonitorModel.isRamDiskMount(mnt) {
+                    out["WB_RAM_MNT"] = mnt
+                    out["WB_RAM_VOLUME_NAME"] = name
+                    break
+                }
+            }
+        }
         return out
+    }
+
+    /// 轻量内核判定：仅认 hfs + nodev 的 ram:// 卷，避免误把普通目录当内存盘。
+    static func isRamDiskMount(_ path: String) -> Bool {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return false }
+        let type = withUnsafePointer(to: &fs.f_fstypename) { ptr -> String in
+            ptr.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
+        }
+        return type == "hfs" && (fs.f_flags & UInt32(MNT_NODEV)) != 0
     }
 
     /// 调用 Engine 目录下其他独立脚本（复用 helper 路径发现与净化环境）
@@ -2315,11 +2357,11 @@ extension MonitorModel {
 // MARK: - 采集（只读）
 
 let HOME_DIR = NSHomeDirectory()
-/// 共享内存盘挂载点：支持 WB_RAM_MNT 覆盖（任意用户/任意卷名/测试隔离），默认 /Volumes/ChromeRAMCache
+/// 共享内存盘挂载点：支持 WB_RAM_MNT 覆盖（任意用户/任意卷名/测试隔离），默认 /Volumes/RAMcache
 let SHARED_MOUNT: String = {
     let env = ProcessInfo.processInfo.environment
     if let m = env["WB_RAM_MNT"], !m.isEmpty { return m }
-    let vol = (env["WB_RAM_VOLUME_NAME"]?.isEmpty == false) ? env["WB_RAM_VOLUME_NAME"]! : "ChromeRAMCache"
+    let vol = (env["WB_RAM_VOLUME_NAME"]?.isEmpty == false) ? env["WB_RAM_VOLUME_NAME"]! : "RAMcache"
     return "/Volumes/" + vol
 }()
 let RAM_HOME_DIR = ProcessInfo.processInfo.environment["WB_RAM_HOME"]?.isEmpty == false
@@ -3189,7 +3231,7 @@ struct WidgetView: View {
                             .lineLimit(1).minimumScaleFactor(0.72)
                     }
                     Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 54)
-                    // 组 3：真实物理内存（真实占用 / 内存盘占用 / 剩余）
+                    // 组 3：真实物理内存（占用=扣除可回收缓存；可用=空闲+非活跃可回收缓存）
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             Text("占用").font(.system(size: 10.5, weight: .medium)).foregroundColor(cSub)
@@ -3204,7 +3246,7 @@ struct WidgetView: View {
                                 .font(.system(size: 13, weight: .bold, design: .rounded))
                                 .foregroundColor(cBlue).lineLimit(1).minimumScaleFactor(0.78)
                         }
-                        Text("剩余 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))
+                        Text("可用 " + fmtMiB(m.memAvailMiB) + " / " + fmtMiB(m.physMiB))
                             .font(.system(size: 9.5, design: .monospaced)).foregroundColor(cSub)
                             .lineLimit(1).minimumScaleFactor(0.72)
                     }
@@ -3408,7 +3450,7 @@ struct WidgetView: View {
                     Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
                                         GridItem(.flexible(), spacing: 8)], spacing: 5) {
-                        ForEach(p.volumes) { v in
+                        ForEach(p.volumes.filter { $0.mounted }) { v in
                             VolumeBar(v: VolumeStat(id: v.id, name: v.id, path: v.mount,
                                                     totalMiB: v.totalMiB, usedMiB: v.usedMiB,
                                                     freeMiB: v.freeMiB, isShared: false))
@@ -3551,6 +3593,7 @@ struct WidgetView: View {
                         heroCard(m)
                         ioCard(m)
                         VramMetricsCard()
+                        VramVolumeMetricsCard()
                         volumesCard(m)
                         partitionsCard(m)
                         projectsCard(m)
@@ -3639,6 +3682,18 @@ final class WidgetPanel: NSPanel {
     }
 }
 
+/// 点击外部自动隐藏判据（纯函数，便于逐点自检）：面板内与状态栏图标内不隐藏
+func shouldHideDesktopWidget(clickPoint: NSPoint, panelFrame: NSRect?, statusRect: NSRect?) -> Bool {
+    if let f = panelFrame, f.contains(clickPoint) { return false }
+    if let r = statusRect, r.insetBy(dx: -4, dy: -4).contains(clickPoint) { return false }
+    return true
+}
+
+/// 点击面板/状态栏之外时的双状态迁移：只清临时 peek，常驻 pinned 保持不变。
+func nextWidgetVisibilityAfterOutsideClick(pinned: Bool, peek: Bool) -> (pinned: Bool, peek: Bool) {
+    return (pinned, false)
+}
+
 func runWidgetPanelSelfTest() -> Int32 {
     let p = WidgetPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
                         styleMask: [.borderless, .nonactivatingPanel, .resizable],
@@ -3661,7 +3716,21 @@ func runWidgetPanelSelfTest() -> Int32 {
         print("SELFTEST_FAIL_PANEL lower lowered=\(lowered.rawValue) before=\(before.rawValue)")
         return 1
     }
-    print("SELFTEST_OK_PANEL \(before.rawValue) -> \(raised.rawValue) -> \(lowered.rawValue) delay=\(Int(WidgetPanel.idleLowerDelay))")
+    let pf = NSRect(x: 100, y: 100, width: 380, height: 720)
+    let sr = NSRect(x: 1200, y: 1050, width: 24, height: 24)
+    let hidePinnedPeek = nextWidgetVisibilityAfterOutsideClick(pinned: true, peek: true)
+    let hidePeekOnly = nextWidgetVisibilityAfterOutsideClick(pinned: false, peek: true)
+    let hideAlready = nextWidgetVisibilityAfterOutsideClick(pinned: false, peek: false)
+    guard !shouldHideDesktopWidget(clickPoint: NSPoint(x: 150, y: 150), panelFrame: pf, statusRect: sr),
+          !shouldHideDesktopWidget(clickPoint: NSPoint(x: 1212, y: 1062), panelFrame: pf, statusRect: sr),
+          shouldHideDesktopWidget(clickPoint: NSPoint(x: 600, y: 600), panelFrame: pf, statusRect: sr),
+          hidePinnedPeek.pinned && !hidePinnedPeek.peek,
+          !hidePeekOnly.pinned && !hidePeekOnly.peek,
+          !hideAlready.pinned && !hideAlready.peek else {
+        print("SELFTEST_FAIL_PANEL outside_hide")
+        return 1
+    }
+    print("SELFTEST_OK_PANEL \(before.rawValue) -> \(raised.rawValue) -> \(lowered.rawValue) delay=\(Int(WidgetPanel.idleLowerDelay)) outside_hide=3")
     return 0
 }
 
@@ -3706,6 +3775,10 @@ if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_ENV"] == "1" {
     exit(e["PYTHONPATH"] == nil && e["CODEBUDDY_SAFE_DELETE_BULK_STATE_DIR"] == nil
          && e["CODEBUDDY_TOOL_CALL_ID"] == nil && e["HOME"] == "/h"
          && e["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin" ? 0 : 1)
+}
+if ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_BUILD_DATE"] == "1" {
+    print("SELFTEST_BUILD_DATE " + AppBuildInfo.summary)
+    exit(0)
 }
 if let item = ProcessInfo.processInfo.environment["WB_RAM_UI_SELFTEST_CLICK"] {
     let model = MonitorModel()

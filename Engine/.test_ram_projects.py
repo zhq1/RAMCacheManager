@@ -1306,10 +1306,11 @@ class TestDiskIoParse(unittest.TestCase):
         m.STATE = os.path.join(base, "ram_io_stats.json")
         os.environ["WB_RAM_DAILY_WAL"] = os.path.join(base, "daily_stats.jsonl")
         m._WAL_MOD = None
-        now = time.time()
-        day = time.strftime("%F", time.localtime(now))
-        lt = time.localtime(now)
+        # 固定当日中午为基准：now+1000s 不得跨午夜，避免临近 0 点运行时把同日过期误判为跨日
+        lt = time.localtime()
         today0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 1, 0, 0, -1))
+        now = today0 + 12 * 3600
+        day = time.strftime("%F", time.localtime(now))
         m._boot_time = lambda: max(today0, now - 3600)  # 今日开机（跨日 0 点后仍成立）
         ioreg_calls = [0]
 

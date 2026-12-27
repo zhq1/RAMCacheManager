@@ -169,6 +169,50 @@ class ProcMapTests(unittest.TestCase):
         finally:
             pm.app_bundles = orig
 
+    def test_d10_safari_background_services_not_app_running(self):
+        """D10：Safari 退出后常驻 XPC/appex/服务不得判为 Safari 运行中，阻塞缓存迁移。"""
+        by = {"com.apple.Safari": "/Applications/Safari.app"}
+        execs = {}
+        main = ("/Applications/Safari.app/Contents/MacOS/Safari -psn_0_123")
+        services = [
+            ("/System/Library/PrivateFrameworks/SafariSafeBrowsing.framework/"
+             "com.apple.Safari.SafeBrowsing.Service"),
+            ("/Library/Apple/System/Library/StagedFrameworks/Safari/SafariShared.framework/"
+             "Versions/A/XPCServices/com.apple.Safari.History.xpc/Contents/MacOS/com.apple.Safari.History"),
+            ("/Applications/Safari.app/Contents/PlugIns/CacheDeleteExtension.appex/"
+             "Contents/MacOS/CacheDeleteExtension"),
+        ]
+        cases = [
+            ("main_only", [("401", main)], 1),
+            ("safebrowsing_only", [("402", services[0])], 0),
+            ("history_xpc_only", [("403", services[1])], 0),
+            ("appex_only", [("404", services[2])], 0),
+            ("all_services", [("402", services[0]), ("403", services[1]), ("404", services[2])], 0),
+            ("main_plus_services", [("401", main), ("402", services[0]), ("403", services[1])], 1),
+        ]
+        for cid, procs, want in cases:
+            with self.subTest(case=cid):
+                self.assertEqual(pm.app_process_count("Safari", procs=procs,
+                                                      by_bundle=by, execs=execs), want, cid)
+
+    def test_d11_background_services_excluded_from_identity_match(self):
+        """D11：身份匹配同样排除系统 XPC/appex，但保留微信 Helper 等活跃实例。"""
+        ident = self._identity("alpha")
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (self._by_bundle(), {})
+        xpc = [("405", "/Library/Apple/System/Library/StagedFrameworks/Safari/"
+                       "SafariShared.framework/Versions/A/XPCServices/com.apple.Safari.History.xpc/"
+                       "Contents/MacOS/com.apple.Safari.History")]
+        helper = [("406", "/Applications/微信-唐.app/Contents/MacOS/WeChatAppEx.app/Contents/MacOS/"
+                          "WeChatAppEx --wechat-files-path=" + ident["data_root"])]
+        try:
+            self.assertFalse(pm.match_identity(ident, procs=xpc)["running"])
+            self.assertFalse(pm.match_all([ident], procs=xpc)[ident["key"]]["running"])
+            self.assertTrue(pm.match_identity(ident, procs=helper)["running"])
+            self.assertTrue(pm.match_all([ident], procs=helper)[ident["key"]]["running"])
+        finally:
+            pm.app_bundles = orig
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

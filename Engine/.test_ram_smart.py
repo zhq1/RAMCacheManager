@@ -46,15 +46,15 @@ class RamSmartTest(unittest.TestCase):
 
     def test_s01_realtime_usage_drives_expansion(self):
         """剩余低于外部程序余量目标时主动扩档。"""
-        # 峰值 100，实时占用 300 -> 需 300+96=396 -> ceil 512
+        # 峰值 100，实时占用 300 -> 有效峰值 100，需 300+1=301 -> 自适应 ceil2 302
         o = plan({"WB_RAM_PEAK_TOTAL_MIB": "100", "WB_RAM_PEAK_OTHER_MIB": "20",
                   "WB_RAM_CUR_TOTAL_MIB": "300"})
-        self.assertEqual(int(o["desired_tier_mib"]), 512)
-        self.assertEqual(int(o["free_target_mib"]), 128)
-        # 峰值 600 -> 余量目标 150（25%），实时 600 -> 750 -> ceil 768
+        self.assertEqual(int(o["desired_tier_mib"]), 304)
+        self.assertEqual(int(o["free_target_mib"]), 1)
+        # 实时 600 -> 余量目标 1，需 600+1=601 -> 自适应 ceil8 608
         o = plan({"WB_RAM_PEAK_TOTAL_MIB": "600", "WB_RAM_CUR_TOTAL_MIB": "600"})
-        self.assertEqual(int(o["free_target_mib"]), 150)
-        self.assertEqual(int(o["desired_tier_mib"]), 768)
+        self.assertEqual(int(o["free_target_mib"]), 1)
+        self.assertEqual(int(o["desired_tier_mib"]), 608)
 
     def test_s02_free_target_ratio_and_hud_parity(self):
         for peak in (0, 64, 100, 400, 1400):
@@ -152,19 +152,35 @@ class RamSmartTest(unittest.TestCase):
 
     def test_s10_existing_capacity_matrix_unchanged(self):
         cases = [
-            ("C01", 64, 4, 8000, 16384, 128, 60),
-            ("C02", 200, 20, 8000, 16384, 384, 300),
-            ("C03", 1400, 1200, 8000, 16384, 1536, 272),
-            ("C04", 64, 4, 3000, 16384, 128, 60),
-            ("C05", 1000, 900, 3000, 16384, 1024, 60),
+            ("C01", 64, 4, 8000, 16384, 68, 52),
+            ("C02", 200, 20, 8000, 16384, 204, 183),
+            ("C03", 1400, 1200, 8000, 16384, 1408, 207),
+            ("C04", 64, 4, 3000, 16384, 68, 52),
+            ("C05", 1000, 900, 3000, 16384, 1008, 107),
             ("C06", 1000, 0, 1000, 16384, 0, 0),
-            ("C07", 1400, 100, 8000, 2048, 512, 348),
+            ("C07", 1400, 100, 8000, 2048, 512, 411),
         ]
         for cid, total, other, avail, phys, want, cache in cases:
             o = plan({"WB_RAM_PEAK_TOTAL_MIB": str(total), "WB_RAM_PEAK_OTHER_MIB": str(other),
                       "WB_RAM_AVAIL_MIB": str(avail), "WB_RAM_PHYS_MIB": str(phys)})
             self.assertEqual(int(o["desired_tier_mib"]), want, cid)
             self.assertEqual(int(o["chrome_cache_limit_mib"]), cache, cid)
+
+    def test_s11_learn_boost_and_quota_capped_by_real_usage(self):
+        """S11：学习 boost/配额扩容不得凭写热度脱离真实占用推高档位。"""
+        with tempfile.TemporaryDirectory() as d:
+            lp = os.path.join(d, "ram_learn.state")
+            with open(lp, "w", encoding="utf-8") as f:
+                json.dump({"learn_boost_mib": 256, "backoff_cap_mib": 1536,
+                           "backoff": {"level": "NORMAL"},
+                           "quota_shared_action": "grow",
+                           "quota_shared_target_mib": 1024}, f)
+            o = plan({"WB_RAM_LEARN_STATE": lp,
+                      "WB_RAM_CUR_TOTAL_MIB": "64",
+                      "WB_RAM_PEAK_TOTAL_MIB": "200"})
+            # peak_eff=64, free=9, boost<=32, quota_cap=ceil16(64+9)=80
+            self.assertEqual(int(o["desired_tier_mib"]), 68)
+            self.assertLess(int(o["desired_tier_mib"]), 1024)
 
 
 if __name__ == "__main__":

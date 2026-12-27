@@ -12,7 +12,7 @@
   .ram_write_trace.py --once         # 单次输出最近窗口摘要（测试/人工查看）
   .ram_write_trace.py --seconds 60   # 先跟踪 60 秒再退出
 
-日志：/Volumes/ChromeRAMCache/.wb_runtime/write_trace.log（自动轮转保留最近 250 行）
+日志：/Volumes/RAMcache/.wb_runtime/write_trace.log（自动轮转保留最近 250 行）
 """
 import argparse
 import importlib.util
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
-MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/ChromeRAMCache")
+MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/RAMcache")
 RUNTIME = os.path.join(MNT, ".wb_runtime")
 LOG = os.path.join(RUNTIME, "write_trace.log")
 BACKING = os.environ.get("WB_RAM_TRACE_BACKING",

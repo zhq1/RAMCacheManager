@@ -92,5 +92,78 @@ class GenericDiscoveryTests(unittest.TestCase):
         self.assertEqual(len({x["vol_key"] for x in plan}), 3)
 
 
+def load_dev_mod():
+    s = importlib.util.spec_from_file_location("wb_ram_dev_discover", os.path.join(HERE, ".ram_dev_discover.py"))
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+class InstalledAppCandidateTests(unittest.TestCase):
+    """D09–D13：已安装应用缓存候选逐实例发现（不绑定本机账号/应用）。"""
+
+    def setUp(self):
+        self.m = load_dev_mod()
+        self.home = tempfile.mkdtemp(prefix="wb-appwatch-")
+        self.apps = os.path.join(self.home, "Applications")
+        os.makedirs(self.apps)
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def _install(self, appname, bid, display=None):
+        root = os.path.join(self.apps, appname + ".app", "Contents")
+        os.makedirs(root)
+        plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+            '<plist version="1.0"><dict>'
+            '<key>CFBundleIdentifier</key><string>%s</string>'
+            '<key>CFBundleName</key><string>%s</string>'
+            '</dict></plist>' % (bid, display or appname))
+        with open(os.path.join(root, "Info.plist"), "w", encoding="utf-8") as f:
+            f.write(plist)
+
+    def test_d09_sandbox_browser_ready_and_missing(self):
+        self._install("DemoBrowser", "com.demo.litebrowser", "Demo 浏览器")
+        cands = self.m.installed_app_candidates(self.home, [self.apps])
+        main = [x for x in cands if x["path"].endswith("Library/Containers/com.demo.litebrowser/Data/Library/Caches")]
+        self.assertEqual(len(main), 1)
+        self.assertFalse(main[0]["ready"])
+        self.assertTrue(main[0]["primary"])
+        self.assertEqual(main[0]["category"], "浏览器")
+        os.makedirs(main[0]["path"])
+        again = self.m.installed_app_candidates(self.home, [self.apps])
+        self.assertTrue([x for x in again if x["path"] == main[0]["path"]][0]["ready"])
+
+    def test_d10_non_cache_app_root_excluded(self):
+        self._install("PlainTool", "com.demo.plaintool")
+        cands = self.m.installed_app_candidates(self.home, [self.apps])
+        self.assertEqual(cands, [], "无缓存语义的普通应用不得凭空生成候选")
+
+    def test_d11_protected_paths_never_candidates(self):
+        self._install("DemoBrowser", "com.demo.cookies.browser")
+        cands = self.m.installed_app_candidates(self.home, [self.apps])
+        self.assertTrue(cands)
+        for c in cands:
+            self.assertNotIn("cookies", c["path"].lower())
+
+    def test_d12_single_primary_per_bundle_and_no_duplicates(self):
+        self._install("DemoBrowser", "com.demo.litebrowser")
+        cands = self.m.installed_app_candidates(self.home, [self.apps])
+        prim = [x for x in cands if x.get("primary")]
+        self.assertEqual(len(prim), 1)
+        paths = [x["path"] for x in cands]
+        self.assertEqual(len(paths), len(set(paths)))
+
+    def test_d13_broken_plist_and_missing_root_ignored(self):
+        root = os.path.join(self.apps, "Broken.app", "Contents")
+        os.makedirs(root)
+        with open(os.path.join(root, "Info.plist"), "w", encoding="utf-8") as f:
+            f.write("not-a-plist")
+        self.assertEqual(self.m.installed_app_candidates(self.home, [self.apps, "/nonexistent_apps_root"]), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

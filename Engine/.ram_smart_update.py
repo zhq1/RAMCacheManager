@@ -975,8 +975,8 @@ def _folder_state(fid, path, app, cfg, uf, apps):
             linked = bool(apps.linked(t["src"], t["ram"]))
         if not linked and os.path.islink(path):
             rp2 = os.path.realpath(path)
-            if "ChromeRAMCache" in rp2 or rp2.startswith(os.path.realpath(
-                    os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")) + os.sep):
+            if "RAMcache" in rp2 or rp2.startswith(os.path.realpath(
+                    os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")) + os.sep):
                 linked = True
     except Exception:
         linked = False
@@ -1459,12 +1459,12 @@ def add_custom_folder(path):
         return {"ok": False, "error": "目录不存在：%s" % p}
     if os.path.islink(p):
         rp = os.path.realpath(p)
-        mnt = os.path.abspath(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+        mnt = os.path.abspath(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
         try:
             mnt_rp = os.path.realpath(mnt)
         except OSError:
             mnt_rp = mnt
-        if "ChromeRAMCache" in rp or rp == mnt or rp.startswith(mnt + os.sep) \
+        if "RAMcache" in rp or rp == mnt or rp.startswith(mnt + os.sep) \
                 or rp == mnt_rp or rp.startswith(mnt_rp + os.sep):
             return {"ok": False, "error": "该目录已在内存盘中，无需重复添加"}
         p = rp

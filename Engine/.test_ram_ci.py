@@ -2,6 +2,7 @@
 """CI 工作流与推送前契约脚本的源码契约回归。"""
 import ast
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -126,6 +127,99 @@ class TestRetryWorkflowCapacityOnly(unittest.TestCase):
                        "2 ** min(streak, 3)", "_PARTITION_SWITCH_FAIL_STREAK[app] = 0"):
             self.assertIn(marker, sw, marker)
         self.assertNotIn('log_throttled("switch_fail_"', sw)
+
+    def test_shared_volume_name_and_switch_script_safety(self):
+        """卷名统一为 RAMcache；切卷脚本必须占用门禁、迁移数据、重写软链且禁止强杀。"""
+        with open(os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh"), encoding="utf-8") as f:
+            self.assertIn('VOL="${WB_RAM_VOLUME_NAME:-RAMcache}"', f.read())
+        with open(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"), encoding="utf-8") as f:
+            self.assertIn('let vol = (env["WB_RAM_VOLUME_NAME"]?.isEmpty == false) ? env["WB_RAM_VOLUME_NAME"]! : "RAMcache"',
+                          f.read())
+        switch = os.path.join(ROOT, "Scripts", "RAMcache切换整理.command")
+        with open(switch, encoding="utf-8") as f:
+            src = f.read()
+        self.assertTrue(os.access(switch, os.X_OK))
+        self.assertEqual(subprocess.run(["bash", "-n", switch], capture_output=True).returncode, 0)
+        for marker in ("fuser -c", "ditto", "os.symlink", "ram_partitions.py\" shared", "sync-links", "--dry-run"):
+            self.assertIn(marker, src, marker)
+        for forbidden in ("kill -9", "SIGKILL", "pkill -9"):
+            self.assertNotIn(forbidden, src, forbidden)
+
+    def test_build_date_display_converts_utc_to_local(self):
+        """CI 写 UTC 编译时间，UI 展示层必须换算为本机时区（北京时间）。"""
+        with open(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"), encoding="utf-8") as f:
+            src = f.read()
+        fn = src.split("static func localizedBuildDate(", 1)[1].split("static var buildDate:", 1)[0]
+        for marker in ('hasSuffix(" UTC")', "String(s.dropLast(4))",
+                       "TimeZone(secondsFromGMT: 0)", "TimeZone.current", "en_US_POSIX"):
+            self.assertIn(marker, fn, marker)
+        bd = src.split("static var buildDate:", 1)[1].split("static var summary:", 1)[0]
+        self.assertIn("return localizedBuildDate(raw)", bd)
+        self.assertIn('WB_RAM_UI_SELFTEST_BUILD_DATE', src)
+        self.assertIn('SELFTEST_BUILD_DATE " + AppBuildInfo.summary', src)
+
+    def test_duplicate_mount_guard_covers_shared_and_volatile_volumes(self):
+        """重复挂载守卫必须逐实例覆盖共享卷与独立可变卷，且挂可变卷前先守卫。"""
+        with open(os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh"), encoding="utf-8") as f:
+            src = f.read()
+        guard = src.split("guard_duplicate_mounts() {", 1)[1].split("# 挂载为 nobrowse", 1)[0]
+        self.assertIn('for mp in "$MNT" "$VOLATILE_MNT"; do', guard)
+        self.assertIn('duplicate_mount_count "$mp"', guard)
+        volatile = src.split("ensure_volatile_volume() {", 1)[1].split("# 把仍在共享卷上的", 1)[0]
+        self.assertIn("guard_duplicate_mounts || return 1", volatile)
+        for fn in ("mount_ram() {", "resize_ram() {"):
+            body = src.split(fn, 1)[1].split("\n}\n", 1)[0]
+            self.assertIn("guard_duplicate_mounts || return 1", body, fn)
+
+    def test_self_heal_wired_to_startup_and_periodic(self):
+        """统一自纠错必须挂接启动与定期入口，且禁止强杀/强制卸载。"""
+        with open(os.path.join(ROOT, "Resources", "daemon_manifest.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        self.assertIn(["--self-heal"], [c.get("args") for c in m["startup"]])
+        self.assertIn(["--self-heal"], [c.get("args") for c in m["periodic"]])
+        with open(os.path.join(ROOT, "Engine", ".ram_selfheal.py"), encoding="utf-8") as f:
+            sh = f.read()
+        for h in ("H01", "H02", "H03", "H04", "H05", "H06", "H07", "H08"):
+            self.assertIn('"%s"' % h, sh, h)
+        code = re.sub(r'""".*?"""', "", sh, flags=re.S)
+        code = "\n".join(l for l in code.splitlines()
+                         if l.strip() and not l.strip().startswith("#"))
+        for forbidden in ("kill -9", "SIGKILL", "detach -force", "'-force'", '"-force"'):
+            self.assertNotIn(forbidden, code, forbidden)
+        with open(os.path.join(ROOT, "Engine", ".ram_ui_data.py"), encoding="utf-8") as f:
+            ui = f.read()
+        self.assertIn('p.add_argument("--self-heal", action="store_true")', ui)
+        self.assertIn("if a.self_heal:", ui)
+
+    def test_partitions_card_shows_only_mounted_volumes(self):
+        """程序卷卡片只渲染实际挂载（占真实内存）的卷，released 卷不得显示 0B/容量条误导。"""
+        with open(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("ForEach(p.volumes.filter { $0.mounted })", src)
+
+
+    def test_c23_adaptive_grain_shell_python_parity(self):
+        """1MiB 起自适应档位：shell 与 Python 逐点一致，且所有核心护栏 <=1MiB。"""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("wb_grain_pm", os.path.join(ROOT, "Engine", ".ram_partitions.py"))
+        pm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        vals = (0, 1, 5, 12, 16, 17, 40, 64, 65, 130, 256, 257, 600, 1024, 1025, 3000)
+        out = subprocess.run(["/bin/bash", "-c",
+                              'source "$1" testonly; for n in "$@"; do :; done; '
+                              'for n in 0 1 5 12 16 17 40 64 65 130 256 257 600 1024 1025 3000; '
+                              'do printf "%s=%s\n" "$n" "$(ceil_tier "$n")"; done',
+                              "bash", os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = dict(l.split("=") for l in out.stdout.strip().splitlines() if "=" in l)
+        for n in vals:
+            with self.subTest(n=n):
+                self.assertEqual(int(got[str(n)]), pm.adaptive_tier_mib(n))
+        self.assertEqual(pm.MIN_VOL_MIB, 1)
+        self.assertEqual(pm.FREE_RESERVE_MIB, 1)
+        self.assertEqual(pm.adaptive_step_mib(5), 1)
+        self.assertEqual(pm.adaptive_step_mib(300), 8)
 
 
 if __name__ == "__main__":

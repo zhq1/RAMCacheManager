@@ -96,7 +96,7 @@ class TestWriteScan(unittest.TestCase):
     def test_w04_log_location_is_ram_runtime_zero_ssd(self):
         m = self.m
         src = open(SCAN_PY, encoding="utf-8").read()
-        self.assertIn('MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/ChromeRAMCache")', src)
+        self.assertIn('MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/RAMcache")', src)
         self.assertIn('LOG = os.path.join(RUNTIME, "write_scan.log")', src)
         self.assertNotIn("open(LOG", " ".join(l for l in src.splitlines() if "HOME" in l))
         self.assertIn("def append_log(line):", src)

@@ -36,27 +36,27 @@ resolve_python() {
 }
 PY="$(resolve_python)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
-VOL="${WB_RAM_VOLUME_NAME:-ChromeRAMCache}"
+VOL="${WB_RAM_VOLUME_NAME:-RAMcache}"
 MNT="${WB_RAM_MNT:-/Volumes/$VOL}"
 export WB_RAM_MNT="$MNT"
 # 高频可变日志独立卷：与默认 Chrome、共享卷重建/换链完全解耦
 VOLATILE_VOL="${WB_RAM_VOLATILE_VOLUME:-WBVolatileLogs}"
 # 挂载点放用户目录：/Volumes 为 root:wheel，普通权限无法创建挂载点（任意电脑无 sudo 可用）
 VOLATILE_MNT="${WB_RAM_VOLATILE_MNT:-$RAM_HOME/WBVolatileLogs}"
-VOLATILE_TIER_MIB="${WB_RAM_VOLATILE_TIER_MIB:-192}"
+VOLATILE_TIER_MIB="${WB_RAM_VOLATILE_TIER_MIB:-96}"
 export WB_RAM_VOLATILE_MNT="$VOLATILE_MNT"
 STATE="${WB_RAM_STATE_FILE:-$RAM_HOME/logs/chrome_ram_disk.state}"
 # 学习状态与容量状态同目录，测试隔离 WB_RAM_STATE_FILE 时自动隔离学习输入
 LEARN_STATE="${WB_RAM_LEARN_STATE:-$(dirname "$STATE")/ram_learn.state}"
 LOG="$RAM_HOME/logs/chrome_ram_disk.log"
 DEFAULT_DIR="$HOME/Library/Application Support/Google/Chrome"
-TIER_STEP_MIB=128
-TIER_MIN_MIB=128
-HEADROOM_MIB=64
+TIER_STEP_MIB="${WB_RAM_TIER_STEP_MIB:-8}"   # 自适应档位的最大步长上限
+TIER_MIN_MIB="${WB_RAM_TIER_MIN_MIB:-1}"
+HEADROOM_MIB="${WB_RAM_HEADROOM_MIB:-1}"
 CHROME_CACHE_MIN_MIB=48
-# 外部程序检测剩余空间的最低可用余量：硬下限 + 峰值比例（越大越不易被程序放弃）
-FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-128}"
-FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-25}"
+# 实时占用紧贴策略：剩余 ≤ 已用（1:1 上限），平常更小；历史峰值不抬高当前档位
+FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-1}"
+FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-0}"
 LOW_STREAK_NEED="${WB_RAM_LOW_STREAK_NEED:-3}"
 CLEAN_MAX_AGE_HOURS="${WB_RAM_CLEAN_MAX_AGE_HOURS:-24}"
 LEARN_BOOST_MIB=0
@@ -113,11 +113,22 @@ mib_or_zero() {
   case "${1:-}" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
 }
 
+# 自适应档位：小卷 1MiB 起（缓存 <1MiB 的程序不浪费），随需求增大逐级放宽到 TIER_STEP_MIB 上限
+adaptive_step_mib() {
+  local n="$1" s=1
+  [ "$n" -gt 16 ] && s=2
+  [ "$n" -gt 64 ] && s=4
+  [ "$n" -gt 256 ] && s=8
+  [ "$n" -gt 1024 ] && s=16
+  [ "$s" -gt "$TIER_STEP_MIB" ] && s="$TIER_STEP_MIB"
+  echo "$s"
+}
+
 ceil_tier() {
-  local need="$1" steps
-  steps=$((need / TIER_STEP_MIB))
-  [ $((need % TIER_STEP_MIB)) -gt 0 ] && steps=$((steps + 1))
-  echo $((steps * TIER_STEP_MIB))
+  local need="$1" step
+  [ "$need" -le 0 ] && { echo 0; return 0; }
+  step="$(adaptive_step_mib "$need")"
+  echo $((((need + step - 1) / step) * step))
 }
 
 read_state() {
@@ -161,10 +172,25 @@ write_state() {
     > "$STATE" 2>/dev/null || true
 }
 
-# 外部程序可见的可用余量目标：硬下限与峰值占比取大
+# 有效峰值：实时占用驱动，历史峰值不再抬高当前档位；
+# 未读取当前占用（CUR_TOTAL_MIB=0，如只读 plan/测试注入）时保持原值。
+peak_eff_mib() {
+  if [ "$CUR_TOTAL_MIB" -le 0 ]; then
+    echo "$PEAK_TOTAL_MIB"
+    return 0
+  fi
+  if [ "$PEAK_TOTAL_MIB" -gt "$CUR_TOTAL_MIB" ]; then
+    echo "$CUR_TOTAL_MIB"
+  else
+    echo "$PEAK_TOTAL_MIB"
+  fi
+}
+
+# 外部程序可见的可用余量目标：硬下限与有效峰值占比取大
 free_target_mib() {
-  local by_ratio
-  by_ratio=$((PEAK_TOTAL_MIB * FREE_RATIO_PCT / 100))
+  local by_ratio peak_eff
+  peak_eff="$(peak_eff_mib)"
+  by_ratio=$((peak_eff * FREE_RATIO_PCT / 100))
   if [ "$by_ratio" -gt "$FREE_RESERVE_MIB" ]; then
     echo "$by_ratio"
   else
@@ -244,6 +270,7 @@ mounted_volume_dev() {
 
 ensure_volatile_volume() {
   local dev sectors
+  guard_duplicate_mounts || return 1
   [ -n "$(mounted_volume_dev "$VOLATILE_MNT")" ] && return 0
   sectors=$((VOLATILE_TIER_MIB * 2048))
   dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
@@ -268,7 +295,7 @@ switch_volatile_logs() {
   rows="$("$PY" -B -c '
 import json, os, sys
 home = os.path.expanduser("~")
-mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"))
+mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
 v = os.path.realpath(os.environ.get("WB_RAM_VOLATILE_MNT", ""))
 ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
 try:
@@ -529,7 +556,16 @@ _desired_tier_raw() {
       max="$LEARN_CAP_MIB"
     fi
   fi
-  need=$((PEAK_TOTAL_MIB + HEADROOM_MIB + LEARN_BOOST_MIB))
+  local peak_eff learn_boost boost_cap
+  peak_eff="$(peak_eff_mib)"
+  # 学习扩容不得凭写热度空转放大容量：boost 上限为当前真实占用的 1/2；
+  # 未读取占用时保持原值，兼容离线/测试注入。
+  learn_boost="$LEARN_BOOST_MIB"
+  if [ "$CUR_TOTAL_MIB" -gt 0 ]; then
+    boost_cap=$((CUR_TOTAL_MIB / 2))
+    [ "$learn_boost" -gt "$boost_cap" ] && learn_boost="$boost_cap"
+  fi
+  need=$((peak_eff + HEADROOM_MIB + learn_boost))
   need_now=$((CUR_TOTAL_MIB + $(free_target_mib)))
   [ "$need_now" -gt "$need" ] && need="$need_now"
   tier="$(ceil_tier "$need")"
@@ -537,7 +573,7 @@ _desired_tier_raw() {
   [ "$tier" -gt "$max" ] && tier="$max"
   # 内存偏紧时不允许虚增档位，但必须容纳当前实际占用
   if [ "$avail" -lt 5120 ]; then
-    low_floor=$((PEAK_TOTAL_MIB + 16))
+    low_floor=$((peak_eff + HEADROOM_MIB))
     [ "$low_floor" -lt "$TIER_MIN_MIB" ] && low_floor="$TIER_MIN_MIB"
     low_cap="$(ceil_tier "$low_floor")"
     [ "$low_cap" -gt "$max" ] && low_cap="$max"
@@ -553,7 +589,15 @@ _desired_tier_raw() {
         ;;
       grow)
         if [ "$LEARN_QUOTA_TARGET_MIB" -gt "$tier" ]; then
-          tier="$LEARN_QUOTA_TARGET_MIB"
+          # 学习配额扩容同样受真实占用 + 余量目标约束，防止低占用时凭热度推高档位
+          local quota_cap
+          quota_cap="$(ceil_tier $((CUR_TOTAL_MIB + $(free_target_mib))))"
+          [ "$quota_cap" -lt "$TIER_MIN_MIB" ] && quota_cap="$TIER_MIN_MIB"
+          if [ "$LEARN_QUOTA_TARGET_MIB" -le "$quota_cap" ]; then
+            tier="$LEARN_QUOTA_TARGET_MIB"
+          else
+            tier="$quota_cap"
+          fi
         fi
         ;;
     esac
@@ -609,7 +653,7 @@ ram_device() {
 }
 
 # 按设备号查真实挂载点：diskutil eraseVolume 在同名卷已存在时会挂到 "... 1"，
-# 写死 /Volumes/ChromeRAMCacheNew 会导致 ditto 失败且遗留一个桌面可见的 browse 卷。
+# 写死 /Volumes/RAMcacheNew 会导致 ditto 失败且遗留一个桌面可见的 browse 卷。
 ram_mount_of_dev() {
   [ -n "${1:-}" ] || return 0
   diskutil info "$1" 2>/dev/null | awk -F': *' '/Mount Point/{sub(/[[:space:]]+$/,"",$2); print $2; exit}'
@@ -619,6 +663,19 @@ detach_dev() {
   local dev="${1:-}"
   [ -n "$dev" ] || return 0
   hdiutil detach "$dev" -force >/dev/null 2>&1 || diskutil eject "$dev" >/dev/null 2>&1 || true
+}
+
+# 严格卸载：失败必须显式返回非 0，供换卷路径中止并保留旧盘，避免同路径叠卷
+detach_dev_strict() {
+  local dev="${1:-}"
+  [ -n "$dev" ] || return 0
+  if hdiutil detach "$dev" -force >/dev/null 2>&1; then
+    return 0
+  fi
+  if diskutil eject "$dev" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
 }
 
 detach_ram() {
@@ -635,11 +692,15 @@ duplicate_mount_count() {
 }
 
 guard_duplicate_mounts() {
-  local n
-  n="$(duplicate_mount_count)"
-  if [ "$n" -le 1 ]; then return 0; fi
-  log "警告：检测到 ${n} 重同路径挂载 ${MNT}，拒绝换卷/扩容（上层卷会遮蔽下层缓存）；请先停用并行守护并整理重复卷"
-  return 1
+  local mp n
+  for mp in "$MNT" "$VOLATILE_MNT"; do
+    n="$(duplicate_mount_count "$mp")"
+    if [ "$n" -gt 1 ]; then
+      log "警告：检测到 ${n} 重同路径挂载 ${mp}，拒绝换卷/扩容/挂可变卷（上层卷会遮蔽下层缓存）；请先停用并行守护并整理重复卷"
+      return 1
+    fi
+  done
+  return 0
 }
 
 # 挂载为 nobrowse：仅 /Volumes 下供程序使用，不在 Finder 桌面/侧边栏显示图标
@@ -749,7 +810,11 @@ resize_ram() {
     fi
     log "已全量迁移 ${copied} 项（含 Chrome Default 缓存与其它项目，旧 ${old_kb}KB / 新 ${new_kb}KB）"
   fi
-  detach_dev "$old_dev"
+  if ! detach_dev_strict "$old_dev"; then
+    log "错误：容量调整 ${old_tier}->${new_tier}MiB 旧盘 $old_dev 卸载失败（仍被进程占用），丢弃新盘并保留旧盘，避免同路径重复挂载"
+    detach_dev "$dev"
+    return 1
+  fi
   if ! diskutil rename "$dev" "$VOL" >/dev/null 2>&1; then
     diskutil rename "$new_mnt" "$VOL" >/dev/null 2>&1 || true
   fi
@@ -1029,7 +1094,10 @@ shared_mtime_idle() {
   while IFS= read -r f; do
     m="$(stat -f %m "$f" 2>/dev/null || echo 0)"
     [ "$m" -gt "$newest" ] && newest="$m"
-  done < <(find "$MNT" -type f 2>/dev/null | head -300)
+  done < <(find "$MNT" -type f \
+    ! -path "$MNT/.wb_runtime/*" ! -path "$MNT/.fseventsd/*" \
+    ! -path "$MNT/.TemporaryItems/*" ! -path "$MNT/.Trashes/*" \
+    ! -name '.DS_Store' ! -name '.wb_ram_apps_health' 2>/dev/null | head -300)
   [ "$newest" -eq 0 ] && return 0
   [ $((now - newest)) -ge "$sec" ]
 }
@@ -1211,6 +1279,7 @@ print_plan() {
 status() {
   read_learn
   read_state
+  current_usage_mib
   local avail phys want mounted
   avail="$(available_mib)"
   phys="$(physical_mib)"

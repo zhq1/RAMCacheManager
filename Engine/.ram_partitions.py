@@ -24,21 +24,46 @@ RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(os.path.expanduser("~"), "
 PART_ROOT = os.path.join(RAM_HOME, "Partitions")
 INDEX_PATH = os.path.join(RAM_HOME, "partition_index.json")
 BACK_ROOT = os.path.join(RAM_HOME, "内存盘应用数据")
-TIER_STEP_MIB = 64
-MIN_VOL_MIB = 64
+TIER_STEP_MIB = 8
+MIN_VOL_MIB = 1
 MAX_VOL_MIB = 16384
-FREE_RESERVE_MIB = 16
+FREE_RESERVE_MIB = 1
 # 自动切换策略：仅可再生缓存/日志目录纳入专有卷；登录态/聊天库/凭据永不在 TARGETS 内
 APP_POLICIES = {
     "QQ": {"vol_key": "qq", "size_mib": 64},
     "WorkBuddy": {"vol_key": "workbuddy", "size_mib": 64},
 }
 DEV_RE = re.compile(r"/dev/disk\d+")
-SHARED_MNT = os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache")
+SHARED_MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 FINDER_ROOT = os.environ.get("WB_RAM_FINDER_ROOT", os.path.join(os.path.expanduser("~"), "内存盘分卷"))
 LOGICAL_ROOT = os.path.join(RAM_HOME, "逻辑卷")
 SHRINK_THRESHOLD_RATIO = 0.40
-SHRINK_HEADROOM_MIB = 32
+SHRINK_HEADROOM_MIB = 1
+
+
+def adaptive_step_mib(need, cap=None):
+    """按需求自适应档位步长：小缓存 1MiB 起，逐级放宽到 TIER_STEP_MIB 上限。"""
+    cap = cap if cap is not None else TIER_STEP_MIB
+    n = max(0, int(need))
+    if n <= 16:
+        step = 1
+    elif n <= 64:
+        step = 2
+    elif n <= 256:
+        step = 4
+    elif n <= 1024:
+        step = 8
+    else:
+        step = 16
+    return max(1, min(int(cap), step))
+
+
+def adaptive_tier_mib(need, cap=None):
+    n = max(0, int(need))
+    if n <= 0:
+        return 0
+    step = adaptive_step_mib(n, cap)
+    return ((n + step - 1) // step) * step
 DISPLAY_LABELS = {
     "qq": "QQ",
     "workbuddy": "WorkBuddy",
@@ -518,7 +543,7 @@ def reclaim_orphan_ram_images(idx=None, dry_run=False):
         if not dev or dev in in_use or blocks <= 0:
             continue
         mib = blocks / 2048.0
-        if mib < MIN_VOL_MIB or mib > MAX_VOL_MIB * 2 or mib % 32:
+        if mib < MIN_VOL_MIB or mib > MAX_VOL_MIB * 2 or mib != int(mib):
             continue
         if dry_run:
             ejected.append({"dev": dev, "mib": mib, "dry_run": True})
@@ -832,13 +857,15 @@ def _growth_gate(delta_mib):
 
 def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
-    reserve = FREE_RESERVE_MIB + 8
+    reserve = FREE_RESERVE_MIB + 1
     if float(need_mib) > 0:
-        # 动态定容：按「待迁移真实体积 + 预留」向上 32MiB 对齐，不再预占 policy 标称上限
+        # 动态定容：按「待迁移真实体积 + 1MiB 护栏」自适应档位，紧贴需求、不再 32MiB 对齐
         want = max(MIN_VOL_MIB, min(MAX_VOL_MIB,
-                   _round_up_mib(float(need_mib) + reserve, 32)))
+                   adaptive_tier_mib(float(need_mib) + reserve)))
     else:
-        want = max(MIN_VOL_MIB, min(int(policy.get("size_mib") or MIN_VOL_MIB), MAX_VOL_MIB))
+        # 无待迁移体积时按 policy 标称上限与最小自适应档位取小，不预占 64MiB
+        want = max(MIN_VOL_MIB, min(int(policy.get("size_mib") or MIN_VOL_MIB),
+                                    adaptive_tier_mib(reserve + 1)))
     rec = idx["volumes"].get(key)
     if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
         if auto_grow:
@@ -848,8 +875,8 @@ def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
                 # 按「当前已用 + 待迁移体积 + 余量」一次算足目标档位，单轮最多扩一次
                 need_total = max(0.0, int(rec["size_mib"]) - free) + target_free
                 want_mib = min(MAX_VOL_MIB,
-                               max(int(rec["size_mib"]) + TIER_STEP_MIB,
-                                   _round_up_mib(need_total, 32)))
+                               max(int(rec["size_mib"]) + adaptive_step_mib(int(rec["size_mib"])),
+                                   adaptive_tier_mib(need_total)))
                 ok_grow, ginfo = _growth_gate(want_mib - int(rec["size_mib"]))
                 if not ok_grow:
                     return None, "memory pressure blocked grow: %s" % (ginfo.get("reason") or "insufficient memory headroom")
@@ -1619,7 +1646,7 @@ def _micro_cfg():
         except (TypeError, ValueError):
             return float(default)
     try:
-        block = int(float(os.environ.get("WB_RAM_MICRO_BLOCK_MIB", "32")))
+        block = int(float(os.environ.get("WB_RAM_MICRO_BLOCK_MIB", "8")))
     except (TypeError, ValueError):
         block = 32
     block = max(1, min(1024, block))
@@ -1627,7 +1654,7 @@ def _micro_cfg():
     low = min(high - 0.05, max(0.05, _f("WB_RAM_MICRO_LOW_WATER", 0.25)))
     reserve = max(0.05, block * max(0.10, 1.0 - high))
     overhead = max(0.002, min(0.05, block * 0.0015))
-    threshold = max(0.0, _f("WB_RAM_MICRO_POOL_THRESHOLD_MIB", 32))
+    threshold = max(0.0, _f("WB_RAM_MICRO_POOL_THRESHOLD_MIB", 8))
     try:
         max_blocks = int(os.environ.get("WB_RAM_MICRO_MAX_BLOCKS", "64"))
     except (TypeError, ValueError):
@@ -1636,6 +1663,22 @@ def _micro_cfg():
     return {"block": float(block), "high": high, "low": low, "reserve": reserve,
             "overhead": overhead, "threshold": threshold, "max_blocks": max(1, max_blocks),
             "enabled": enabled}
+
+
+# 共享卷富余空间可作为借调兜底：仅借出超过自身增长护栏的部分，
+# 解决「满的卷没扩容、共享卷大量空闲却借不出去」。
+SHARED_BORROW_KEEP_MIB = float(os.environ.get("WB_RAM_SHARED_BORROW_KEEP_MIB", "24"))
+
+
+def _shared_borrowable_mib(idx, rec=None):
+    """共享卷可安全借出的空闲 MiB；未挂载或余量不足返回 0。"""
+    rec = rec or (idx.get("volumes") or {}).get("shared")
+    if not rec or rec.get("status") != "active" or not is_mounted(rec.get("mount") or ""):
+        return 0.0
+    free = free_mib(rec["mount"])
+    used = max(0.0, float(rec.get("size_mib") or 0) - free)
+    keep = max(SHARED_BORROW_KEEP_MIB, used * 0.25)
+    return max(0.0, free - keep)
 
 
 def _micro_blocks(idx):
@@ -2195,7 +2238,8 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
         used = max(0.0, size - free_mib(rec["mount"]))
         ratio = used / max(1.0, size)
         usable = _micro_usable_free(idx, rec, cfg)
-        if ratio <= cfg["high"] + 1e-9 and usable > cfg["overhead"] * 4:
+        # 余量低于半份 reserve 即需分流，不等到 85% 绝对高水位才动（避免 8MiB 卷 82% 无路可走）
+        if ratio <= cfg["high"] + 1e-9 and usable >= cfg["reserve"] * 0.5:
             continue
         items = [it for it in _pool_items_on_block(idx, key) if it["age"] >= float(idle_sec)]
         items.sort(key=lambda x: (-x["size"], x["tkey"], x["rel"]))
@@ -2204,6 +2248,10 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
                 break
             other = [(k, _micro_usable_free(idx, idx["volumes"][k], cfg))
                      for k in _micro_blocks(idx) if k != key]
+            # 微块都装不下时优先借共享卷富余空间，不新开物理卷
+            shared_free = _shared_borrowable_mib(idx)
+            if shared_free > 0.5 and "shared" not in dict(other):
+                other.append(("shared", shared_free))
             fit = [(u, k) for k, u in other if u + 1e-9 >= item["size"]]
             dest_key = None
             if fit:
@@ -2234,7 +2282,7 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
                 sz_now = float(rec_now.get("size_mib") or cfg["block"])
                 u_now = max(0.0, sz_now - free_mib(rec_now["mount"]))
                 if u_now / max(1.0, sz_now) <= cfg["high"] + 1e-9 \
-                        and _micro_usable_free(idx, rec_now, cfg) > cfg["overhead"] * 4:
+                        and _micro_usable_free(idx, rec_now, cfg) >= cfg["reserve"] * 0.5:
                     break
     # 2) 低水位数据块：清空全部分片后整卷卸载归还真实内存（保留锚点块）
     anchors = {e.get("vol_key") for e in idx["targets"].values() if e.get("pool")}
@@ -2560,7 +2608,7 @@ def auto_scale_volumes(idx=None, swap_mib=None):
         if free < FREE_RESERVE_MIB and size < MAX_VOL_MIB:
             if anti_swap:
                 continue  # 系统 Swap 高压：不再扩张内存盘，交给 pool_rebalance 分流/回收
-            nxt = min(MAX_VOL_MIB, size + TIER_STEP_MIB)
+            nxt = min(MAX_VOL_MIB, size + adaptive_step_mib(size))
             r = resize_volume(key, nxt, idx)
             if r.get("ok"):
                 _RESIZE_FAIL_AT.pop(key, None)
@@ -2569,8 +2617,8 @@ def auto_scale_volumes(idx=None, swap_mib=None):
                 _RESIZE_FAIL_AT[key] = now
             continue
         if size >= MIN_VOL_MIB * 2 and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO:
-            target = max(MIN_VOL_MIB, int((used + SHRINK_HEADROOM_MIB + TIER_STEP_MIB - 1)
-                                          // TIER_STEP_MIB * TIER_STEP_MIB))
+            headroom = max(FREE_RESERVE_MIB, SHRINK_HEADROOM_MIB)
+            target = max(MIN_VOL_MIB, adaptive_tier_mib(used + headroom))
             if target < size:
                 r = resize_volume(key, target, idx)
                 if r.get("ok"):
@@ -2590,7 +2638,11 @@ def auto_balance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120):
     moved = []
     vols = {k: free_mib(v["mount"]) for k, v in idx["volumes"].items()
             if "__resize" not in k and v.get("status") == "active"
-            and v.get("kind") not in ("shared", "micro") and is_mounted(v["mount"])}
+            and v.get("kind") != "micro" and is_mounted(v["mount"])}
+    # 共享卷仅以「扣除自身增长护栏后的富余」参与借调，不能把共享缓存挤爆
+    shared_can = _shared_borrowable_mib(idx)
+    if shared_can > 0:
+        vols["shared"] = shared_can
     for app, p in pol.items():
         key = p["vol_key"]
         if key not in vols:

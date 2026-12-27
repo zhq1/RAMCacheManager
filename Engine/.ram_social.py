@@ -2,7 +2,7 @@
 """微信 / QQ 容器内独立内存盘（参考 ramdisk-v46.command 级别1 媒体子集）。
 
 微信设计（2026-12-23 三次实测后收敛）：
-  1) 每个身份挂载独立 ram:// 设备到容器内 .wx_ramdisk，不共享 /Volumes/ChromeRAMCache；
+  1) 每个身份挂载独立 ram:// 设备到容器内 .wx_ramdisk，不共享 /Volumes/RAMcache；
      单卷写满只影响该身份，不会导致其它微信/Chrome mmap 崩溃。
   2) 无需 sudo：hdiutil attach -nomount + newfs_hfs + mount -t hfs -o noatime 到用户自有目录，
      挂载后立即 chmod 777 并做写入校验（参考项目关键步骤）。
@@ -63,10 +63,16 @@ CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CLEAN_INTERVAL", "300"))
 MOUNT_NAME = ".wx_ramdisk"
 # 右调：ram:// 挂载即预占全部物理内存（实测 128MiB 卷挂载即消耗 ~135MiB），
 # 因此按实际占用 + 余量计算目标容量，避免 192MiB 卷只用 5MiB 也占满 192MiB。
-SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "32"))
-SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "32"))
-SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "25"))
-SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "16"))
+SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "1"))
+SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "8"))
+SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "5"))
+SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "1"))
+# 运行中/最近活跃身份的容量下限：发图/缩略图/日志需临时写入空间，
+# 禁止把活跃身份卷缩到 1MiB 导致 "No space left on device"（微信发图失败根因）。
+SOCIAL_ACTIVE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_FLOOR_MIB", "16"))
+SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "1800"))
+_ACTIVE_SEEN_AT = {}
+_LAST_FALLBACK_LINKS = {}
 # 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
 LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
 LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
@@ -149,7 +155,7 @@ DAILY_MARK_NAME = "social_daily_day"
 def _daily_mark_path():
     """每日清理标记放内存盘 runtime（不写 SSD）；可用 WB_RAM_RUNTIME_DIR 覆盖。"""
     rt = os.environ.get("WB_RAM_RUNTIME_DIR",
-                        os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"), ".wb_runtime"))
+                        os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"), ".wb_runtime"))
     return os.path.join(rt, DAILY_MARK_NAME)
 
 
@@ -462,24 +468,102 @@ def mounted_stats(mount_path):
         return 0, 0
 
 
-def right_size_mib(used_mib, ceiling_mib):
-    """实际占用 + 余量（25%，至少 16MiB）向上取整到 32MiB，夹在 [32, ceiling]。"""
+_ACTIVE_FLUSH_AT = 0.0
+
+
+def _active_state_path():
+    return STATE + ".active.json"
+
+
+def _load_active_seen():
+    try:
+        with open(_active_state_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if isinstance(v, (int, float)) and v > _ACTIVE_SEEN_AT.get(k, 0):
+                    _ACTIVE_SEEN_AT[k] = float(v)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def active_floor_mib(r):
+    """运行中或最近活跃身份的最小保底容量（发图/临时文件写入护栏）。
+
+    活跃窗口落盘持久化：守护重启或短暂退出空档不得把刚用过的身份缩回 1MiB，
+    否则应用启动后持有 mmap fd 无法在线换卷，卷直接写满。
+    """
+    global _ACTIVE_FLUSH_AT
+    if SOCIAL_ACTIVE_FLOOR_MIB <= 0:
+        return 0
+    key = r["key"]
+    now = time.time()
+    if key not in _ACTIVE_SEEN_AT:
+        _load_active_seen()
+    try:
+        running = identity_running(r)
+    except Exception:
+        running = True  # 判定失败保守视为活跃
+    if running:
+        _ACTIVE_SEEN_AT[key] = now
+        if now - _ACTIVE_FLUSH_AT >= 60:
+            try:
+                with open(_active_state_path(), "w", encoding="utf-8") as f:
+                    json.dump(_ACTIVE_SEEN_AT, f)
+                _ACTIVE_FLUSH_AT = now
+            except OSError:
+                pass
+    floor = min(int(r["mib"]), SOCIAL_ACTIVE_FLOOR_MIB)
+    return floor if running or (now - _ACTIVE_SEEN_AT.get(key, 0) < SOCIAL_ACTIVE_RECENT_SEC) else 0
+
+
+def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
+    """实际占用 + 余量（5%，至少 1MiB）按自适应档位向上取整，夹在 [max(SIZE_MIN_MIB, floor_mib), ceiling]。"""
     used = max(0, int(used_mib))
     want = used + max(SIZE_HEADROOM_MIN_MIB, used * SIZE_HEADROOM_PCT // 100)
-    step = max(1, SIZE_STEP_MIB)
+    cap = max(1, SIZE_STEP_MIB)
+    step = 1 if want <= 16 else 2 if want <= 64 else 4 if want <= 256 else 8 if want <= 1024 else 16
+    step = min(cap, step)
     size = ((want + step - 1) // step) * step
-    return min(int(ceiling_mib), max(SIZE_MIN_MIB, size))
+    return min(int(ceiling_mib), max(SIZE_MIN_MIB, int(floor_mib), size))
+
+
+def mounted_pressure_floor_mib(r):
+    """字节级可用量护栏：修复整数 MiB 截断导致的「红条满、调度认为空、永不扩容」。
+    - 1MiB 卷元数据占 ~0.8MiB：可用 <512KiB 抬到 2MiB；
+    - 任意已挂载卷可用比例 <12%（UI 红色阈值）：至少扩一档，避免 95% 仍不扩。"""
+    if not mounted(r["mount"]):
+        return 0
+    try:
+        st = os.statvfs(r["mount"])
+        total = st.f_blocks * st.f_frsize
+        avail = st.f_bavail * st.f_frsize
+        if total <= 0:
+            return 0
+        cur, _ = mounted_stats(r["mount"])
+        if avail < 512 * 1024 and int(r["mib"]) > 1:
+            return min(int(r["mib"]), max(2, cur + 1))
+        if avail / float(total) < 0.12:
+            step = 1 if cur <= 16 else 2 if cur <= 64 else 4 if cur <= 256 else 8
+            _, used = mounted_stats(r["mount"])
+            # 一步留足 20% 余量（仍远低于 1:1 上限），避免持续写入卷扩一档立刻又满
+            need = int(used + max(2, used * 0.2))
+            return min(int(r["mib"]), max(cur + step, need))
+    except OSError:
+        pass
+    return 0
 
 
 def target_mib(r, used_mib=None):
-    """该卷的目标容量：默认按当前卷已用（未挂载时按 backing 实际字节）。"""
+    """该卷的目标容量：默认按当前卷已用（未挂载时按 backing 实际字节），活跃身份保底。"""
+    floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
     if used_mib is None:
         if mounted(r["mount"]):
             _, used_mib = mounted_stats(r["mount"])
         else:
             used_mib = sum(dir_size(backing_of(r, rel))
                            for rel, kind in plan_targets(r) if kind == "media") // 1048576
-    return right_size_mib(used_mib, r["mib"])
+    return right_size_mib(used_mib, r["mib"], floor_mib=floor)
 
 
 def _growth_gate(delta_mib):
@@ -495,6 +579,26 @@ def _growth_gate(delta_mib):
         return True, {"reason": "memguard unavailable: %r" % (e,)}
 
 
+LEARN_STATE = os.environ.get("WB_RAM_COORD_STATE", os.path.join(RAM_HOME, "日志", "ram_coordinator.json"))
+
+
+def learned_floor_mib(r):
+    """后台学习到的该社交身份容量下限（coordinator 写入的 p90 用量）；无样本返回 0。
+
+    仅用于下次挂载/创建时给足默认容量，避免刚开卷过小反复写满；上限仍受 r["mib"] 约束。
+    """
+    try:
+        with open(LEARN_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+        rec = ((st.get("learned") or {}).get("social:" + r["key"]) or {})
+        mib = int(round(float(rec.get("mib", 0))))
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0
+    if mib <= 0:
+        return 0
+    return max(0, min(int(r["mib"]), mib))
+
+
 def mount_root(r, size_mib=None, gate=True):
     """创建并挂载容器内独立 ram 设备；已挂载则复用。
 
@@ -505,7 +609,7 @@ def mount_root(r, size_mib=None, gate=True):
     if mounted(mp):
         return True, "already mounted"
     os.makedirs(mp, exist_ok=True)
-    size = int(size_mib or target_mib(r))
+    size = int(size_mib or max(target_mib(r), learned_floor_mib(r)))
     if gate:
         ok_gate, ginfo = _growth_gate(size)
         if not ok_gate:
@@ -534,7 +638,8 @@ def mount_root(r, size_mib=None, gate=True):
     # 不设 noatime：自学习算法依赖 atime 区分只读(头像/资源)与高频写(图片/视频)；
     # 卷位于 RAM，atime 更新不产生物理磁盘写入。
     # nobrowse：卷只挂载给容器内路径使用，不在 Finder 桌面/侧边栏显示图标。
-    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", dev, mp])
+    # noowners：与分区卷一致，使 .Trashes 等隐藏目录可被用户态清理（QQ 回收站曾占满 19MiB）
+    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", dev, mp])
     if rc2 != 0 or not mounted(mp):
         _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
         return False, "mount failed: %s" % err2
@@ -735,9 +840,45 @@ def heal_dangling_links(r):
             os.unlink(src)
             os.symlink(dest, src)
             fixed += 1
+            if dest != ram:
+                _LAST_FALLBACK_LINKS.setdefault(r["key"], {})[src] = (back, ram)
         except OSError:
             pass
     return fixed
+
+
+def _restore_fallback_links(r):
+    """按卸载期间记录的回退清单精确恢复托管软链，避免嵌套链因不跟随 symlink 扫描而丢失。"""
+    mp = r["mount"]
+    if not mounted(mp):
+        return 0
+    pending = _LAST_FALLBACK_LINKS.get(r["key"], {})
+    if not pending:
+        return 0
+    restored = 0
+    for src, (back, ram) in list(pending.items()):
+        if not os.path.islink(src):
+            pending.pop(src, None)
+            continue
+        link = os.readlink(src)
+        if MOUNT_NAME in link or os.path.realpath(src) == os.path.realpath(ram):
+            pending.pop(src, None)
+            continue
+        try:
+            os.makedirs(os.path.dirname(ram), exist_ok=True)
+            if not os.path.isdir(ram):
+                if back and os.path.isdir(back):
+                    shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True,
+                                    ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
+                else:
+                    os.makedirs(ram, exist_ok=True)
+            os.unlink(src)
+            os.symlink(os.path.relpath(ram, os.path.dirname(src)), src)
+            restored += 1
+            pending.pop(src, None)
+        except OSError:
+            continue
+    return restored
 
 
 def restore_disabled_targets(r):
@@ -1147,6 +1288,16 @@ def rel_symlink(rel):
     return ("../" * depth) + MOUNT_NAME + "/" + rel
 
 
+def _cross_borrow_linked(src):
+    """跨区协同借调链：目标在其它内存卷，仍属已托管，禁止社交守护重复迁移/回退。"""
+    try:
+        with open(os.path.join(os.path.dirname(STATE), "ram_coordinator.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return os.path.islink(src) and os.path.isdir(src) and src in (d.get("borrows") or {})
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def is_linked(src, rel):
     """是否为指向本方案内存盘目标的托管软链：相对规范写法与绝对路径写法均认可。
 
@@ -1156,6 +1307,8 @@ def is_linked(src, rel):
     """
     if not os.path.islink(src):
         return False
+    if _cross_borrow_linked(src):
+        return True
     base = os.path.dirname(src)
     want = os.path.normpath(os.path.join(base, rel_symlink(rel)))
     got = os.path.normpath(os.path.join(base, os.readlink(src)))
@@ -2223,8 +2376,10 @@ def live_open_refs(mp):
     """统计挂载点内活跃打开/映射的常规文件引用。返回 (refs, pids)；None 表示检测不可用需保守禁止。"""
     if not os.path.isdir(mp):
         return 0, set()
-    rc, out, _ = _run(["/usr/sbin/lsof", "-F", "pftn", "+f", "--", mp], timeout=15)
-    if rc != 0 and not out:
+    rc, out, err = _run(["/usr/sbin/lsof", "-F", "pftn", "+f", "--", mp], timeout=15)
+    # lsof 在「0 个匹配 fd」时正常返回 rc=1 且 stdout/stderr 均空；
+    # 只有非零退出且带错误输出（或无权限）才是检测不可用，不得把空闲卷误判为不可用。
+    if rc not in (0, 1) or (rc == 1 and err and err.strip()):
         return None, set()
     prefixes = set()
     for base in (mp, os.path.realpath(mp)):
@@ -2289,7 +2444,8 @@ def _attach_ram_at(r, size_mib, mp):
     if rc2 != 0:
         _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
         return False, "", "newfs_hfs failed: %s" % err2
-    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", dev, mp])
+    # noowners：与分区卷一致，使 .Trashes 等隐藏目录可被用户态清理（QQ 回收站曾占满 19MiB）
+    rc2, _, err2 = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", dev, mp])
     if rc2 != 0:
         _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
         return False, "", "mount failed: %s" % err2
@@ -2370,7 +2526,7 @@ def live_resize_root(r, want_mib):
         rc, _, err = _run(["/sbin/umount", tmp_mp], timeout=30)
         if rc != 0:
             raise RuntimeError("tmp umount failed: %s" % err)
-        rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", new_dev, mp], timeout=30)
+        rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", new_dev, mp], timeout=30)
         if rc != 0 or not mounted(mp):
             raise RuntimeError("remount new failed: %s" % err)
         _run(["/bin/chmod", "777", mp])
@@ -2384,7 +2540,7 @@ def live_resize_root(r, want_mib):
     except (OSError, RuntimeError) as e:
         # 回滚：优先恢复旧设备（未 detach），否则保持新卷在线，确保 mp 始终可用
         if old_dev and not old_mounted:
-            rc, _, _ = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse", old_dev, mp], timeout=30)
+            rc, _, _ = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", old_dev, mp], timeout=30)
             if rc == 0 and mounted(mp):
                 if new_dev:
                     _run(["/usr/bin/hdiutil", "detach", new_dev, "-force"], timeout=20)
@@ -2432,10 +2588,16 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             continue
         cur, used = mounted_stats(r["mount"])
         lq, la = learned_quota(r)
-        if lq > 0 and la in ("shrink", "grow"):
-            want = lq
+        floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
+        real_need = right_size_mib(used, r["mib"], floor_mib=floor)
+        if lq > 0 and la == "shrink":
+            # 学习配额缩容不得小于真实占用 + 1MiB 护栏，也不得低于活跃保底
+            want = max(real_need, min(lq, cur), floor)
+        elif lq > 0 and la == "grow":
+            # 学习配额扩容不得凭写热度脱离真实占用推高（与共享卷同口径，防振荡）
+            want = max(min(lq, real_need), floor)
         else:
-            want = right_size_mib(used, r["mib"])
+            want = real_need
         running = identity_running(r)
         item = {
             "key": r["key"], "current_mib": cur, "used_mib": used,
@@ -2458,6 +2620,13 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             item["applied"] = True
             item["mode"] = "live"
             continue
+        # 有活跃打开/映射引用时禁止离线卸载换卷（回退软链会破坏运行中应用）
+        refs, _pids = live_open_refs(r["mount"])
+        if refs is None or refs:
+            item["error"] = "offline resize blocked: live_refs=%s" % (refs,)
+            log_throttled("offline_resize_" + r["key"],
+                          "OFFLINE_RESIZE_SKIP %s live_refs=%s" % (r["key"], refs), interval=300)
+            continue
         flush_root(r, force=True)
         # 只有 media 有 backing；cache/log 用完即删本就无磁盘副本，重挂后为空即可（不会丢业务数据）
         media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
@@ -2473,10 +2642,12 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         if not ok:
             if mount_root(r, size_mib=cur, gate=False)[0]:
                 relink_ram_links(r)
+                _restore_fallback_links(r)
                 _restore_from_backing(r)
             item["error"] = "mount failed: %s" % why
             continue
         relink_ram_links(r)
+        _restore_fallback_links(r)
         _restore_from_backing(r)
         _ensure_cache_dirs(r)
         # 只校验 media 字节：cache/log 无 backing、空盘起步，重挂后本就为空，不得因缓存文件
@@ -2487,6 +2658,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             unmount_root(r)
             if mount_root(r, size_mib=cur, gate=False)[0]:
                 relink_ram_links(r)
+                _restore_fallback_links(r)
                 _restore_from_backing(r)
             item["error"] = "verify failed, rolled back"
             continue
@@ -2592,8 +2764,15 @@ def _shrink_idle_root(r, want):
     """离线把已退出身份的卷缩到目标容量（保持挂载与软链，0 数据丢失、失败回滚旧卷）。"""
     mp = r["mount"]
     cur, used = mounted_stats(mp)
+    floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
+    want = max(int(want), floor)
     if want >= cur:
-        return True, "noop"
+        return True, "floor=%dMiB" % floor if floor and want == floor else "noop"
+    refs, _pids = live_open_refs(mp)
+    if refs is None or refs:
+        log_throttled("offline_idle_" + r["key"],
+                      "OFFLINE_RESIZE_SKIP %s live_refs=%s" % (r["key"], refs), interval=300)
+        return False, "live refs=%s" % (refs,)
     flush_root(r, force=True)
     media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
     back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
@@ -2606,9 +2785,11 @@ def _shrink_idle_root(r, want):
     if not ok:
         if mount_root(r, size_mib=cur, gate=False)[0]:
             relink_ram_links(r)
+            _restore_fallback_links(r)
             _restore_from_backing(r)
         return False, "mount failed: %s" % why
     relink_ram_links(r)
+    _restore_fallback_links(r)
     _restore_from_backing(r)
     _ensure_cache_dirs(r)
     now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
@@ -2616,6 +2797,7 @@ def _shrink_idle_root(r, want):
         unmount_root(r)
         if mount_root(r, size_mib=cur, gate=False)[0]:
             relink_ram_links(r)
+            _restore_fallback_links(r)
             _restore_from_backing(r)
         return False, "verify failed, rolled back"
     log("IDLE_SHRINK %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))

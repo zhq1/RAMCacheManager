@@ -47,7 +47,7 @@ BACKING_EVENT_KEEP = 120.0
 # 采样在内存盘 runtime 文件（不写 SSD），当日聚合节流落盘到 STATE。
 KERNEL_RUNTIME = os.environ.get(
     "WB_RAM_IO_KERNEL_RUNTIME",
-    os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/ChromeRAMCache"), ".wb_runtime", "ram_io_kernel.json"))
+    os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"), ".wb_runtime", "ram_io_kernel.json"))
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
 KERNEL_RUNTIME_MAX_AGE = float(os.environ.get("WB_RAM_IO_KERNEL_MAX_AGE", "8"))
 KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_PERSIST_INTERVAL", "15"))
