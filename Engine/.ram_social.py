@@ -782,7 +782,8 @@ def relink_ram_links(r):
             os.makedirs(os.path.dirname(ram), exist_ok=True)
             if not os.path.isdir(ram):
                 if os.path.isdir(back):
-                    shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True)
+                    shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True,
+                                    ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
                 else:
                     os.makedirs(ram, exist_ok=True)
             os.unlink(src)
@@ -1635,7 +1636,11 @@ def clean_all_high_water():
         d, mb = clean_root(r)
         if d:
             res[r["key"]] = {"deleted_files": d, "freed_mib": mb}
-            log("CACHE_HIGH_WATER %s files=%d freed=%.1fMiB" % (r["key"], d, mb))
+            # 高水位每分钟巡检：仅释放显著空间时记录，去抖避免 freed=0.0MiB 刷屏
+            if mb >= 0.1:
+                log_throttled("high_water_" + r["key"],
+                              "CACHE_HIGH_WATER %s files=%d freed=%.1fMiB" % (r["key"], d, mb),
+                              interval=600)
     return res
 
 
@@ -1976,9 +1981,11 @@ def migrate(only_keys=None):
             bak = os.path.join(r["data_root"], ".wb_bak_" + safe + "_" + stamp)
             # 微信图片/视频与 QQ 媒体同策略：历史内容复制到内存盘 + 磁盘 backing，30s 回写不丢附件
             os.makedirs(os.path.dirname(back), exist_ok=True)
-            shutil.copytree(src, back, symlinks=True)
+            shutil.copytree(src, back, symlinks=True,
+                            ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
             try:
-                shutil.copytree(src, ram, symlinks=True, dirs_exist_ok=True)
+                shutil.copytree(src, ram, symlinks=True, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
             except OSError as e:
                 print("错误：复制到内存盘失败 %s/%s: %s" % (r["key"], rel, e), file=sys.stderr)
                 failures += 1
@@ -2446,7 +2453,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             if not ok:
                 item["error"] = why
                 log_throttled("live_resize_" + r["key"],
-                              "LIVE_RESIZE_SKIP %s %s" % (r["key"], why))
+                              "LIVE_RESIZE_SKIP %s %s" % (r["key"], why), interval=1800)
                 continue
             item["applied"] = True
             item["mode"] = "live"

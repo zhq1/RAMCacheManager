@@ -663,7 +663,8 @@ def adopt_from_shared(t, vol_key, shared_ram, idx=None, flush_backing=True):
         os.makedirs(back, exist_ok=True)
         if os.path.isdir(shared_ram):
             try:
-                shutil.copytree(shared_ram, back, dirs_exist_ok=True, symlinks=True)
+                shutil.copytree(shared_ram, back, dirs_exist_ok=True, symlinks=True,
+                                ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
             except OSError as e:
                 return {"ok": False, "error": "backing flush failed: %s" % e}
         os.unlink(src)

@@ -305,6 +305,12 @@ def kernel_sample(now=None, raw=None, force_persist=False):
             ks = {"day": day, "today_r": 0, "today_w": 0,
                   "devices": devices, "ts": float(now),
                   "rate_r": 0.0, "rate_w": 0.0, "carried_estimates": False}
+            # 跨日零点后守护重启/STATE 滞后时，当日 WAL 已有记录，接续避免回落
+            try:
+                merged = _wal().merge_max("ram_kernel", ks, ("today_r", "today_w"), day=day)
+                ks["today_r"], ks["today_w"] = int(merged["today_r"]), int(merged["today_w"])
+            except Exception:
+                pass
         else:
             prev_dev = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
             delta_r = 0
@@ -339,6 +345,8 @@ def kernel_sample(now=None, raw=None, force_persist=False):
             ks["ts"] = float(now)
             ks["rate_r"] = float(rate_r)
             ks["rate_w"] = float(rate_w)
+        ks["today_mib_r"] = round(int(ks.get("today_r", 0) or 0) / 1048576.0, 2)
+        ks["today_mib_w"] = round(int(ks.get("today_w", 0) or 0) / 1048576.0, 2)
         ks["updated"] = time.strftime("%F %T", time.localtime(now))
         ks["source"] = "ioreg-kernel"
         state["kernel"] = ks

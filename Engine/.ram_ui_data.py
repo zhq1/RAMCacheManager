@@ -2894,7 +2894,8 @@ def boot_restore():
         try:
             os.makedirs(ram, exist_ok=True)
             if os.listdir(back):
-                shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True)
+                shutil.copytree(back, ram, dirs_exist_ok=True, symlinks=True,
+                                ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
                 done.append(t["key"])
         except Exception:
             skipped.append(t["key"])

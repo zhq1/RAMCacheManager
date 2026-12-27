@@ -125,7 +125,8 @@ def _copy(src, dst):
     """复制目录或文件；dst 不存在时创建。"""
     _parent(dst)
     if os.path.isdir(src):
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
     else:
         shutil.copy2(src, dst)
 

@@ -1133,7 +1133,8 @@ def demote_dir(ram_dir, disk_root, rel_dir, absolute=False):
     tmp = disk_dir + ".wb_tmp.%d" % os.getpid()
     old = ram_dir + ".wb_old.%d" % os.getpid()
     try:
-        shutil.copytree(ram_dir, tmp, symlinks=False)
+        shutil.copytree(ram_dir, tmp, symlinks=False,
+                        ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
         chk = _tree_stats(tmp)
         if not chk or chk[0] != files or chk[1] != size:
             shutil.rmtree(tmp, ignore_errors=True)

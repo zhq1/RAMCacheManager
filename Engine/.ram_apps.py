@@ -1591,7 +1591,8 @@ def migrate(only_names=None, targets=None):
                 os.makedirs(archive, exist_ok=True)
                 archived = True
             backup_copy = os.path.join(archive, t["key"])
-            shutil.copytree(src, backup_copy, symlinks=True)
+            shutil.copytree(src, backup_copy, symlinks=True,
+                            ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
         if os.path.exists(backing):
             os.rename(backing, backing + ".empty_" + stamp)
         try:
@@ -1599,7 +1600,8 @@ def migrate(only_names=None, targets=None):
         except OSError as e:
             # 系统进程可能在迁移窗口内清理/重建缓存目录（如 Safari 沙盒）
             if backup_copy and not os.path.exists(src):
-                shutil.copytree(backup_copy, backing, symlinks=True, dirs_exist_ok=True)
+                shutil.copytree(backup_copy, backing, symlinks=True, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
                 print("WARN %s 迁移窗口内源被系统重建，已从备份恢复 backing" % t["name"])
             else:
                 print("错误：迁移 %s 移动失败: %s" % (t["name"], e), file=sys.stderr)
@@ -2379,7 +2381,9 @@ _CHROME_EXIT_SWITCH_LAST = 0.0
 _PARTITION_SWITCH_PREV = {}
 _PARTITION_SWITCH_LAST = {}
 _PARTITION_SWITCH_FAIL_AT = {}
+_PARTITION_SWITCH_FAIL_STREAK = {}
 _PARTITION_SWITCH_FAIL_COOLDOWN = 300.0
+_PARTITION_SWITCH_FAIL_MAX_COOLDOWN = 1800.0
 _RECLAIM_IDLE_ROUNDS = {}
 _RECLAIM_WAIT_RUNNING = set()
 _MTIME_IDLE_SEC = RECLAIM_MTIME_IDLE_SEC
@@ -2427,7 +2431,10 @@ def partition_switch_tick(now=None):
         if app in _RECLAIM_WAIT_RUNNING:
             out["skipped"].append({"app": app, "reason": "reclaimed_idle"})
             continue
-        if now - _PARTITION_SWITCH_FAIL_AT.get(app, 0.0) < _PARTITION_SWITCH_FAIL_COOLDOWN:
+        streak = int(_PARTITION_SWITCH_FAIL_STREAK.get(app, 0) or 0)
+        cooldown = min(_PARTITION_SWITCH_FAIL_MAX_COOLDOWN,
+                       _PARTITION_SWITCH_FAIL_COOLDOWN * (2 ** min(streak, 3)))
+        if now - _PARTITION_SWITCH_FAIL_AT.get(app, 0.0) < cooldown:
             out["skipped"].append({"app": app, "reason": "fail_cooldown"})
             continue
         # 独立可变日志卷（如 ~/.workbuddy/logs）已自带隔离容量与轮转，不参与程序卷切换
@@ -2440,14 +2447,15 @@ def partition_switch_tick(now=None):
         res = pm.switch_app_volume(app, tgs, idx=idx)
         if not res.get("ok"):
             _PARTITION_SWITCH_FAIL_AT[app] = now
+            _PARTITION_SWITCH_FAIL_STREAK[app] = streak + 1
             detail = res.get("error") or json.dumps(
                 [r for r in (res.get("results") or []) if r.get("status") == "error"],
                 ensure_ascii=False)
             out["failed"].append({"app": app, "error": detail,
                                   "failed_targets": res.get("failed") or []})
-            log_throttled("switch_fail_" + app, "PARTITION_SWITCH_FAIL %s %s" % (app, detail),
-                          interval=_PARTITION_SWITCH_FAIL_COOLDOWN)
+            log("PARTITION_SWITCH_FAIL %s %s" % (app, detail))
             continue
+        _PARTITION_SWITCH_FAIL_STREAK[app] = 0
         if res.get("switched"):
             out["switched"].append({"app": app, "vol_key": res["vol_key"],
                                     "targets": res["switched"]})

@@ -1209,6 +1209,28 @@ class TestKernelIo(unittest.TestCase):
             self.assertTrue(k7["available"])
             self.assertEqual(k7["source"], "ioreg-kernel")
 
+    def test_p22b_kernel_state_mib_fields_and_cross_day_wal_continue(self):
+        """STATE.kernel 的 today_mib_* 必须与 today_* 一致；跨日重启时当日 WAL 高点不得回落。"""
+        with tempfile.TemporaryDirectory() as base:
+            m = load("wb_test_io_kernel_wal", ".ram_io.py")
+            m.STATE = os.path.join(base, "log", "ram_io_stats.json")
+            m.KERNEL_RUNTIME = os.path.join(base, "rt", "ram_io_kernel.json")
+            m._MEM_STATE = None
+            m._LAST_KERNEL_PERSIST = 0.0
+            t0 = 1798033000.0
+            tomorrow = t0 + 86400
+            raw = self._drv("0xa", "Apple 读/写 Media", 1000, 2000)
+            k1 = m.kernel_sample(now=t0, raw=raw, force_persist=True)
+            st = json.load(open(m.STATE, encoding="utf-8"))["kernel"]
+            self.assertAlmostEqual(st["today_mib_r"], k1["today_read_mib"], places=2)
+            self.assertAlmostEqual(st["today_mib_w"], k1["today_write_mib"], places=2)
+            # 跨日后立即先写 WAL 当日累计（模拟另一进程/守护已计入），再以滞后 STATE 采样
+            m._wal().record("ram_kernel", {"today_r": 42 * 1048576, "today_w": 84 * 1048576},
+                            day=time.strftime("%F", time.localtime(tomorrow)), ts=tomorrow)
+            k2 = m.kernel_sample(now=tomorrow, raw=raw, force_persist=True)
+            self.assertAlmostEqual(k2["today_read_mib"], 42.0, places=2)
+            self.assertAlmostEqual(k2["today_write_mib"], 84.0, places=2)
+
 
 class TestDiskIoParse(unittest.TestCase):
     def setUp(self):

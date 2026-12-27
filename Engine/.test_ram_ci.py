@@ -89,5 +89,44 @@ class TestRetryWorkflowCapacityOnly(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+    def test_all_production_copytree_calls_ignore_hfs_noise(self):
+        """全局逐实例检查：所有生产 copytree 跳过 HFS 不可读隐藏目录，避免 PermissionError。"""
+        engine = os.path.join(ROOT, "Engine")
+        files = sorted(f for f in os.listdir(engine)
+                       if f.startswith(".ram_") and f.endswith(".py") and not f.startswith(".test_"))
+        self.assertGreaterEqual(len(files), 20)
+        checked = 0
+        for name in files:
+            tree = ast.parse(open(os.path.join(engine, name), encoding="utf-8").read())
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if not isinstance(fn, ast.Attribute) or fn.attr != "copytree":
+                    continue
+                checked += 1
+                kw = {k.arg: k.value for k in node.keywords}
+                self.assertIn("ignore", kw, f"{name}:{node.lineno} 未设置 ignore")
+                seg = ast.get_source_segment(open(os.path.join(engine, name), encoding="utf-8").read(), kw["ignore"]) or ""
+                self.assertIn(".TemporaryItems", seg, f"{name}:{node.lineno} 未排除 .TemporaryItems")
+                self.assertIn(".Trashes", seg, f"{name}:{node.lineno} 未排除 .Trashes")
+        self.assertGreaterEqual(checked, 8, checked)
+
+    def test_p1_log_denoise_and_backoff_contracts(self):
+        social = open(os.path.join(ROOT, "Engine", ".ram_social.py"), encoding="utf-8").read()
+        hw = social.split("def clean_all_high_water():", 1)[1].split("def pending_migrate_keys():", 1)[0]
+        self.assertIn("if mb >= 0.1:", hw)
+        self.assertIn("log_throttled(\"high_water_\"", hw)
+        self.assertIn("interval=600", hw)
+        self.assertIn('log_throttled("live_resize_" + r["key"],', social)
+        self.assertIn('"LIVE_RESIZE_SKIP %s %s" % (r["key"], why), interval=1800', social)
+        apps = open(os.path.join(ROOT, "Engine", ".ram_apps.py"), encoding="utf-8").read()
+        sw = apps.split("def partition_switch_tick(", 1)[1].split("def daemon(", 1)[0]
+        for marker in ("_PARTITION_SWITCH_FAIL_STREAK", "_PARTITION_SWITCH_FAIL_MAX_COOLDOWN",
+                       "2 ** min(streak, 3)", "_PARTITION_SWITCH_FAIL_STREAK[app] = 0"):
+            self.assertIn(marker, sw, marker)
+        self.assertNotIn('log_throttled("switch_fail_"', sw)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
