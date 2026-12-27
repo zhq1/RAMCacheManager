@@ -266,7 +266,48 @@ def _new_defaults(cfg):
         if vals.get("deletable") is False:
             ac["overrides"][ident] = False
             vals["smart_clean"] = False
+    _apply_manual_sub_precedence(cfg)
     return cfg
+
+
+def _canon_sub_key(ident, key):
+    """社交按月缓存目录归一化键（cache/YYYY-MM/X -> cache/*/X）。"""
+    if ident.startswith("social:"):
+        return re.sub(r"((?:^|/)cache/)\d{4}-\d{2}/", r"\1*/", str(key))
+    return str(key)
+
+
+def _apply_manual_sub_precedence(cfg):
+    """用户手动子目录开关优先：与禁用表冲突时以 smart_update_manual 为准并归一同月目录。
+
+    修复历史版本遗留「手动 True 但禁用镜像仍含该键」导致 UI 显示已开启、守护却跳过
+    （QQ/微信媒体目录未自动加载）的不一致；返回是否有变更。
+    """
+    sm = cfg.get("smart_update_manual") or {}
+    sd = cfg.get("subfolder_disabled") or {}
+    if not isinstance(sm, dict) or not isinstance(sd, dict):
+        return False
+    changed = False
+    for token, want in list(sm.items()):
+        if not isinstance(token, str) or "|" not in token:
+            continue
+        ident, key = token.split("|", 1)
+        if not (ident.startswith("social:") or ident.startswith("chrome:")) or not key:
+            continue
+        cur = [x for x in (sd.get(ident) or []) if isinstance(x, str) and x]
+        ck = _canon_sub_key(ident, key)
+        matching = [x for x in cur if _canon_sub_key(ident, x) == ck]
+        if bool(want):
+            if matching:
+                sd[ident] = sorted(x for x in cur if _canon_sub_key(ident, x) != ck)
+                if not sd[ident]:
+                    sd.pop(ident, None)
+                changed = True
+        else:
+            if not matching:
+                sd[ident] = sorted(set(cur + [key]))
+                changed = True
+    return changed
 
 
 def _sub_mirror_texts(cfg):

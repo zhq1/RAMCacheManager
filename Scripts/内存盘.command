@@ -400,6 +400,23 @@ cmd_learn() {
   esac
 }
 
+retire_independent_agents() {
+  # 主 App DaemonSupervisor 统一托管全部子守护：停用并备份任何独立 local.wb.* 守护，
+  # 避免重启后 launchd 与主 App 双重拉起（重复关机守卫/守护抢锁）与旧配置回流。
+  local u f name
+  u="$(id -u)"
+  for f in "$HOME"/Library/LaunchAgents/local.wb.*.plist; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f")"
+    case "$name" in
+      local.wb.ram-monitor.plist|local.wb.ram-autoupdate.plist) continue ;;
+    esac
+    launchctl bootout "gui/$u/${name%.plist}" 2>/dev/null || true
+    launchctl unload "$f" 2>/dev/null || true
+    mv -f "$f" "$f.wb-superseded" 2>/dev/null || true
+  done
+}
+
 cmd_ui() {
   local op="${1:-status}"; shift || true
   local app="$REPO/build/Release/RAMCacheManager.app"
@@ -437,6 +454,7 @@ cmd_ui() {
       ;;
     install)
       [ -x "$bin" ] || cmd_ui build
+      retire_independent_agents
       mkdir -p "$HOME/Library/LaunchAgents" "$RAM_HOME/logs"
       # 安装到 /Applications（无权限则 ~/Applications），并把守护/自启都指向已安装副本
       local inst
@@ -470,6 +488,7 @@ cmd_ui() {
       ;;
     autoupdate)
       # 自动更新：仅当远端有新提交时拉取、重建并替换已安装 App，失败保留现有版本
+      retire_independent_agents
       local inst log rc
       log="$RAM_HOME/logs/autoupdate.log"
       if [ -w /Applications ]; then inst="/Applications/RAMCacheManager.app"; else inst="$HOME/Applications/RAMCacheManager.app"; fi
@@ -506,6 +525,7 @@ cmd_ui() {
       ;;
     start)
       [ -x "$bin" ] || cmd_ui build
+      retire_independent_agents
       if launchctl print "gui/$u/local.wb.ram-monitor" >/dev/null 2>&1; then
         launchctl kickstart "gui/$u/local.wb.ram-monitor" 2>/dev/null || true
       else

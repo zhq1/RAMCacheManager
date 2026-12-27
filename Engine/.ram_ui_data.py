@@ -2148,11 +2148,17 @@ def identities_data():
     social = _load("wb_ui_social", ".ram_social.py")
     if social:
         try:
-            for r in social.roots():
+            social_roots = list(social.roots())
+            try:
+                exact_run = social.exact_running_map(social_roots)
+            except Exception:
+                exact_run = {}
+            for r in social_roots:
                 rkey, data_root = r["key"], r["data_root"]
                 if not os.path.isdir(data_root):
                     continue
-                running = social.app_running(r["app"])
+                # 多账号微信不能按通用应用名判定运行中：逐身份精确匹配，未启动的身份不得显示运行中
+                running = bool(exact_run.get(rkey, False))
                 mounted = social.mounted(r["mount"])
                 targets = [(rel, kind) for rel, kind in social.plan_targets(r, include_disabled=True)
                            if not rel.startswith("@")]
@@ -2181,19 +2187,12 @@ def identities_data():
                     for rel, kind in rels:
                         suffix = rel[len(acc) + 1:] if rel.startswith(acc + "/") else rel
                         grouped.setdefault(_canon_social_rel(suffix), []).append((rel, kind))
-                    total = len(order)
-                    linked_count = 0
-                    sub_links = []
-                    # 先算整账户写统计（按实际启用的子目录）
-                    for suffix in order:
-                        actual = grouped.get(suffix, [])
-                        if any(social.is_linked(social.resolve_target(r, rel), rel)
-                               for rel, _k in actual):
-                            linked_count += 1
                     sid = "social:" + rkey + ":" + acc
-                    linked = total > 0 and linked_count == total
                     prefix = "微信" if r["kind"] == "wechat" else "QQ"
-                    disabled_subs = set(sub_disabled.get(sid) or [])
+                    # 历史设置可能保存按月实际路径（cache/YYYY-MM/X）或规范通配键，统一归一后比较
+                    disabled_subs = {_canon_social_rel(x) for x in (sub_disabled.get(sid) or [])}
+                    sub_links = []
+                    computed = []
                     for suffix in order:
                         actual = grouped.get(suffix, [])
                         key = acc + "/" + suffix
@@ -2256,7 +2255,7 @@ def identities_data():
                             for rel, _k in actual:
                                 if (sid + "|" + rel) in seen_subs:
                                     el_r, _w = _sub_eligibility(name, rel, 0, "")
-                                    legacy_flags.append((rel not in disabled_subs) and el_r)
+                                    legacy_flags.append((_canon_social_rel(rel) not in disabled_subs) and el_r)
                             if legacy_flags:
                                 sub_enabled = any(legacy_flags)
                             else:
@@ -2272,6 +2271,7 @@ def identities_data():
                                 disabled_subs.discard(key)
                             else:
                                 disabled_subs.add(key)
+                        computed.append((bool(actual), bool(sub_enabled), bool(is_lk)))
                         sub_links.append({
                             "key": key, "name": name, "short": short, "base": "social",
                             "rels": [rel for rel, _k in actual],
@@ -2288,6 +2288,12 @@ def identities_data():
                                 "已开启走内存盘" if sub_enabled else "已关闭，留在物理盘",
                                 _smart_hint(sid, key)),
                         })
+                    # 账户整体加载状态只看「实际存在且已启用」的子目录；缺失/关闭的目录不得
+                    # 把整账户永久标成未加载/部分加载（否则 QQ/微信永远显示未自动加载）。
+                    expected = [c for c in computed if c[0] and c[1]]
+                    total = len(expected)
+                    linked_count = sum(1 for c in expected if c[2])
+                    linked = total > 0 and linked_count == total
                     key_acct = "%s:%s" % (rkey, acc)
                     identity_enabled = bool(social_accounts.get(key_acct, True))
                     mapped_rels = [rel for rel, _k in rels]
@@ -2318,7 +2324,9 @@ def identities_data():
                         "path": os.path.join(data_root, acc),
                         "sub_links": sub_links,
                         "reason": ("已纳入社交内存盘" if linked else
+                                   "部分子目录已纳入内存盘" if linked_count > 0 else
                                    "已关闭，仅留物理盘" if not identity_enabled else
+                                   "无启用的可纳管子目录" if total == 0 else
                                    "%s 运行中，退出后可切换" % r["app"] if running else
                                    "社交卷未挂载" if not mounted else "可开启该账户缓存"),
                         "auto_clean": _effective_auto_clean(

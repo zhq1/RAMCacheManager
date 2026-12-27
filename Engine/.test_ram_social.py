@@ -180,6 +180,39 @@ class TestSocialContracts(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_c39_manual_sub_pref_wins_over_stale_disabled_mirror(self):
+        """C39：手动子目录开关优先于旧禁用表并归一跨月键，避免 UI 开启但守护跳过不加载。"""
+        spec = importlib.util.spec_from_file_location(
+            "wb_ram_settings_c39", os.path.join(ROOT, "Engine", ".ram_settings.py"))
+        S = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(S)
+        sid = "social:wechat-yo:wxid_a"
+        cfg = {
+            "smart_update_manual": {
+                sid + "|wxid_a/cache/2026-11/Sns": True,
+                sid + "|wxid_a/msg/video": True,
+                sid + "|wxid_a/msg/attach": False,
+            },
+            "subfolder_disabled": {
+                sid: ["wxid_a/cache/2026-12/Sns", "wxid_a/msg/video", "wxid_a/cache/*/Message"],
+            },
+        }
+        self.assertTrue(S._apply_manual_sub_precedence(cfg))
+        left = cfg["subfolder_disabled"][sid]
+        self.assertNotIn("wxid_a/cache/2026-12/Sns", left, "跨月手动开启应清除所有同月禁用键")
+        self.assertNotIn("wxid_a/msg/video", left, "手动开启必须压过禁用表旧键")
+        self.assertIn("wxid_a/cache/*/Message", left, "无手动覆盖的禁用项保持")
+        self.assertIn("wxid_a/msg/attach", left, "手动关闭必须写回禁用表")
+        # 再跑一次幂等，不继续膨胀
+        snap = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+        S._apply_manual_sub_precedence(cfg)
+        self.assertEqual(json.dumps(cfg, sort_keys=True, ensure_ascii=False), snap)
+        # 禁用镜像文本同步反映手动优先结果
+        _, social_text = S._sub_mirror_texts(cfg)
+        self.assertNotIn("wechat-yo:wxid_a/msg/video", social_text)
+        self.assertIn("wechat-yo:wxid_a/msg/attach", social_text)
+
+
 class TestSocialBehavior(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1438,6 +1471,94 @@ class TestSocialBehavior(unittest.TestCase):
         m.reclaim_idle_roots(apply=True)
         self.assertEqual(calls, [(r["key"], 64)])
         self.assertNotIn(r["key"], m._SOCIAL_SUSPENDED)
+
+
+    def test_c37_is_linked_accepts_absolute_ram_symlink_and_plan_counts_linked(self):
+        """C37：绝对 .wx_ramdisk 软链必须判定为已链接（状态/UI/清理/回写不再误判 0 加载）。"""
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        src = os.path.join(r["data_root"], rel)
+        # 模拟历史/在线恢复路径的绝对软链
+        os.unlink(src)
+        os.symlink(m.ram_of(r, rel), src)
+        self.assertTrue(m.is_linked(src, rel))
+        # 外部目标软链仍必须拒绝
+        ext = os.path.join(self.tmp.name, "external");
+        os.makedirs(ext, exist_ok=True)
+        os.unlink(src)
+        os.symlink(ext, src)
+        self.assertFalse(m.is_linked(src, rel))
+        os.unlink(src)
+        os.symlink(m.ram_of(r, rel), src)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            m.plan()
+        d = json.loads(buf.getvalue())
+        item = d["roots"][0]
+        self.assertGreater(item["targets"], 0)
+        self.assertEqual(item["linked"], item["targets"], item)
+        self.assertEqual(item["broken"], 0)
+
+    def test_c38_absolute_links_not_skipped_by_flush_and_restore(self):
+        """C38：绝对软链不得跳过回写/回灌；关机回写与重挂恢复必须真实生效。"""
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        src = os.path.join(r["data_root"], rel)
+        ram, back = m.ram_of(r, rel), m.backing_of(r, rel)
+        os.unlink(src)
+        os.symlink(ram, src)  # 绝对托管软链
+        self.assertTrue(m.is_linked(src, rel))
+        with open(os.path.join(ram, "new.mp4"), "wb") as f:
+            f.write(b"NEWMEDIA")
+        m.flush_root(r, force=True)
+        self.assertTrue(os.path.isfile(os.path.join(back, "new.mp4")),
+                        "绝对软链媒体必须能回写到 backing")
+        # 模拟重挂后 RAM 为空：回灌必须恢复媒体
+        shutil.rmtree(ram)
+        m._restore_from_backing(r)
+        self.assertTrue(os.path.isfile(os.path.join(ram, "new.mp4")),
+                        "绝对软链媒体必须能从 backing 回灌")
+        with open(os.path.join(ram, "new.mp4"), "rb") as f:
+            self.assertEqual(f.read(), b"NEWMEDIA")
+        # relink 新写入的链接应为相对规范目标：先把链接回退到 backing 再切回 RAM
+        os.unlink(src)
+        os.symlink(os.path.relpath(back, os.path.dirname(src)), src)
+        os.makedirs(ram, exist_ok=True)
+        with open(os.path.join(ram, "a.mp4"), "wb") as f:
+            f.write(b"A")
+        n = m.relink_ram_links(r)
+        self.assertGreater(n, 0)
+        self.assertEqual(os.readlink(src), m.rel_symlink(rel))
+        self.assertTrue(m.is_linked(src, rel))
+
+
+    def test_c40_exit_safe_relink_backing_targets_to_ram(self):
+        """C40：身份退出后将指向 backing 的托管软链安全回切内存盘，先回灌媒体不丢数据。"""
+        m, r = self.m, self.root
+        self.assertEqual(m.migrate(), 0)
+        rel = self.user + "/msg/video"
+        src = os.path.join(r["data_root"], rel)
+        ram, back = m.ram_of(r, rel), m.backing_of(r, rel)
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "hist.mp4"), "wb") as f:
+            f.write(b"HIST")
+        os.unlink(src)
+        os.symlink(os.path.relpath(back, os.path.dirname(src)), src)
+        self.assertFalse(m.is_linked(src, rel))
+        n = m.relink_backing_targets(r)
+        self.assertGreater(n, 0)
+        self.assertTrue(m.is_linked(src, rel))
+        self.assertEqual(os.readlink(src), m.rel_symlink(rel))
+        with open(os.path.join(ram, "hist.mp4"), "rb") as f:
+            self.assertEqual(f.read(), b"HIST")
+        # 卷未挂载时不得改链
+        os.unlink(src)
+        os.symlink(os.path.relpath(back, os.path.dirname(src)), src)
+        m.mounted = lambda mp: False
+        self.assertEqual(m.relink_backing_targets(r), 0)
+        self.assertTrue(os.path.islink(src))
 
 
 if __name__ == "__main__":

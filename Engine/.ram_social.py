@@ -582,7 +582,8 @@ def relink_ram_links(r):
                 else:
                     os.makedirs(ram, exist_ok=True)
             os.unlink(src)
-            os.symlink(ram, src)
+            # 统一写成相对规范目标：容器/挂载点迁移后仍有效，且与 is_linked 规范一致
+            os.symlink(os.path.relpath(ram, os.path.dirname(src)), src)
             fixed += 1
         except OSError:
             pass
@@ -888,9 +889,23 @@ def rel_symlink(rel):
 
 
 def is_linked(src, rel):
+    """是否为指向本方案内存盘目标的托管软链：相对规范写法与绝对路径写法均认可。
+
+    历史/在线恢复路径可能写入绝对 .wx_ramdisk 软链；仅按字符串比较相对目标会把
+    已挂载目标误判为未链接（状态 linked=0、回写/清理/回滚全部跳过）。
+    外部软链因解析目标不等于规范内存盘路径仍被拒绝。
+    """
     if not os.path.islink(src):
         return False
-    return os.readlink(src) == rel_symlink(rel)
+    base = os.path.dirname(src)
+    want = os.path.normpath(os.path.join(base, rel_symlink(rel)))
+    got = os.path.normpath(os.path.join(base, os.readlink(src)))
+    if got == want:
+        return True
+    try:
+        return os.path.realpath(got) == os.path.realpath(want)
+    except OSError:
+        return False
 
 
 def _unlink_backing_copy(r, rel, ram_dir, ram_file):
@@ -1885,6 +1900,37 @@ def _restore_from_backing(r):
     _record_backing(from_disk=restored_bytes)
 
 
+def relink_backing_targets(r):
+    """身份未运行时把指向物理 backing 的托管软链安全切回已挂载内存盘。
+
+    仅处理当前卷已挂载、尚未运行的场景（运行中绝不改链）：media 先把 backing
+    回灌内存盘再换相对软链；cache/log 重建空目录后换链。返回修复数量。
+    """
+    if not mounted(r["mount"]) or not os.path.isdir(r["data_root"]):
+        return 0
+    fixed = 0
+    for rel, kind in plan_targets(r):
+        src = resolve_target(r, rel)
+        if not os.path.islink(src):
+            continue
+        back, ram = backing_of(r, rel), ram_of(r, rel)
+        rp, brp = os.path.realpath(src), os.path.realpath(back)
+        if not (rp == brp or rp.startswith(brp + os.sep)):
+            continue
+        try:
+            os.makedirs(ram, exist_ok=True)
+            if kind == "media" and os.path.isdir(back):
+                rc, _, _ = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+                if rc != 0:
+                    continue
+            os.unlink(src)
+            os.symlink(os.path.relpath(ram, os.path.dirname(src)), src)
+            fixed += 1
+        except OSError:
+            continue
+    return fixed
+
+
 def restore_root(r):
     """开机/掉盘自愈：按配置容量挂载并回灌历史图片/视频附件（cache/log 空盘起步）。
 
@@ -2424,6 +2470,9 @@ def daemon():
                         n2 = reconcile_unmanaged(r)
                         if n2:
                             log("UNMANAGED_FALLBACK %s %d -> backing" % (r["key"], n2))
+                        n3 = relink_backing_targets(r)
+                        if n3:
+                            log("RELINK_BACKING %s %d -> ram" % (r["key"], n3))
                 reclaim_idle_roots(apply=True)
             # 每日自动清理（图片/视频/日志/磁盘可下载缓存）：按自然日一次，标记写内存盘 runtime
             today = time.strftime("%Y-%m-%d")

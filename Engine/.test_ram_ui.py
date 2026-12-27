@@ -1411,6 +1411,13 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         install = read(os.path.join(ROOT, "Scripts", "安装.command"))
         self.assertIn("local.wb.ram-monitor.plist", install)
         self.assertIn("wb-superseded", install)
+        self.assertNotIn('[ -e "$old.wb-superseded" ] || mv', install,
+                         "旧备份存在时也必须移走当前独立守护 plist，避免重启被再次加载")
+        self.assertIn('mv -f "$old" "$old.wb-superseded"', install)
+        helper = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
+        self.assertIn("retire_independent_agents", helper)
+        self.assertGreaterEqual(helper.count("retire_independent_agents"), 4,
+                                "install/autoupdate/start 均需停用独立守护，保持主程序单一托管")
 
     def test_u41_default_chrome_only_default_and_social_all_accounts(self):
         d = json.loads(self._run("--identities").stdout)
@@ -3704,6 +3711,54 @@ print(json.dumps({"keys": keys, "keys2": keys2}))
 
 
 
+    def test_u182_social_identity_linked_counts_enabled_present_only(self):
+        """U182：社交账户整体 linked 只统计实际存在且已启用目录；缺失/关闭目录不得永久标记未加载。"""
+        acc = "wxid_a"
+        sid = "social:wechat-alpha:" + acc
+        base = os.path.join(self.home, "Library", "Containers", "com.tencent.xinWeChat.alpha",
+                            "Data", "Documents", "xwechat_files")
+        mount = os.path.join(base, ".wx_ramdisk")
+        ram_attach = os.path.join(mount, acc, "msg", "attach")
+        os.makedirs(ram_attach, exist_ok=True)
+        os.makedirs(os.path.join(base, acc, "msg"), exist_ok=True)
+        os.symlink(ram_attach, os.path.join(base, acc, "msg", "attach"))
+        # 旧按月实际目录存在但设置用另一月份的禁用键，归一后必须视为关闭
+        os.makedirs(os.path.join(base, acc, "cache", "2026-11", "Sns"), exist_ok=True)
+        catalog = ("msg/attach", "msg/video", "cache/*/Sns", "cache/*/Emoticon",
+                   "cache/*/Message", "cache/*/WeAppIcon", "business/emoticon/Persist",
+                   "business/emoticon/PersistStore", "business/emoticon/ThumbStore")
+        keys = [acc + "/" + c for c in catalog]
+        seen = [sid + "|" + k for k in keys]
+        disabled = [k for k in keys if not k.endswith("/msg/attach")]
+        # 设置用 2026-12 禁用键，实际目录为 2026-11 -> 归一后必须关闭
+        disabled = [k.replace("cache/*/Sns", "cache/2026-12/Sns") for k in disabled]
+        cfg = {
+            "initialized": True, "version": 1,
+            "smart_seen": seen,
+            "subfolder_disabled": {sid: disabled},
+            # 手动开启 attach/video（媒体目录需手动开启；video 禁用表旧键被 manual 覆盖但实际不存在）
+            "smart_update_manual": {sid + "|" + acc + "/msg/attach": True,
+                                     sid + "|" + acc + "/msg/video": True},
+            "social_accounts": {"wechat-alpha:" + acc: True},
+        }
+        with open(os.path.join(self.state, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False)
+        r = self._run("--identities")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = {x["id"]: x for x in json.loads(r.stdout)["identities"]}
+        it = d[sid]
+        subs = {s["key"]: s for s in it["sub_links"]}
+        self.assertTrue(subs[acc + "/msg/attach"]["linked"])
+        self.assertTrue(subs[acc + "/msg/attach"]["enabled"])
+        self.assertTrue(subs[acc + "/msg/video"]["enabled"], "manual 覆盖禁用表旧键")
+        self.assertFalse(subs[acc + "/cache/*/Sns"]["enabled"], "旧按月禁用键归一后必须关闭")
+        self.assertEqual(len(it["sub_links"]), len(catalog), "固定目录仍完整展示")
+        self.assertEqual(it["target_count"], 1, "只统计实际存在且已启用目录")
+        self.assertEqual(it["linked_count"], 1)
+        self.assertTrue(it["linked"], "唯一启用且存在目录已链接 -> 整体已纳入内存盘")
+        self.assertEqual(it["reason"], "已纳入社交内存盘")
+
+
 APPS_SMART_SCRIPT = r"""
 import contextlib, importlib.util, io, json, os, sys, time
 ROOT = os.environ["T_ENGINE"]
@@ -3806,6 +3861,7 @@ out["c8"] = {"rc": rc, "stdout": buf.getvalue().strip(), "shut": has("k_shut", "
 out["logs"] = logs[-8:]
 print(json.dumps(out, ensure_ascii=False))
 """
+
 
 
 class TestSmartWritebackContracts(unittest.TestCase):
