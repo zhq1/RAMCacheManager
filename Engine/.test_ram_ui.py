@@ -2677,8 +2677,10 @@ class TestSubfolderControlAndStatsAudit(unittest.TestCase):
             r1 = subprocess.run(cmd + ["--tick"], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             blob = td + "/io.bin"
+            # 必须写不可压缩随机数据：重复字节在虚拟化/压缩存储上会被去重压缩，
+            # 内核 rusage 只记录真实块写入，纯 "x" 只能记到约 1 MiB。
             with open(blob, "wb") as f:
-                f.write(b"x" * 10 * 1048576)
+                f.write(os.urandom(10 * 1048576))
                 f.flush()
                 os.fsync(f.fileno())
             time.sleep(0.5)  # 给内核完成页回写记账留时间，避免虚拟化磁盘延迟导致差分滞后
