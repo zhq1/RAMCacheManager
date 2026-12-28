@@ -26,6 +26,7 @@
   - 其它软链（例如既有的内存盘纳管、应用自身软链）一律跳过，不抢占、不改写。
 """
 import argparse
+import importlib.util
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ import time
 DEFAULT_VRAM_MNT = "/Volumes/RAMCacheVRAM"
 DEFAULT_RAM_MNT = "/Volumes/RAMcache"
 VRAM_DIR = "_tier"
+SOCIAL_DIR = "_social"      # 微信/QQ 缓存图片、朋友圈广告图、日志在显存卷的托管根
 RAM_DIR = "_vramfb"
 RESERVE_MIB = 8.0
 STATUS_FRESH_SEC = 15.0
@@ -1094,6 +1096,239 @@ def _kv(key, tier, reason, profile, heat, is_auto):
             "dominant": profile.get("dominant") or "other"}
 
 
+# ---------- 社交缓存（QQ / 微信图片、朋友圈广告图、不重要日志）入显存 ----------
+# 仅复用 .ram_social.py 已严格白名单过滤的 plan_targets()；再兜底排除凭据/数据库 token，
+# 登录态、聊天记录、文档永不纳管。显存易失，数据仅作可重建缓存，服务重建时由 social 自愈。
+SOCIAL_CREDENTIAL_TOKENS = (
+    "cookie", "keychain", "token", "secret", "credential", "password",
+    ".db", "sqlite", "login", "account",
+)
+
+
+def _tier_social_mod():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_social.py")
+    spec = importlib.util.spec_from_file_location("wb_vram_tier_social_lib", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def social_vram_root():
+    return os.path.join(vram_mnt(), SOCIAL_DIR)
+
+
+def social_map_path():
+    return os.path.join(ram_home(), "social_vram_map.json")
+
+
+def social_demand_path():
+    return os.path.join(ram_home(), "vramfs_demand.json")
+
+
+def social_key(rkey, rel):
+    return "soc_" + hashlib.sha1(("%s|%s" % (rkey, rel)).encode("utf-8")).hexdigest()[:10]
+
+
+def _social_safe(rel):
+    low = rel.lower()
+    return not any(tok in low for tok in SOCIAL_CREDENTIAL_TOKENS)
+
+
+def _is_social_vram_link(src, rel, vroot=None):
+    vroot = (vroot or social_vram_root()).rstrip("/")
+    try:
+        if not os.path.islink(src):
+            return False
+        link = os.readlink(src).replace("\\", "/")
+        return link.startswith(vroot + "/") and link.endswith("/" + rel)
+    except OSError:
+        return False
+
+
+def _social_copy_to(target, src):
+    """复制到临时位后原子落位；任何失败都清理临时位，不动原路径。"""
+    tmp = target + ".tier_tmp"
+    _remove_tree(tmp)
+    if not _copy_contents(src, tmp):
+        _remove_tree(tmp)
+        return False
+    if os.path.lexists(target):
+        _remove_tree(target)
+    try:
+        os.rename(tmp, target)
+    except OSError:
+        if not _copy_contents(tmp, target):
+            _remove_tree(tmp)
+            return False
+        _remove_tree(tmp)
+    return True
+
+
+def social_candidate_entries(m=None, running_map=None, allow_running_cache=True):
+    """逐身份逐目标枚举社交 cache/log 与图片候选（不硬编码路径）。
+
+    运行中身份默认只允许 cache/log（可重建、用完即删）；media（聊天图片/视频）
+    仅在应用退出后迁移，避免收发图片写句柄与显存易失造成不一致。
+    """
+    m = m or _tier_social_mod()
+    roots = m.roots()
+    run = running_map if running_map is not None else m.identity_running_map(roots)
+    out = []
+    for r in roots:
+        rkey = r["key"]
+        running = bool(run.get(rkey))
+        for rel, kind in m.plan_targets(r, include_disabled=False):
+            if kind not in ("cache", "log", "media"):
+                continue
+            if not _social_safe(rel):
+                continue
+            if running and kind == "media" and allow_running_cache:
+                continue
+            src = os.path.join(r["data_root"], rel)
+            linked = m.is_linked(src, rel)
+            if not linked and not os.path.isdir(src):
+                continue
+            out.append({"key": social_key(rkey, rel), "category": "社交%s" % kind,
+                        "path": src, "auto": True, "social": True,
+                        "rkey": rkey, "rel": rel, "kind": kind,
+                        "linked": linked, "running": running, "root": r})
+    return out
+
+
+def social_enforce(now=None, dry_run=False, active=None, actions=None,
+                   errors=None, skipped=None):
+    """把 QQ/微信可重建 cache/log 与冷图片迁至显存卷，减少 .wx_ramdisk 对真实 RAM 的预占。
+
+    规则：
+      - 仅改链未运行身份的 media；运行中身份只允许 cache/log；
+      - 首次从真实物理目录迁入时先复制一份 backing，显存易失/卸载后由 social 自愈恢复；
+      - 显存不可用、容量不足或改链失败均安全跳过，原路径始终可用；
+      - 向 vramfs_demand.json 上报待迁入总需求，驱动守护自动扩容配额（避免 used=0 死锁）。
+    """
+    now = time.time() if now is None else now
+    actions = actions if actions is not None else []
+    errors = errors if errors is not None else []
+    skipped = skipped if skipped is not None else []
+    # ONLY_CUSTOM=1 为常规/契约测试隔离模式，绝不触碰真实微信/QQ 容器；
+    # WB_VRAM_TIER_SOCIAL=0 可显式关闭社交入显存。
+    if (not _env_flag("WB_VRAM_TIER_SOCIAL", True)
+            or os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1"):
+        return {"candidates": 0, "placed": 0, "demand_mib": 0.0,
+                "actions": actions, "errors": errors, "skipped": skipped}
+    if active is None:
+        active, _ = vram_active(now)
+    m = _tier_social_mod()
+    run = m.identity_running_map(m.roots())
+    cands = social_candidate_entries(m, run)
+    smap = _load_json(social_map_path(), {})
+    if not isinstance(smap, dict):
+        smap = {}
+    vroot = social_vram_root()
+    st = _load_json(status_path(), {}) or {}
+    try:
+        quota = float(st.get("quota_mib") or 0.0)
+        used = float(st.get("used_mib") or 0.0)
+    except (TypeError, ValueError):
+        quota, used = 0.0, 0.0
+    left = max(0.0, vram_free_mib())
+    cap = max(0.0, vram_cap_mib())
+    total_demand = 0.0
+    placed = 0
+    for ent in cands:
+        src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
+        size = _dir_size(src, limit=4 << 30) / 1048576.0
+        total_demand += size  # 含可重建缓存图片：驱动守护扩容以容纳聊天图/朋友圈广告图
+        key = ent["key"]
+        target = os.path.abspath(os.path.join(vroot, rkey, rel))
+        if _is_social_vram_link(src, rel, vroot):
+            smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind}
+            placed += 1
+            # 显存卷服务重建后数据易失：从 backing 恢复，恢复不了改链回 backing，保证 0 悬空
+            if not dry_run and not os.path.isdir(target):
+                back = m.backing_of(ent["root"], rel)
+                if active and os.path.isdir(back) and _social_copy_to(target, back):
+                    actions.append((key, "vram_recover", "ok"))
+                else:
+                    try:
+                        os.makedirs(back, exist_ok=True)
+                        tmp = src + ".wb_tier_tmp"
+                        if os.path.lexists(tmp):
+                            os.unlink(tmp)
+                        os.symlink(os.path.relpath(back, os.path.dirname(src)), tmp)
+                        os.replace(tmp, src)
+                        actions.append((key, "vram->backing", "ok"))
+                    except OSError as e:
+                        errors.append((key, "显存悬空自愈失败: %r" % (e,)))
+            continue
+        if not active:
+            continue
+        if cap > 0 and size > cap:
+            skipped.append({"key": key, "path": src, "category": ent["category"],
+                            "size_mib": round(size, 2),
+                            "reason": "体积超过显存卷上限 %.0f MiB" % cap})
+            continue
+        if size > left and placed > 0:
+            skipped.append({"key": key, "path": src, "category": ent["category"],
+                            "size_mib": round(size, 2),
+                            "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
+            continue
+        if dry_run:
+            actions.append((key, "wx_ramdisk->vram", "plan"))
+            continue
+        was_linked = m.is_linked(src, rel)
+        # 真实物理目录首次纳管：保留 backing 副本，显存易失后 social 可从 backing 恢复
+        if not was_linked and os.path.isdir(src):
+            back = m.backing_of(ent["root"], rel)
+            if not os.path.isdir(back):
+                if not _social_copy_to(back, src):
+                    errors.append((key, "物理 backing 备份失败"))
+                    continue
+        cur = m.ram_of(ent["root"], rel) if was_linked else src
+        if not os.path.isdir(cur):
+            continue
+        if not _social_copy_to(target, cur):
+            errors.append((key, "复制到显存失败"))
+            continue
+        backup = None
+        try:
+            # 真实目录不能 os.replace(symlink, dir)：先备份 rename，失败可回滚
+            if os.path.isdir(src) and not os.path.islink(src):
+                bak = src + ".wb_tier_bak"
+                _remove_tree(bak)
+                os.rename(src, bak)
+                backup = bak
+            tmp = src + ".wb_tier_tmp"
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(target, tmp)
+            os.replace(tmp, src)
+            if backup:
+                shutil.rmtree(backup, ignore_errors=True)
+                backup = None
+        except OSError as e:
+            if backup and not os.path.lexists(src):
+                try:
+                    os.rename(backup, src)
+                except OSError:
+                    pass
+            errors.append((key, "改链失败: %r" % (e,)))
+            _remove_tree(target)
+            continue
+        smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind}
+        placed += 1
+        left = max(0.0, left - size)
+        actions.append((key, "wx_ramdisk->vram" if was_linked else "disk->vram", "ok"))
+    demand = max(0.0, total_demand - used)
+    if not dry_run:
+        _atomic_write(social_map_path(), smap)
+        _atomic_write(social_demand_path(),
+                      {"demand_mib": round(demand, 1), "ts": now,
+                       "candidates": len(cands), "placed": placed})
+    return {"candidates": len(cands), "placed": placed,
+            "demand_mib": round(demand, 1), "actions": actions,
+            "errors": errors, "skipped": skipped}
+
+
 def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     """执行一次显存优先放置/回退/LRU + 学习/平衡。永不抛出：失败仅记录并保证原路径可用。"""
     now = time.time() if now is None else now
@@ -1360,6 +1595,15 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 else:
                     errors.append((k, why))
 
+    # 2c) 社交缓存（QQ/微信缓存图片、朋友圈广告图、不重要日志）入显存 + 需求上报
+    try:
+        social_rep = social_enforce(now=now, dry_run=dry_run, active=active,
+                                    actions=actions, errors=errors, skipped=skipped)
+    except Exception as e:  # 社交模块异常绝不影响常规分层
+        social_rep = {"candidates": 0, "placed": 0, "demand_mib": 0.0,
+                      "errors": [("social", repr(e))]}
+        errors.append(("social", repr(e)))
+
     # 学习数据落盘（dry-run 不写状态）
     prune_learn(learn, now)
     if not dry_run:
@@ -1422,6 +1666,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         "bytes_mib": {k: round(v, 1) for k, v in tier_bytes.items()},
         "learn": learn_counts,
         "discover": disc_info,
+        "social": {"candidates": social_rep.get("candidates", 0),
+                   "placed": social_rep.get("placed", 0),
+                   "demand_mib": social_rep.get("demand_mib", 0.0)},
         "entries": entries,
         "actions": actions,
         "evicted": evicted,

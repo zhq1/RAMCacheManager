@@ -84,13 +84,14 @@ def round_up_step(v, step=AUTO_STEP_MIB):
     return int(math.ceil(float(v) / step) * step)
 
 
-def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True):
+def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True, demand_mib=0.0):
     """自动配额决策（纯函数，可单测）。
 
     - 记录 used_mib 样本（≤288 条），学习 p90（st["p90_mib"] 供参考/首次默认）；
-    - 占用 ≥ 85% 配额：立即扩容（+32 或 used*1.5+32，上限 hard）；
-    - 占用 < 25% 配额且持续 ≥30s：按当前占用缩容（used*1.5+32 向上取 32 对齐，下限 64），
-      不等旧峰值样本过期，保证空闲后尽快把显存还回去；
+    - 需求驱动：demand_mib（分层待迁入社交缓存/图片/日志量）计入目标下限，
+      解决「used=0 → p90=0 → 恒 64MiB，冷数据无法迁入显存」的死锁；
+    - 占用 ≥ 85% 配额或配额低于目标下限：立即扩容（上限 hard）；
+    - 占用 < 25% 配额且持续 ≥30s：按当前占用缩容，但不低于待迁入需求下限；
     - 返回 (new_quota_mib, new_state)。
     """
     st = dict(state or {})
@@ -103,13 +104,15 @@ def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True):
     st["peak_mib"] = round(max(float(st.get("peak_mib") or 0.0), float(used_mib)), 2)
     p = p90(samples)
     st["p90_mib"] = round(p, 2)
+    want = max(AUTO_MIN_MIB, min(hard, round_up_step(max(0.0, float(demand_mib or 0.0)) + 32.0)))
     base = round_up_step(max(AUTO_MIN_MIB, min(hard, p * 1.5 + 32.0)))
+    base = max(base, want)
     base = max(AUTO_MIN_MIB, min(hard, base))
     q = int(quota_mib) if quota_mib and quota_mib > 0 else min(base, hard)
     q = max(AUTO_MIN_MIB, min(hard, q))
     new_q = q
-    if used_mib >= AUTO_GROW_RATIO * q and q < hard:
-        grown = round_up_step(max(q + AUTO_STEP_MIB, used_mib * 1.5 + 32.0))
+    if (q < base or used_mib >= AUTO_GROW_RATIO * q) and q < hard:
+        grown = round_up_step(max(q + AUTO_STEP_MIB, used_mib * 1.5 + 32.0, base))
         new_q = max(q, min(hard, grown))
         st["low_since"] = 0.0
     elif used_mib < AUTO_SHRINK_RATIO * q and q > AUTO_MIN_MIB:
@@ -117,7 +120,8 @@ def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True):
         if low_since <= 0.0:
             st["low_since"] = float(now)
         elif float(now) - low_since >= AUTO_SHRINK_HOLD_S:
-            floor_now = max(AUTO_MIN_MIB, min(hard, round_up_step(used_mib * 1.5 + 32.0)))
+            floor_now = max(want, round_up_step(used_mib * 1.5 + 32.0))
+            floor_now = max(AUTO_MIN_MIB, min(hard, floor_now))
             new_q = max(AUTO_MIN_MIB, min(q, floor_now))
             st["low_since"] = float(now)
     else:
@@ -142,6 +146,9 @@ class VramfsDaemon(object):
         self.stats_path = os.path.join(self.state_dir, "vramfs_stats.json")
         self.quota_path = os.path.join(self.state_dir, "vramfs_quota.txt")
         self.auto_path = os.path.join(self.state_dir, "vramfs_auto.json")
+        self.demand_path = os.path.join(self.state_dir, "vramfs_demand.json")
+        self.demand_mib = 0.0
+        self.last_demand_read = 0.0
         self.pid_path = os.path.join(self.state_dir, "vramfs_server.pid")
         self.log_path = os.path.join(self.state_dir, "vramfs_server.log")
         self.proc = None
@@ -198,8 +205,11 @@ class VramfsDaemon(object):
             return True
         try:
             os.makedirs(self.mount_point, exist_ok=True)
+            # 64KiB rsize/wsize 与显存块对齐（单块单 RPC，小图/日志延迟低）；
+            # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动。
             opts = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
-                    "rsize=1048576,wsize=1048576" % (self.mount_port, self.nfs_port))
+                    "noatime,nodiratime,actimeo=2,rsize=65536,wsize=65536"
+                    % (self.mount_port, self.nfs_port))
             r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
                                capture_output=True, text=True, timeout=25)
             if r.returncode != 0:
@@ -379,6 +389,18 @@ class VramfsDaemon(object):
         if removed:
             self.log("清理显存卷遗留文件 %d 个，释放 %.1f MiB" % (removed, freed / 1048576.0))
 
+    def read_demand(self, now):
+        """读取分层上报的待迁入显存需求（≤2s 缓存，文件缺失视为 0）。"""
+        if now - self.last_demand_read < 2.0:
+            return self.demand_mib
+        self.last_demand_read = now
+        d = read_json(self.demand_path, {}) or {}
+        try:
+            self.demand_mib = max(0.0, min(1024.0, float(d.get("demand_mib") or 0.0)))
+        except (TypeError, ValueError):
+            self.demand_mib = 0.0
+        return self.demand_mib
+
     # ---------- status ----------
     def base_status(self, desired, enabled, mounted, stats, now):
         stats = stats or {}
@@ -411,13 +433,14 @@ class VramfsDaemon(object):
             "files": int(stats.get("files") or 0) if enabled else 0,
             "uptime_s": float(stats.get("uptime_s") or 0.0) if enabled else 0.0,
             "server_pid": int(stats.get("pid") or 0) if enabled else 0,
+            "demand_mib": round(float(self.demand_mib), 1),
             "last_error": self.last_error or self.mount_error,
             "updated": now, "heartbeat": now,
         }
 
     def write_status(self, st, force=False):
         now = now_ts()
-        if not force and now - self.last_status_write < 0.9:
+        if not force and now - self.last_status_write < 1.5:
             return
         try:
             write_json_atomic(self.status_path, st)
@@ -501,13 +524,16 @@ class VramfsDaemon(object):
             self.was_auto = True
             if now - self.last_auto_sample >= AUTO_SAMPLE_INTERVAL_S:
                 old = self.quota_mib
+                demand = self.read_demand(now)
+                self.demand_mib = demand
                 new_q, self.auto_state = plan_auto(
-                    self.auto_state, used, self.quota_mib, hard_eff, now, sample=True)
+                    self.auto_state, used, self.quota_mib, hard_eff, now,
+                    sample=True, demand_mib=demand)
                 self.quota_mib = new_q
                 self.last_auto_sample = now
                 if new_q != old:
-                    self.log("自动配额 %d -> %d MiB (used=%.1f p90=%.1f)" %
-                             (old, new_q, used, float(self.auto_state.get("p90_mib") or 0)))
+                    self.log("自动配额 %d -> %d MiB (used=%.1f demand=%.1f p90=%.1f)" %
+                             (old, new_q, used, demand, float(self.auto_state.get("p90_mib") or 0)))
                 if now - self.last_auto_persist >= 30.0:
                     self.last_auto_persist = now
                     try:

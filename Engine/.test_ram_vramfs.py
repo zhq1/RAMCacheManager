@@ -681,5 +681,49 @@ class VramfsTests(unittest.TestCase):
             self.assertIsNone(v._seed_daily(sf, now + 90000))
 
 
+    # --- V23 社交缓存需求驱动配额 + 64KiB 块提升小图片显存利用率 ---
+    def test_v23_demand_driven_quota_and_64kib_chunk_for_social_images(self):
+        v = self.v
+        dm = load("wb_vramfs_daemon_v23", ".ram_vramfs_daemon.py")
+        self.assertEqual(v.CHUNK_BYTES, 1 << 16)
+        self.assertEqual(v.HOST_CHUNK_BYTES, 1 << 20)
+        # used=0 且 p90=0 时，待迁入社交缓存需求 120MiB 应驱动配额扩到 >=152MiB
+        q, st = dm.plan_auto({"samples": [0.0] * 50}, 0.0, 64, 1024, 1000.0,
+                             sample=False, demand_mib=120.0)
+        self.assertGreaterEqual(q, 152)
+        self.assertEqual(st["quota_mib"], q)
+        # 需求存在时低占用不缩容
+        q2, _ = dm.plan_auto({"samples": [0.0], "quota_mib": 256, "low_since": 900.0},
+                             0.0, 256, 1024, 1050.0, sample=False, demand_mib=120.0)
+        self.assertGreaterEqual(q2, 152)
+        # 需求归零后持续低占用仍缩回 64MiB
+        q3, _ = dm.plan_auto({"samples": [0.0], "quota_mib": 256, "low_since": 900.0},
+                             0.0, 256, 1024, 1050.0, sample=False, demand_mib=0.0)
+        self.assertEqual(q3, dm.AUTO_MIN_MIB)
+        # 需求超过设备硬上限时被封顶
+        q4, _ = dm.plan_auto({}, 0.0, 64, 128, 1000.0, sample=False, demand_mib=900.0)
+        self.assertEqual(q4, 128)
+        # 20KiB 社交图片在 64KiB 块下占 64KiB（旧 1MiB 块浪费 98%）；FSINFO 推荐尺寸与块对齐
+        store = self.v.HostStore(max_bytes=8 << 20, chunk_bytes=v.CHUNK_BYTES)
+        vfs = self.v.Vfs(store)
+        node = vfs.create(vfs.nodes[1], b"avatar.jpg", "file")
+        vfs.write(node, 0, b"A" * 20480)
+        self.assertEqual(store.used_bytes, 65536)
+        fattr = vfs.fattr(node)
+        self.assertEqual(struct.unpack_from(">Q", fattr, 20)[0], 20480)   # size
+        self.assertEqual(struct.unpack_from(">Q", fattr, 28)[0], 65536)   # used（64KiB 块）
+        hd = v.NfsHandler(vfs)
+        fi, err = hd.handle(v.PROG_NFS, 3, 19, v.pop_(vfs.fh(node)))
+        self.assertIsNone(err)
+        pref = struct.unpack_from(">I", fi, 4 + 88)[0]
+        self.assertEqual(pref, 65536)
+        # 挂载选项契约：与块对齐 + noatime 减元数据写
+        dm = load("wb_vramfs_daemon_v23", ".ram_vramfs_daemon.py")
+        src = open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8").read()
+        self.assertIn("noatime,nodiratime,actimeo=2", src)
+        self.assertIn("rsize=65536,wsize=65536", src)
+        self.assertEqual(hasattr(dm.VramfsDaemon, "read_demand"), True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

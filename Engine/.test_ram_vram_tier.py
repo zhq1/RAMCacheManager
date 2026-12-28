@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -600,6 +601,148 @@ class VramTierTests(unittest.TestCase):
             self.assertGreaterEqual(disc["skipped"]["small"], 1)
         finally:
             m.REPO_BUILD_ROOT = old_root
+
+
+class VramSocialTierTests(unittest.TestCase):
+    """T21–T24：QQ/微信缓存图片、朋友圈广告图、不重要日志入显存逐实例覆盖。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_vt_social_")
+        self.home = os.path.join(self.root, "home")
+        self.vram = os.path.join(self.root, "vram")
+        self.ram = os.path.join(self.root, "ram")
+        self.state = os.path.join(self.root, "state")
+        for d in (self.home, self.vram, self.ram, self.state):
+            os.makedirs(d, exist_ok=True)
+        os.environ["WB_SOCIAL_HOME"] = self.home
+        os.environ["WB_SOCIAL_BACKING"] = os.path.join(self.state, "内存盘社交数据")
+        os.environ["WB_RAM_HOME"] = self.state
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_RAM_MNT"] = self.ram
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_SOCIAL"] = "1"
+        # 隔离状态文件（守护真实状态不得被测试读取）
+        with open(os.path.join(self.state, "vramfs_status.json"), "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 128.0, "used_mib": 0.0,
+                       "updated": time.time(), "heartbeat": time.time()}, f)
+        cont = os.path.join(self.home, "Library/Containers")
+        self.qq = os.path.join(cont, "com.tencent.qq/Data/Library/Application Support/QQ")
+        self.wx = os.path.join(cont, "com.tencent.xinWeChat.inst/Data/Documents/xwechat_files")
+        # QQ：浏览器广告/空间缓存 + 不重要日志 + 聊天图片(media)
+        self.qq_cache = os.path.join(self.qq, "Partitions/qq-browser-1/Cache")
+        self.qq_log = os.path.join(self.qq, "nt_qq_test/nt_data/log")
+        self.qq_pic = os.path.join(self.qq, "nt_qq_test/nt_data/Pic")
+        # 微信：朋友圈/广告图缓存 + 日志 + 聊天图片(media)
+        self.wx_sns = os.path.join(self.wx, "wxid_a/cache/2026-12/Sns")
+        self.wx_log = os.path.join(self.wx, "wxid_a/app_data/log")
+        self.wx_pic = os.path.join(self.wx, "wxid_a/msg/attach")
+        for d in (self.qq_cache, self.qq_log, self.qq_pic,
+                  self.wx_sns, self.wx_log, self.wx_pic):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "blob.bin"), "wb") as f:
+                f.write(b"X" * 32768)
+        self.social = load("wb_social_vram_test", ".ram_social.py")
+        self.tier = load("wb_vram_tier_social_test", ".ram_vram_tier.py")
+
+    def tearDown(self):
+        for k in ("WB_SOCIAL_HOME", "WB_SOCIAL_BACKING", "WB_VRAM_TIER_SOCIAL",
+                  "WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT",
+                  "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE", "WB_VRAM_TIER_REPORT"):
+            os.environ.pop(k, None)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_t21_social_candidates_per_identity_and_running_media_guard(self):
+        """T21：逐身份逐目标枚举；运行中身份只迁 cache/log，media 仅退出后迁；凭据排除。"""
+        m, t = self.social, self.tier
+        cands = t.social_candidate_entries(m, running_map={"qq": True, "wechat-inst": False})
+        by = {(e["rkey"], e["rel"]): e for e in cands}
+        self.assertIn(("qq", "Partitions/qq-browser-1/Cache"), by)
+        self.assertIn(("qq", "nt_qq_test/nt_data/log"), by)
+        self.assertNotIn(("qq", "nt_qq_test/nt_data/Pic"), by, "运行中 QQ 的聊天图片不得改链")
+        self.assertIn(("wechat-inst", "wxid_a/cache/2026-12/Sns"), by, "朋友圈图片缓存应入选")
+        self.assertIn(("wechat-inst", "wxid_a/msg/attach"), by, "退出身份聊天图片可入选")
+        # 凭据/数据库永不纳管
+        self.assertFalse(t._social_safe("wxid_a/cache/2026-12/token"))
+        self.assertFalse(t._social_safe("nt_qq_test/nt_db/index.sqlite"))
+        self.assertTrue(t._social_safe("wxid_a/cache/2026-12/Sns"))
+
+    def test_t22_social_enforce_migrate_idempotent_and_demand_report(self):
+        """T22：社交 cache/log/图片入显存；重复执行幂等；demand 上报驱动扩容。"""
+        t = self.tier
+        rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        self.assertGreater(rep["placed"], 0)
+        vroot = t.social_vram_root()
+        self.assertTrue(os.path.islink(self.qq_cache))
+        self.assertEqual(os.readlink(self.qq_cache),
+                         os.path.join(vroot, "qq", "Partitions/qq-browser-1/Cache"))
+        self.assertTrue(os.path.isfile(os.path.join(os.path.realpath(self.qq_cache), "blob.bin")))
+        smap = json.load(open(t.social_map_path(), encoding="utf-8"))
+        self.assertIn(self.wx_sns, smap)
+        demand = json.load(open(t.social_demand_path(), encoding="utf-8"))
+        self.assertGreater(demand["demand_mib"], 0.0)
+        rep2 = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep2["errors"], [])
+        self.assertEqual(rep2["actions"], [], "重复执行必须幂等")
+
+    def test_t23_social_recognize_clean_and_heal_dangling(self):
+        """T23：社交守护认显存链、清理显存缓存、悬空时回退物理 backing（0 悬空）。"""
+        m, t = self.social, self.tier
+        t.social_enforce(dry_run=False, active=True)
+        r = [x for x in m.roots() if x["key"] == "qq"][0]
+        rel = "Partitions/qq-browser-1/Cache"
+        src = os.path.join(r["data_root"], rel)
+        self.assertTrue(m.is_linked(src, rel))
+        self.assertEqual(os.path.realpath(m.ram_of(r, rel)), os.path.realpath(src))
+        # 过期缓存文件可被 clean_root 删除（直接作用于显存目录）
+        old = time.time() - 48 * 3600
+        os.utime(os.path.join(os.path.realpath(src), "blob.bin"), (old, old))
+        with mock.patch.object(m, "mounted", return_value=True):
+            deleted, freed = m.clean_root(r, now=time.time())
+        self.assertGreaterEqual(deleted, 1)
+        self.assertFalse(os.path.exists(os.path.join(os.path.realpath(src), "blob.bin")))
+        # 显存目标消失（服务重建）→ heal_dangling_links 回退物理 backing，0 悬空
+        shutil.rmtree(t.social_vram_root(), ignore_errors=True)
+        self.assertGreaterEqual(len(m.dangling_links(r)), 1)
+        fixed = m.heal_dangling_links(r)
+        self.assertGreaterEqual(fixed, 1)
+        self.assertEqual(m.dangling_links(r), [])
+        self.assertTrue(os.path.isdir(src))
+
+    def test_t24_inactive_vram_keeps_physical_and_used_reduces_demand(self):
+        """T24：显存不可用时保持物理/内存盘；used 升高时 demand 相应下降。"""
+        t = self.tier
+        t.social_enforce(dry_run=False, active=False)
+        self.assertFalse(os.path.islink(self.qq_cache))
+        # 放大单个 cache 到 1MiB，保证总需求明显大于 used 增量
+        with open(os.path.join(self.qq_cache, "big.bin"), "wb") as f:
+            f.write(b"Y" * (1 << 20))
+        t.social_enforce(dry_run=False, active=True)
+        d1 = json.load(open(t.social_demand_path(), encoding="utf-8"))["demand_mib"]
+        st_path = t.status_path()
+        with open(st_path, encoding="utf-8") as f:
+            st = json.load(f)
+        st["used_mib"] = 0.5
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        t.social_enforce(dry_run=False, active=True)
+        d2 = json.load(open(t.social_demand_path(), encoding="utf-8"))["demand_mib"]
+        self.assertAlmostEqual(d1 - d2, 0.5, places=1)
+
+    def test_t25_vram_service_rebuild_recovers_from_backing_zero_dangling(self):
+        """T25：显存服务重建清空后，逐条从 backing 恢复；无 backing 回退物理空目录，0 悬空。"""
+        m, t = self.social, self.tier
+        t.social_enforce(dry_run=False, active=True)
+        shutil.rmtree(t.social_vram_root(), ignore_errors=True)
+        r = [x for x in m.roots() if x["key"] == "qq"][0]
+        self.assertGreaterEqual(len(m.dangling_links(r)), 1)
+        rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        self.assertTrue(any(a[1] == "vram_recover" for a in rep["actions"]))
+        self.assertEqual(m.dangling_links(r), [], "服务重建后必须 0 悬空")
+        self.assertTrue(os.path.isfile(os.path.join(
+            os.path.realpath(self.qq_cache), "blob.bin")))
 
 
 if __name__ == "__main__":

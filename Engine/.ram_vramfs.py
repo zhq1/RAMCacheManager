@@ -48,7 +48,11 @@ import time
 from dataclasses import dataclass, field
 
 HOST = "127.0.0.1"
-CHUNK_BYTES = int(os.environ.get("WB_VRAM_CHUNK_BYTES", str(1 << 20)))
+# 64KiB 块：微信/QQ 缓存图片、朋友圈广告图、日志多为 10~200KiB，1MiB 块单文件浪费 >90% 显存；
+# 64KiB 同时把每次 OpenCL map/DMA 与主机 pinned stage 缩小 16 倍，小文件读写延迟显著下降。
+CHUNK_BYTES = int(os.environ.get("WB_VRAM_CHUNK_BYTES", str(1 << 16)))
+# HostStore 仅用于无 GPU 环境的 NFSv3 协议层验证，保持 1MiB 块基线
+HOST_CHUNK_BYTES = int(os.environ.get("WB_VRAM_HOST_CHUNK_BYTES", str(1 << 20)))
 DEFAULT_MAX_MIB = int(os.environ.get("WB_VRAM_MAX_MIB", "256"))
 # 独显可用比例：默认 50%（2048 MiB 设备 → 1024 MiB 上限），预留一半给系统/界面/其它程序，避免显存超卖被驱动回落到主机内存
 VRAM_USABLE_RATIO = float(os.environ.get("WB_VRAM_USABLE_RATIO", "0.5"))
@@ -446,7 +450,7 @@ class HostStore(object):
     """仅用于无 GPU 环境验证 NFSv3 协议层；数据放主机内存，不冒充显存。"""
     kind = "host"
 
-    def __init__(self, max_bytes=DEFAULT_MAX_MIB << 20, chunk_bytes=CHUNK_BYTES, **kw):
+    def __init__(self, max_bytes=DEFAULT_MAX_MIB << 20, chunk_bytes=HOST_CHUNK_BYTES, **kw):
         self.chunk_bytes = int(chunk_bytes)
         self.hard_limit = int(max_bytes)
         self.max_bytes = int(max_bytes)
@@ -1033,8 +1037,10 @@ class NfsHandler(object):
                 n = v.get(fh)
                 if not n:
                     return p32(NFSERR_NOENT) + v.post_attr(None)
-                return (p32(0) + v.post_attr(n) + p32(1048576) + p32(1048576) + p32(4096)
-                        + p32(1048576) + p32(1048576) + p32(4096) + p32(16384)
+                # 推荐传输尺寸与显存块对齐：小图/日志单块单 RPC，避免 1MiB READ 拆 16 次 map/DMA
+                pref = max(4096, min(1048576, int(getattr(v.store, "chunk_bytes", 1048576))))
+                return (p32(0) + v.post_attr(n) + p32(pref) + p32(pref) + p32(4096)
+                        + p32(pref) + p32(pref) + p32(4096) + p32(16384)
                         + p64(v.store.max_bytes) + p32(0) + p32(1000000) + p32(0x1A))
             if proc == 20:  # PATHCONF
                 fh, off = uopaque(a, 0)
@@ -1634,7 +1640,7 @@ def run_serve(store, vfs, handler, srv, quota_file=None, stats_file=None):
                         last_quota = actual
                         sys.stderr.write("[vramfs] quota -> %.1f MiB\n" % (actual / 1048576.0))
                         sys.stderr.flush()
-            if stats_file and now - last_stats >= 1.0:
+            if stats_file and now - last_stats >= 2.0:
                 last_stats = now
                 try:
                     snap = stats_snapshot(store, vfs, srv, started, prev, daily=daily)

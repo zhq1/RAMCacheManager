@@ -48,7 +48,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.path.expanduser("~")
+HOME = os.environ.get("WB_SOCIAL_HOME") or os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 BACK_ROOT = os.environ.get("WB_SOCIAL_BACKING", os.path.join(RAM_HOME, "内存盘社交数据"))
 STATE = os.environ.get("WB_SOCIAL_STATE", os.path.join(RAM_HOME, "日志", "ram_social.state"))
@@ -61,6 +61,10 @@ MAX_INTERVAL = int(os.environ.get("WB_SOCIAL_MAX_INTERVAL", "30"))
 TICK = int(os.environ.get("WB_SOCIAL_TICK", "5"))
 CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CLEAN_INTERVAL", "300"))
 MOUNT_NAME = ".wx_ramdisk"
+# 显存分层托管根：社交 cache/log 与可重建图片可由 .ram_vram_tier.py 迁至显存卷，
+# 减少 .wx_ramdisk / 内存盘对真实物理内存的预占；本守护仍负责 TTL/高水位清理与悬空自愈。
+SOCIAL_VRAM_ROOT = os.environ.get("WB_VRAM_TIER_SOCIAL_ROOT") or os.path.join(
+    os.environ.get("WB_VRAM_MNT") or "/Volumes/RAMCacheVRAM", "_social")
 # 右调：ram:// 挂载即预占全部物理内存（实测 128MiB 卷挂载即消耗 ~135MiB），
 # 因此按实际占用 + 余量计算目标容量，避免 192MiB 卷只用 5MiB 也占满 192MiB。
 SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "1"))
@@ -712,7 +716,7 @@ def _discover_managed_links(r):
                     link = os.readlink(p)
                 except OSError:
                     continue
-                if MOUNT_NAME not in link:
+                if MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link:
                     continue
                 rel = _rel_of_path(r, p)
                 if not rel:
@@ -824,8 +828,26 @@ def heal_dangling_links(r):
             if _restore_link_to_physical(r, rel, src, back, ram):
                 fixed += 1
             continue
-        if MOUNT_NAME not in link:
+        if MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link:
             continue  # 非本程序托管软链，绝不接管
+        if SOCIAL_VRAM_ROOT in link and rel in planned:
+            # 显存分层链：显存卷随时可能重建/卸载，悬空即回退物理 backing（0 悬空不变量）
+            target = os.path.normpath(os.path.join(os.path.dirname(src), link))
+            if os.path.isdir(target):
+                continue
+            dest = back
+            if not os.path.isdir(dest):
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except OSError:
+                    continue
+            try:
+                os.unlink(src)
+                os.symlink(os.path.relpath(dest, os.path.dirname(src)), src)
+                fixed += 1
+            except OSError:
+                pass
+            continue
         dest = ram if (on and os.path.isdir(ram)) else back
         if not os.path.isdir(dest):
             if on:
@@ -1298,8 +1320,19 @@ def _cross_borrow_linked(src):
         return False
 
 
+def _is_social_vram_link(src, rel):
+    """是否为显存分层托管的软链（指向 /Volumes/RAMCacheVRAM/_social/<rkey>/<rel>）。"""
+    try:
+        if not os.path.islink(src):
+            return False
+        link = os.readlink(src).replace("\\", "/")
+        return link.startswith(SOCIAL_VRAM_ROOT + "/") and link.endswith("/" + rel)
+    except OSError:
+        return False
+
+
 def is_linked(src, rel):
-    """是否为指向本方案内存盘目标的托管软链：相对规范写法与绝对路径写法均认可。
+    """是否为指向本方案内存盘/显存目标的托管软链：相对规范写法与绝对路径写法均认可。
 
     历史/在线恢复路径可能写入绝对 .wx_ramdisk 软链；仅按字符串比较相对目标会把
     已挂载目标误判为未链接（状态 linked=0、回写/清理/回滚全部跳过）。
@@ -1307,7 +1340,7 @@ def is_linked(src, rel):
     """
     if not os.path.islink(src):
         return False
-    if _cross_borrow_linked(src):
+    if _cross_borrow_linked(src) or _is_social_vram_link(src, rel):
         return True
     base = os.path.dirname(src)
     want = os.path.normpath(os.path.join(base, rel_symlink(rel)))
@@ -1416,6 +1449,12 @@ def backing_of(r, rel):
 
 
 def ram_of(r, rel):
+    src = os.path.join(r["data_root"], rel)
+    if _is_social_vram_link(src, rel):
+        try:
+            return os.path.normpath(os.path.join(os.path.dirname(src), os.readlink(src)))
+        except OSError:
+            pass
     if rel.startswith(APP_PREFIX):
         return os.path.join(r["mount"], "appdata", rel[len(APP_PREFIX):])
     return os.path.join(r["mount"], rel)
