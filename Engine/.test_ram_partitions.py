@@ -2149,6 +2149,73 @@ class PartitionTests(unittest.TestCase):
             self.m.reconcile = orig_reconcile
             self.m.is_mounted = orig_ism
 
+    def test_p106_micro_move_cooldown_prevents_ping_pong(self):
+        """P106：同一分片迁移后冷却期内不得被高/低水位反复搬迁（杜绝 ping-pong IO）。"""
+        bak = self._micro_env(block=1)
+        orig_cool = self.m.MICRO_MOVE_COOLDOWN_SEC
+        orig_free = self.m.free_mib
+        orig_ism = self.m.is_mounted
+        orig_items = self.m._pool_items_on_block
+        orig_move = self.m._move_pool_item
+        self.m.MICRO_MOVE_COOLDOWN_SEC = 600.0
+        self.m.is_mounted = lambda mp: bool(mp and os.path.isdir(mp))
+        try:
+            idx = self.m.load_index()
+            mb = idx["volumes"].setdefault("mb01", {})
+            mb.update({"status": "active", "kind": "micro", "size_mib": 1,
+                       "mount": os.path.join(self.tmp, "cool_mb01")})
+            os.makedirs(mb["mount"], exist_ok=True)
+            mb_real = os.path.realpath(mb["mount"])
+            self.m.free_mib = lambda mnt: (0.05 if os.path.realpath(mnt or "") == mb_real
+                                           else orig_free(mnt))
+            now = time.time()
+            item = {"type": "shard", "tkey": "hot", "rel": "a.json", "size": 0.38,
+                    "age": 3600, "moved_at": now, "vol_key": "mb01", "shard_idx": 0,
+                    "real": os.path.join(mb["mount"], "a.json"),
+                    "link": os.path.join(self.tmp, "view", "a.json"), "is_dir": False}
+            moved = []
+            self.m._pool_items_on_block = lambda i, k: [item] if k == "mb01" else []
+            self.m._move_pool_item = lambda i, it, d, c: moved.append(d)
+            bal = self.m.micro_balance(idx, idle_sec=120)
+            self.assertEqual(bal["moved"], [], bal)
+            self.assertEqual(moved, [], "冷却期内不得再次迁出")
+            # 冷却过期后（跨重启由 shard.moved_at 判断）允许迁出
+            item["moved_at"] = now - 1200
+            self.m._LAST_MOVE_TS.clear()
+            bal2 = self.m.micro_balance(idx, idle_sec=120)
+            self.assertTrue(bal2["moved"], bal2)
+            self.assertTrue(moved, "冷却过期后应恢复迁出")
+        finally:
+            self.m.MICRO_MOVE_COOLDOWN_SEC = orig_cool
+            self.m.free_mib = orig_free
+            self.m.is_mounted = orig_ism
+            self.m._pool_items_on_block = orig_items
+            self.m._move_pool_item = orig_move
+            self._restore_env(bak)
+
+    def test_p107_pool_move_cooldown_prevents_ping_pong(self):
+        """P107：池化搬迁后冷却期内不得反复搬动同一目标（杜绝每日上万次无效小搬运）。"""
+        self._make_vol("dev", 64)
+        self._make_vol("system", 128)
+        t1 = self._backing_target("dev_c1", "A" * 20)
+        self.assertTrue(self.m.switch_app_volume("Dev", [t1])["ok"])
+        self._set_idle(os.path.join(self.m.mount_path("dev"), "dev_c1"))
+        orig_free = self.m.free_mib
+        self.m.free_mib = lambda mnt: (4.0 if self.m.mount_path("dev") == mnt else orig_free(mnt))
+        try:
+            r1 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+            self.assertEqual(len(r1["moved"]), 1, r1)
+            r2 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+            self.assertEqual(r2["moved"], [], "冷却期内不得再次迁出")
+            idx = self.m.load_index()
+            idx["targets"]["dev_c1"]["last_move_ts"] = time.time() - 1200
+            self.m._POOL_LAST_MOVE_TS.clear()
+            self.m.save_index(idx)
+            r3 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
+            self.assertEqual(len(r3["moved"]), 1, r3)
+        finally:
+            self.m.free_mib = orig_free
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

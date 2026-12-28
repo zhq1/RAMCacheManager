@@ -1,10 +1,13 @@
 #!/bin/bash
-# RAMCacheManager 统一安装入口（唯一安装脚本）：
-#   1) 构建主 App  2) 主 LaunchAgent + 托管守护清单  3) 显存卷 root 守护（仅此步需管理员授权一次）
-#   4) Chrome 扩展智能识别并安装（本机定制版 / 标准版）  5) 配置自检  6) 启动主 App
-# 用法：
-#   bash Scripts/安装.command              # 完整安装/更新
-#   bash Scripts/安装.command vram-daemon  # 仅安装/更新显存卷 root 守护（App 设置页按钮调用）
+# RAMCacheManager 统一安装入口（唯一安装脚本，包含全部安装步骤，不接受子命令/参数）：
+#   1) 构建主 App
+#   2) 主 App 安装到规范路径 + 主 LaunchAgent + 自动更新 LaunchAgent（8 个子守护由主程序统一托管）
+#   3) 显存卷 root 守护（仅此步需管理员授权一次；无 GPU 自动跳过）
+#   4) Chrome 扩展智能识别并安装（本机定制版 / 标准版）
+#   5) 配置自检
+#   6) 启动主 App（单实例）
+# 用法：双击运行，或 `bash Scripts/安装.command`（无需任何参数；全部步骤默认执行）。
+# 内部模式：WB_INSTALL_VRAM_ONLY=1 由 App 设置页「安装/更新显存卷守护」按钮以 root 调用，仅做第 3 步。
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
@@ -21,16 +24,22 @@ resolve_python() {
     echo "${WB_RAM_PYTHON}"; return 0
   fi
   for _p in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
-            /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
-            "$(command -v python3 2>/dev/null || true)"; do
-    [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] || continue
+            /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+    [ -n "$_p" ] && [ -x "$_p" ] || continue
     "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1 \
       && { echo "$_p"; return 0; }
   done
+  # 系统 /usr/bin/python3 仅在已装 Command Line Tools 时可用（否则是弹安装提示的占位）
   if [ -x /usr/bin/python3 ] && { [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] \
        || /usr/bin/xcode-select -p >/dev/null 2>&1; } \
      && /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
     echo /usr/bin/python3; return 0
+  fi
+  # PATH 里的 python3 放最后（可能是 WorkBuddy 等工具自带解释器，不适合写入 root LaunchDaemon）
+  _p="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] \
+     && "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo "$_p"; return 0
   fi
   command -v python3 2>/dev/null || echo /usr/bin/python3
 }
@@ -56,6 +65,11 @@ install_vram_daemon() {
   trap 'rm -f "$tmp"' RETURN
   sed -e "s|__REPO__|$REPO|g" -e "s|__RAM_HOME__|$RAM_HOME|g" -e "s|__PY__|$PY|g" "$src" > "$tmp"
   plutil -lint "$tmp" >/dev/null || return 1
+  # 已安装且内容完全一致、服务已加载：无需再次授权（幂等）
+  if [ -f "$dst" ] && /usr/bin/cmp -s "$tmp" "$dst" && /bin/launchctl print "system/$dst_name" >/dev/null 2>&1; then
+    echo "显存卷守护已是最新（$dst），无需重新授权。"
+    return 0
+  fi
   if [ "${WB_INSTALL_ALREADY_ROOT:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
     /bin/cp "$tmp" "$dst"
     /usr/sbin/chown root:wheel "$dst"
@@ -80,7 +94,8 @@ APPLESCRIPT
   return 0
 }
 
-if [ "${1:-}" = "vram-daemon" ]; then
+# 内部模式：App 设置页显存守护按钮以 root 单步调用（非用户命令行子命令，不接受位置参数）
+if [ "${WB_INSTALL_VRAM_ONLY:-0}" = "1" ]; then
   install_vram_daemon
   exit $?
 fi
@@ -108,7 +123,7 @@ install_chrome_extension() {
   variant_dir="$RAM_HOME/chrome_ext/$variant/RAMcache状态扩展"
   mkdir -p "$variant_dir"
   /bin/cp "$src"/manifest.json "$src"/popup.html "$src"/popup.js "$src"/service_worker.js "$src"/content.js "$variant_dir"/ || return 1
-  /usr/bin/python3 -I -B - "$variant_dir/manifest.json" "$variant_label" "$interceptor" <<'PY'
+  "$PY" -I -B - "$variant_dir/manifest.json" "$variant_label" "$interceptor" <<'PY'
 import json, sys
 p, label, inter = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
@@ -121,7 +136,7 @@ d["description"] = "在标签栏最右侧工具栏图标显示内存盘已用/�
 json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY
   # 同步已加载的本机扩展路径（Chrome Preferences/Secure Preferences 中登记过的旧路径），避免旧版残留
-  loaded="$(/usr/bin/python3 -I -B - "$src" <<'PY'
+  loaded="$("$PY" -I -B - "$src" <<'PY'
 import json, os, re, shutil, sys
 src = sys.argv[1]
 names = ("manifest.json", "popup.html", "popup.js", "service_worker.js", "content.js")
@@ -153,7 +168,7 @@ for p in seen:
 print("\n".join(seen))
 PY
 )"
-  /usr/bin/python3 -I -B - "$RAM_HOME/chrome_ext_variant.json" "$variant" "$variant_label" "$variant_dir" "$interceptor" "$loaded" <<'PY'
+  "$PY" -I -B - "$RAM_HOME/chrome_ext_variant.json" "$variant" "$variant_label" "$variant_dir" "$interceptor" "$loaded" <<'PY'
 import json, sys, time
 p, variant, label, d, inter, loaded = sys.argv[1:7]
 json.dump({"variant": variant, "label": label, "install_dir": d,
@@ -187,9 +202,7 @@ bash "$REPO/Scripts/内存盘.command" ui install || { echo "错误：主 App �
 echo "  local.wb.ram-monitor.plist（指向 ${INST}；崩溃自动拉起，手动正常退出不重启）"
 
 echo "== 3/6 显存卷 root 守护（仅此步需一次管理员授权；无 GPU 自动跳过） =="
-if [ "${WB_INSTALL_SKIP_VRAM:-0}" = "1" ]; then
-  echo "  已按 WB_INSTALL_SKIP_VRAM=1 跳过（保留现有显存卷守护）"
-elif install_vram_daemon; then
+if install_vram_daemon; then
   echo "  显存卷守护步骤完成；App 内开关/调容量不再弹密码"
 else
   echo "  警告：显存卷守护未安装（取消授权或安装失败）；其余功能不受影响，可稍后重跑本脚本补装" >&2

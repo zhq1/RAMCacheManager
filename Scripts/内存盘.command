@@ -14,16 +14,22 @@ resolve_python() {
     echo "${WB_RAM_PYTHON}"; return 0
   fi
   for _p in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
-            /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
-            "$(command -v python3 2>/dev/null || true)"; do
-    [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] || continue
+            /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+    [ -n "$_p" ] && [ -x "$_p" ] || continue
     "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1 \
       && { echo "$_p"; return 0; }
   done
+  # 系统 /usr/bin/python3 仅在已装 Command Line Tools 时可用（否则是弹安装提示的占位）
   if [ -x /usr/bin/python3 ] && { [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] \
        || /usr/bin/xcode-select -p >/dev/null 2>&1; } \
      && /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
     echo /usr/bin/python3; return 0
+  fi
+  # PATH 里的 python3 放最后（可能是 WorkBuddy 等工具自带解释器，不适合写入 root LaunchDaemon）
+  _p="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] \
+     && "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo "$_p"; return 0
   fi
   command -v python3 2>/dev/null || echo /usr/bin/python3
 }

@@ -289,7 +289,7 @@ final class VramVolumeModel: ObservableObject {
         func shQuote(_ v: String) -> String { "'" + v.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let apple = "on run argv\n"
             + "set p to item 1 of argv\n"
-            + "do shell script \"/usr/bin/env WB_INSTALL_ALREADY_ROOT=1 WB_RAM_HOME=\(shQuote(Self.stateDir)) /bin/bash \" & quoted form of p & \" vram-daemon\" with administrator privileges\n"
+            + "do shell script \"/usr/bin/env WB_INSTALL_ALREADY_ROOT=1 WB_INSTALL_VRAM_ONLY=1 WB_RAM_HOME=\(shQuote(Self.stateDir)) /bin/bash \" & quoted form of p with administrator privileges\n"
             + "end run"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let p = Process()

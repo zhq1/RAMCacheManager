@@ -2664,6 +2664,10 @@ let cPink = Color(red: 1.00, green: 0.52, blue: 0.78)
 // 统一箭头语义：真实磁盘读=绿↑ / 写=紫↓；内存盘读=淡蓝↑ / 写=橙↓
 let cOrange = Color(red: 1.00, green: 0.62, blue: 0.26)
 let cLightBlue = Color(red: 0.62, green: 0.90, blue: 1.00)
+// 显存统一配色（取自显存「活跃已用」#8fdfff）：显存盘读写、显存卷卡片、显存优先放置层全部统一为此色，
+// 不再混用紫/橙/绿/蓝；仅容量告警（≥70% 琥珀、≥85%/错误 红）保留告警语义色。
+let cVram = Color(red: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0)
+let cVramNS = NSColor(srgbRed: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0, alpha: 1)
 
 /// 全系统统一容量格式：B / KiB / MiB / GiB / TiB，达到 1024 自动升级，不再固定 MiB
 func fmtMiB(_ mib: Double) -> String {
@@ -3091,7 +3095,7 @@ func tierSymbol(_ tier: String) -> String {
 
 func tierTintColor(_ tier: String) -> Color {
     switch tier {
-    case "vram": return cPurple
+    case "vram": return cVram
     case "ram": return cBlue
     default: return cSub
     }
@@ -3527,7 +3531,7 @@ struct WidgetView: View {
                                    tint: cGreen, progress: physRatio, warn: physRatio > 0.85, id: "heroTilePhys")
                         MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存卷",
                                    value: vramValue, detail: vramDetail,
-                                   tint: cPurple, progress: vramRatio, id: "heroTileVram")
+                                   tint: cVram, progress: vramRatio, id: "heroTileVram")
                     }
                 }
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
@@ -3605,18 +3609,18 @@ struct WidgetView: View {
                     label: "显存盘",
                     read: vramMounted ? vramTotalR : vramStateText,
                     readSub: "实时 " + VramVolumeModel.rate(vv.readBps),
-                    readTint: cPurple,
-                    readHint: "从显存盘读取（↑ 紫）：大字为显存卷 NFS 今日累计读取量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时读取速度（次要）；最末均读 = 今日累计 ÷ 今日已过秒数（平均 IO）；数据来自显存优先放置层自动发现/手动纳入的源目录（卷内 _tier/auto_* 软链）；未开启/未挂载时显示状态而非伪造数值。",
+                    readTint: cVram,
+                    readHint: "从显存盘读取（↑ 青蓝 #8fdfff，显存统一配色）：大字为显存卷 NFS 今日累计读取量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时读取速度（次要）；最末均读 = 今日累计 ÷ 今日已过秒数（平均 IO）；数据来自显存优先放置层自动发现/手动纳入的源目录（卷内 _tier/auto_* 软链）；未开启/未挂载时显示状态而非伪造数值。",
                     write: vramMounted ? vramTotalW : vramStateText,
                     writeSub: "实时 " + VramVolumeModel.rate(vv.writeBps),
-                    writeTint: cPurple,
-                    writeHint: "往显存盘写入（↓ 紫）：大字为显存卷 NFS 今日累计写入量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时写入速度（次要）；最末均写 = 今日累计 ÷ 今日已过秒数（平均 IO）；显存卷仅承载可重建冷缓存，易失不持久化。",
+                    writeTint: cVram,
+                    writeHint: "往显存盘写入（↓ 青蓝 #8fdfff，显存统一配色）：大字为显存卷 NFS 今日累计写入量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时写入速度（次要）；最末均写 = 今日累计 ÷ 今日已过秒数（平均 IO）；显存卷仅承载可重建冷缓存，易失不持久化。",
                     icon: "sparkles.rectangle.stack.fill",
                     readRate: vramMounted ? VramVolumeModel.rate(vv.readBps) : "--",
                     writeRate: vramMounted ? VramVolumeModel.rate(vv.writeBps) : "--",
                     readAvg: vramMounted ? vramAvgR : "未挂载",
                     writeAvg: vramMounted ? vramAvgW : "未挂载",
-                    labelTint: cPurple)
+                    labelTint: cVram)
                 let vramSrcPaths = vv.tierEntries.filter { $0.tier == "vram" }.prefix(3).map { $0.path }
                 Text("显存盘数据来源：" + (vramSrcPaths.isEmpty
                     ? "暂无放置到显存卷的目录（放置层自动发现/手动纳入后软链到卷内 _tier/auto_*）"
@@ -3691,7 +3695,7 @@ struct WidgetView: View {
                                     .lineLimit(1)
                                 Text(vramVol.mounted ? "显存 ↑\(fmtRate(vr)) ↓\(fmtRate(vw))" : "显存 未开启")
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(cLightBlue)
+                                    .foregroundColor(cVram)
                                     .lineLimit(1)
                             }
                             .padding(.vertical, 3)
@@ -3707,7 +3711,7 @@ struct WidgetView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveContext")
                         Text("显存卷实时：读 \(fmtRate(vramR)) · 写 \(fmtRate(vramW)) · 配额 \(isVram || vramVol.quotaMiB > 0 ? "\(vramVol.quotaMiB) MiB" : "—") · 已分配 \(String(format: "%.1f", vramVol.allocatedMiB)) MiB · 系统 GPU 活跃已用 \(String(format: "%.1f", vramVol.gpuInUseMiB)) MiB（含全部进程，非显存卷占用）（\(vramVol.stateSummary)）")
-                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cLightBlue)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cVram)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("procLiveVramSummary")
                     }
@@ -3715,7 +3719,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("读写四类口径分开统计：大字为今日读写量（累计，首要），其下小字为实时速度（自适应 B/s·KB/s·MB/s/GB/s，次要），最末为内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数，平均 IO）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务当日累计/实时读写（数据来自显存优先放置层自动发现·手动纳入的源目录软链到卷内 _tier/auto_*；易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写均为紫色。")
+        .help("读写四类口径分开统计：大字为今日读写量（累计，首要），其下小字为实时速度（自适应 B/s·KB/s·MB/s/GB/s，次要），最末为内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数，平均 IO）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务当日累计/实时读写（数据来自显存优先放置层自动发现·手动纳入的源目录软链到卷内 _tier/auto_*；易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff（与显存卷卡片、显存优先放置层一致）。")
     }
 
     private func volumesCard(_ m: Metrics) -> some View {
@@ -3740,7 +3744,7 @@ struct WidgetView: View {
                     ForEach(vols) { vol in VolumeBar(v: vol) }
                 }
                 if v.enabled && !v.mounted {
-                    StatusChip(icon: "hourglass", label: "显存卷", value: "等待守护挂载…", tint: cPurple)
+                    StatusChip(icon: "hourglass", label: "显存卷", value: "等待守护挂载…", tint: cVram)
                 }
             }
         }
@@ -3859,7 +3863,7 @@ struct WidgetView: View {
                                detail: v.tierActive
                                     ? String(format: "显存 %.1f / 上限 %.0f MiB · 满按 LRU 回退\n学习：冷 %d · 热 %d · 实时 %d", v.tierVramMiB, v.tierCapMiB, v.tierLearnCold, v.tierLearnHot, v.tierLearnRealtime)
                                     : "\(v.tierReason.isEmpty ? "显存卷未开启" : v.tierReason)；全部按默认内存盘规则",
-                               tint: cPurple, warn: v.tierActive, id: "schedTileTier")
+                               tint: cVram, warn: v.tierActive, id: "schedTileTier")
                     MetricTile(icon: "square.stack.3d.up.fill", title: "程序卷状态",
                                value: "\(p.volumes.filter { $0.mounted }.count)/\(p.volumes.count) 卷挂载",
                                detail: "\(p.logical.count) 程序 · \(p.identityCount) 身份\n运行中 \(p.apps.filter { $0.running }.count) · 有数据 \(p.apps.filter { $0.usedMiB > 0 }.count)",
@@ -3869,7 +3873,7 @@ struct WidgetView: View {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 5),
                                         GridItem(.flexible(), spacing: 5)], spacing: 4) {
                         StatusChip(icon: "memorychip.fill", label: "显存余量",
-                                   value: v.tierVramSummary, tint: cPurple, id: "schedChipVram")
+                                   value: v.tierVramSummary, tint: cVram, id: "schedChipVram")
                         StatusChip(icon: "externaldrive.fill", label: "内存盘预算",
                                    value: v.tierRamBudgetSummary,
                                    tint: v.tierRamPressure ? cAmber : cBlue, id: "schedChipRamBudget")

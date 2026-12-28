@@ -2459,7 +2459,7 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
         ad = read(APPDELEGATE)
         core = read(SRC)
         for token in ("cCard", "cCardStroke", "cText", "cSub",
-                      "cBlue", "cGreen", "cAmber", "cPurple", "cPink", "cRed"):
+                      "cBlue", "cGreen", "cAmber", "cPurple", "cPink", "cRed", "cVram"):
             self.assertIn(token, cv, token)
         for token in ("cBgTop", "cBgBottom", "cCard", "cCardStroke", "cRow", "cBlue"):
             self.assertIn(token, core, token)
@@ -5513,7 +5513,7 @@ class TestVramAcceleration(RamUiTestBase):
         # 设置页卡片：独立开关 + 显存优先（依赖可用/已开启）+ 设备/用量/状态 + 自检/清空按钮
         card = cv.split("struct VramSettingsCard: View")[1].split("// MARK: - 设置页")[0]
         for needle in ('CacheCard(title: "显存加速（预研）", subtitle: vram.available ? "Metal · 独立开关" : "不可用"',
-                       "icon: \"cpu\", tint: cPurple",
+                       "icon: \"cpu\", tint: cVram",
                        "AccentToggle(label: \"启用显存加速\"",
                        "set: { on in _ = vram.setEnabled(on) }",
                        "disabled: !vram.available)",
@@ -6991,8 +6991,11 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
                        'let vr = logicR > 0 ? vramR * row.readRate / logicR : 0',
                        'let vw = logicW > 0 ? vramW * row.writeRate / logicW : 0'):
             self.assertIn(needle, core, needle)
-        # 统一安装脚本：唯一安装入口、显存守护合并、无 GPU 跳过、扩展双变体智能识别、旧备份清理
-        self.assertIn('if [ "${1:-}" = "vram-daemon" ]; then', inst)
+        # 统一安装脚本：唯一安装入口、全部步骤默认执行、不接受子命令参数、显存守护内部模式合并、无 GPU 跳过、扩展双变体智能识别、旧备份清理
+        self.assertNotIn('"vram-daemon"', inst, "安装脚本不得再暴露单独命令行子命令 vram-daemon")
+        self.assertNotIn('${1:-}', inst, "安装脚本不得再按命令行参数分派（全部步骤默认执行）")
+        self.assertNotIn("WB_INSTALL_SKIP_VRAM", inst, "安装脚本不得再提供跳过显存守护的环境变量开关（全部步骤默认执行）")
+        self.assertIn('if [ "${WB_INSTALL_VRAM_ONLY:-0}" = "1" ]; then', inst)
         self.assertIn('未检测到可用 GPU：跳过显存卷守护安装', inst)
         self.assertIn("--probe", inst)
         self.assertIn("detect_identity_interceptor", inst)
@@ -7002,12 +7005,14 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn("chrome_ext_variant.json", inst)
         self.assertIn("rm -f \"$HOME\"/Library/LaunchAgents/local.wb.*.plist.wb-superseded", inst)
         self.assertIn("install_chrome_extension", inst)
+        self.assertIn('"$PY" -I -B -', inst, "安装脚本内 Python 统一走动态解析的 $PY，禁止硬编码 /usr/bin/python3")
         self.assertFalse(os.path.exists(os.path.join(ROOT, "Scripts", "安装显存卷.command")),
                          "显存安装脚本已合并到 安装.command，不得残留独立脚本")
-        # App 安装按钮改调统一脚本 vram-daemon，并传 WB_RAM_HOME 避免 root HOME 漂移
+        # App 设置页按钮以内部模式调用统一脚本（不暴露命令行子命令），并传 WB_RAM_HOME 避免 root HOME 漂移
         self.assertIn('repo + "/Scripts/安装.command"', vol)
         self.assertIn("WB_RAM_HOME=", vol)
-        self.assertIn("vram-daemon", vol)
+        self.assertIn("WB_INSTALL_VRAM_ONLY=1", vol)
+        self.assertNotIn(" vram-daemon", vol)
         self.assertIn("未检测到可用 GPU", vol)
         # 无 GPU 守护回退：不启动服务、不挂载、不占主机内存
         self.assertIn("未检测到支持 OpenCL 的可用 GPU：显存卷不可用（按默认内存盘规则运行）", daemon)
@@ -7073,6 +7078,99 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         tier = read(os.path.join(ROOT, "Engine", ".ram_vram_tier.py"))
         for needle in ("CACHE_DENY_NAMES", "WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB", "seen_roots"):
             self.assertIn(needle, tier, needle)
+
+    def test_u184_vram_unified_color_screenshot_8fdfff(self):
+        """U184：显存相关配色统一为 #8fdfff（显存活跃已用截图色 cVram/cVramNS）——显存盘读写、显存卷卡片、显存优先放置层全部逐项核对。"""
+        core = read(SRC)
+        cv = read(CONTENTVIEW)
+        self.assertIn("let cVram = Color(red: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0)", core)
+        self.assertIn("let cVramNS = NSColor(srgbRed: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0, alpha: 1)", core)
+        # 读写卡「显存盘」行：读/写/标签全部 cVram，不再用紫色；提示文案与箭头颜色描述同步
+        io = core[core.index("private func ioCard"):core.index("private func volumesCard")]
+        blk = io[io.index('label: "显存盘"'):io.index('label: "内存盘⇄盘"')]
+        for needle in ("readTint: cVram", "writeTint: cVram", "labelTint: cVram", "从显存盘读取（↑ 青蓝 #8fdfff", "往显存盘写入（↓ 青蓝 #8fdfff"):
+            self.assertIn(needle, blk, needle)
+        self.assertNotIn("cPurple", blk, "显存盘读写行不得再出现紫色")
+        self.assertNotIn("cLightBlue", blk)
+        self.assertNotIn("cOrange", blk)
+        self.assertIn("显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff", io)
+        for needle in ('case "vram": return cVram',
+                       'value: v.tierVramSummary, tint: cVram, id: "schedChipVram"',
+                       'tint: cVram, progress: vramRatio, id: "heroTileVram"'):
+            self.assertIn(needle, core, needle)
+        # 显存卷数据仪表卡：卡片、磁贴、GPU 构成条、状态胶囊、折叠框、来源图标、占用条全部 cVram
+        card = cv[cv.index("struct VramVolumeMetricsCard: View"):]
+        card = card[:card.index("// MARK:")] if "// MARK:" in card else card
+        for needle in ("icon: \"externaldrive.connected.to.line.below.fill\", tint: cVram",
+                       "tint: cVram, progress: ratio, id: \"vramTileUsage\"",
+                       "tint: cVram, id: \"vramTileRates\"",
+                       "tint: cVram, warn: gpuInRatio > 0.85, id: \"vramTileGpu\"",
+                       "tint: cVram, id: \"vramTileTier\"",
+                       "RoundedRectangle(cornerRadius: 2).fill(cVram)",
+                       "RoundedRectangle(cornerRadius: 2).fill(cVram.opacity(0.55))",
+                       "RoundedRectangle(cornerRadius: 2).fill(cVram.opacity(0.25))",
+                       "tint: cVram, id: \"vramChipGpuIn\"",
+                       "tint: cVram, id: \"vramChipGpuReclaim\"",
+                       "tint: cVram, id: \"vramChipGpuFree\"",
+                       "tint: cVram, id: \"vramChipVramRoom\"",
+                       "tint: cVram, id: \"vramChipLearn\"",
+                       "tint: cVram, id: \"vramChipDiscover\"",
+                       "tierTintColor(e.tier), id: \"vramVolTierRow\"",
+                       "Capsule().fill(ratio >= 0.85 ? cRed : (ratio >= 0.70 ? cAmber : cVram))"):
+            self.assertIn(needle, card, needle)
+        # 显存设置卡与显存加速卡/仪表卡：cVram（仅告警/错误/真实硬盘行保留语义色）
+        for region_start, region_end in (("struct VramSettingsCard: View", "// MARK: - 状态页"),
+                                         ("struct VramMetricsCard: View", "// MARK: - 显存卷")):
+            seg = cv[cv.index(region_start):]
+            if region_end in seg:
+                seg = seg[:seg.index(region_end)]
+            self.assertIn("cVram", seg, region_start)
+            for bad in ("cPurple", "cOrange", "cLightBlue"):
+                self.assertNotIn(bad, seg, (region_start, bad))
+        for needle in ("SectionCard(title: \"显存加速（预研）\"",
+                       "icon: \"cpu\", tint: cVram",
+                       "color: cVramNS",
+                       "CacheCard(title: \"显存卷（VRAM NFS · 易失缓存）\"",
+                       "tint: cVram"):
+            self.assertIn(needle, cv, needle)
+        # 显存四张卡片（显存加速设置/仪表、显存卷设置/仪表）内不得再硬编码紫色/蓝色 NSColor 或残留旧色
+        for region_start, region_end in (("struct VramSettingsCard: View", "// MARK: - 状态页"),
+                                         ("struct VramMetricsCard: View", "// MARK: - 显存卷"),
+                                         ("struct VramVolumeSettingsCard: View", "// MARK: - 状态页 · 显存卷数据仪表"),
+                                         ("struct VramVolumeMetricsCard: View", "// MARK: - ")):
+            seg = cv[cv.index(region_start):]
+            if region_end in seg:
+                seg = seg[:seg.index(region_end)]
+            for bad in ("NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1)",
+                        "NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1)"):
+                self.assertNotIn(bad, seg, (region_start, bad))
+
+    def test_u185_vram_volume_read_write_amount_first_across_all_cards(self):
+        """U185：显存盘读写量首要、实时速率次之、均速最末（读写卡/显存卷仪表卡/显存卷设置卡逐实例）。"""
+        core = read(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"))
+        cv = read(os.path.join(ROOT, "Sources", "Views", "ContentView.swift"))
+        # 实例 1：读写卡「显存盘」行（ioCard）
+        for needle in ('size: 18.5, weight: .heavy', 'Text(rate.isEmpty ? "—" : "实时 " + rate)',
+                       '显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff'):
+            self.assertIn(needle, core, needle)
+        # 实例 2：显存卷数据仪表卡 vramTileRates
+        seg = cv[cv.index("struct VramVolumeMetricsCard: View"):]
+        if "// MARK: - " in seg[20:]:
+            seg = seg[:20 + seg[20:].index("// MARK: - ")]
+        for needle in ('private var vramVolumeReadWriteText: String',
+                       'return "↑ \\(VramAccelerator.byteText(Int(r))) · ↓ \\(VramAccelerator.byteText(Int(w)))"',
+                       'title: "显存卷读写量（今日）"',
+                       'value: vramVolumeReadWriteText',
+                       'detail: ratesDetail',
+                       'let live = "实时 ↑',
+                       '今日均速 ↑'):
+            self.assertIn(needle, seg, needle)
+        self.assertLess(seg.index("private var vramVolumeReadWriteText"), seg.index("private var ratesDetail"))
+        self.assertNotIn('value: "↑ \\(VramVolumeModel.rate(vol.readBps))', seg)
+        # 实例 3：显存卷设置卡 vramVolRates
+        self.assertIn('Text("今日读写量：↑', cv)
+        self.assertIn('（实时速率 读 \\(VramVolumeModel.rate(vol.readBps))', cv)
+        self.assertNotIn('Text("实时速率：读 \\(VramVolumeModel.rate(vol.readBps))', cv)
 
 
 if __name__ == "__main__":

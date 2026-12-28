@@ -365,18 +365,18 @@ struct VramSettingsCard: View {
 
     var body: some View {
         CacheCard(title: "显存加速（预研）", subtitle: vram.available ? "Metal · 独立开关" : "不可用",
-                  icon: "cpu", tint: cPurple) {
+                  icon: "cpu", tint: cVram) {
             AccentToggle(label: "启用显存加速", isOn: Binding(
                 get: { vram.enabled },
                 set: { on in _ = vram.setEnabled(on) }
-            ), color: NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1),
+            ), color: cVramNS,
                disabled: !vram.available)
             .accessibilityIdentifier("vramEnable")
             .help("独立开关：默认开启（Metal 不可用时自动跳过且不清除偏好）；仅用 Metal 缓冲保存本程序可再生热索引（链接清单/项目分区/读写仪表/智能目录），并支持 helper 短暂不可用时的显存读回兜底；关闭即释放；不承载日志/图片/浏览器缓存目录")
             AccentToggle(label: "显存优先", isOn: Binding(
                 get: { vram.prefer },
                 set: { on in _ = vram.setPrefer(on) }
-            ), color: NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1),
+            ), color: cVramNS,
                disabled: !vram.enabled || !vram.available)
             .accessibilityIdentifier("vramPrefer")
             .help("需先启用显存加速：把按需上限从 4 MiB 提升到工作集 25%（最高 512 MiB），允许更大单条热数据；切换会清空旧显存缓存")
@@ -411,7 +411,7 @@ struct VramSettingsCard: View {
             }
             HStack(spacing: 10) {
                 Button("写入/读回自检") { _ = vram.runSelfTest() }
-                    .buttonStyle(.bordered).tint(cPurple)
+                    .buttonStyle(.bordered).tint(cVram)
                     .disabled(!vram.enabled)
                     .accessibilityIdentifier("vramSelfTest")
                     .help("用 Metal 命令队列执行一次 256 KiB 缓冲拷贝并在显存热缓存写入/读回校验，结果写入下方消息")
@@ -450,7 +450,7 @@ struct VramSettingsCard: View {
                         }
                     }
                 }
-                .buttonStyle(.bordered).tint(cPurple)
+                .buttonStyle(.bordered).tint(cVram)
                 .disabled(!vram.enabled || cache.vramLogBusy)
                 .accessibilityIdentifier("vramLogArchive")
                 Button("从显存恢复日志") { model.restoreVramLogs() }
@@ -461,7 +461,7 @@ struct VramSettingsCard: View {
             if cache.vramLogBusy {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(cache.vramLogMessage).font(.caption2).foregroundColor(cPurple)
+                    Text(cache.vramLogMessage).font(.caption2).foregroundColor(cVram)
                 }
                 .accessibilityIdentifier("vramLogProgress")
             } else if !cache.vramLogMessage.isEmpty {
@@ -494,31 +494,31 @@ struct VramMetricsCard: View {
         SectionCard(title: "显存加速（预研）",
                     subtitle: vram.enabled ? (vram.prefer ? "显存优先" : "按需少量")
                                            : (vram.available ? "未开启" : "不可用"),
-                    icon: "cpu", tint: cPurple) {
+                    icon: "cpu", tint: cVram) {
             VStack(alignment: .leading, spacing: 4) {
                 ReadWriteRow(
                     label: "显存热缓存",
                     read: VramAccelerator.byteText(vram.totalBytesRead),
                     readSub: "读 \(vram.totalReads) 次",
-                    readTint: cLightBlue,
+                    readTint: cVram,
                     readHint: "当天从显存热缓存读取并校验的累计字节数（含写入/读回自检；同一天重启保留、跨天归零）；不是真实硬盘读取。",
                     write: VramAccelerator.byteText(vram.totalBytesWritten),
                     writeSub: "写 \(vram.totalWrites) 次",
-                    writeTint: cOrange,
+                    writeTint: cVram,
                     writeHint: "写入显存热缓存的字节数（热数据镜像 + 写入/读回自检）；不是真实硬盘写入。")
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                 ReadWriteRow(
                     label: "真实硬盘",
                     read: VramAccelerator.byteText(vram.realDiskReadBytes),
                     readSub: "读 \(vram.realDiskReadOps) 次",
-                    readTint: cGreen,
+                    readTint: cVram,
                     readHint: "显存热缓存回读真实硬盘的字节数：恒为 0。热数据来自系统内存中已有的镜像对象，不读取 SSD。",
                     write: VramAccelerator.byteText(vram.realDiskWriteBytes),
                     writeSub: "写 \(vram.realDiskWriteOps) 次",
-                    writeTint: cPurple,
+                    writeTint: cVram,
                     writeHint: "显存热缓存写入真实硬盘的字节数：恒为 0。不落盘、不回写 SSD；关闭只释放显存，仅两个开关偏好写系统偏好。")
                 CollapsibleBox(title: "展开口径与诊断明细",
-                               icon: "info.circle.fill", tint: cPurple,
+                               icon: "info.circle.fill", tint: cVram,
                                expanded: $showNotes) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(vram.cacheSummary)
@@ -556,11 +556,11 @@ struct VramVolumeSettingsCard: View {
 
     var body: some View {
         CacheCard(title: "显存卷（VRAM NFS · 易失缓存）", subtitle: vol.stateSummary,
-                  icon: "externaldrive.connected.to.line.below.fill", tint: cPurple) {
+                  icon: "externaldrive.connected.to.line.below.fill", tint: cVram) {
             AccentToggle(label: "启用显存卷", isOn: Binding(
                 get: { vol.enabled },
                 set: { vol.setEnabled($0) }
-            ), color: NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1),
+            ), color: cVramNS,
                disabled: !vol.installed || vol.installing)
             .accessibilityIdentifier("vramVolEnable")
             .help("打开开关即启动显存 NFS 卷并挂载到 /Volumes/RAMCacheVRAM；关闭即卸载并用 clReleaseMemObject 归还显存。开关不弹密码：安装时已授权一次 root 守护。")
@@ -570,7 +570,7 @@ struct VramVolumeSettingsCard: View {
                     .font(.caption2).foregroundColor(cAmber)
                     .fixedSize(horizontal: false, vertical: true)
                 Button(vol.installing ? "正在安装…" : "安装显存卷守护（仅一次管理员授权）") { vol.installDaemon() }
-                    .buttonStyle(.bordered).tint(cPurple)
+                    .buttonStyle(.bordered).tint(cVram)
                     .disabled(vol.installing)
                     .accessibilityIdentifier("vramVolInstall")
                     .help("把 local.wb.ram-vramfs LaunchDaemon 安装到 /Library/LaunchDaemons 并启动；之后无需再输入密码")
@@ -585,7 +585,7 @@ struct VramVolumeSettingsCard: View {
             AccentToggle(label: "自动调节容量（推荐）", isOn: Binding(
                 get: { vol.auto },
                 set: { vol.setAuto($0) }
-            ), color: NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1),
+            ), color: cVramNS,
                disabled: !vol.installed)
             .accessibilityIdentifier("vramVolAuto")
             .help("默认开启：后台按显存卷实际占用峰值学习 p90，持续高占用自动扩大配额、低占用 30 秒后自动缩回，文件系统热更新不卸载；关掉后使用手动档位。")
@@ -607,7 +607,7 @@ struct VramVolumeSettingsCard: View {
                     get: { Double(vol.manualMib) },
                     set: { vol.setManualMib(Int($0.rounded())) }
                 ), in: 64...1024, step: 64)
-                .tint(cPurple)
+                .tint(cVram)
                 .accessibilityIdentifier("vramVolSlider")
                 Text("手动容量：\(vol.manualMib) MiB\(vol.hardLimitMiB > 0 ? "（设备上限 \(vol.hardLimitMiB) MiB，超出自动截断）" : "")")
                     .font(.caption).foregroundColor(cText)
@@ -624,7 +624,7 @@ struct VramVolumeSettingsCard: View {
                     .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramVolUsage")
-                Text("实时速率：读 \(VramVolumeModel.rate(vol.readBps)) · 写 \(VramVolumeModel.rate(vol.writeBps))（累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))）")
+                Text("今日读写量：↑ \(vol.todayHasStats ? VramAccelerator.byteText(Int(vol.todayReadBytes)) : VramAccelerator.byteText(Int(vol.readBytes))) · ↓ \(vol.todayHasStats ? VramAccelerator.byteText(Int(vol.todayWriteBytes)) : VramAccelerator.byteText(Int(vol.writeBytes)))（实时速率 读 \(VramVolumeModel.rate(vol.readBps)) · 写 \(VramVolumeModel.rate(vol.writeBps))；累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))）")
                     .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cText)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("vramVolRates")
@@ -671,12 +671,18 @@ struct VramVolumeMetricsCard: View {
             ? String(format: "有效数据 %.1f MiB · 块占用 %.1f MiB", vol.dataMiB, vol.allocatedMiB)
             : String(format: "块占用 %.1f MiB", vol.allocatedMiB)
     }
-    /// 显存卷今日读写累计 / 均速 / 累计 / 本次计数（4 行以内，避免磁贴 detail 截断）。
+    /// 读写量首要（大字 value）；其后依次为实时速率、均速、累计与本次计数（detail ≤4 行）。
+    private var vramVolumeReadWriteText: String {
+        let r = vol.todayHasStats ? vol.todayReadBytes : vol.readBytes
+        let w = vol.todayHasStats ? vol.todayWriteBytes : vol.writeBytes
+        return "↑ \(VramAccelerator.byteText(Int(r))) · ↓ \(VramAccelerator.byteText(Int(w)))"
+    }
     private var ratesDetail: String {
-        let today = vol.todayHasStats
-            ? "今日 ↑ \(VramAccelerator.byteText(Int(vol.todayReadBytes))) · ↓ \(VramAccelerator.byteText(Int(vol.todayWriteBytes)))\n均速 ↑ \(VramVolumeModel.rate(vol.todayAvgReadBps)) · ↓ \(VramVolumeModel.rate(vol.todayAvgWriteBps))"
+        let live = "实时 ↑ \(VramVolumeModel.rate(vol.readBps)) · ↓ \(VramVolumeModel.rate(vol.writeBps))"
+        let avg = vol.todayHasStats
+            ? "今日均速 ↑ \(VramVolumeModel.rate(vol.todayAvgReadBps)) · ↓ \(VramVolumeModel.rate(vol.todayAvgWriteBps))"
             : "今日累计 读取中…（服务未上报当日统计）"
-        return "\(today)\n累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))\n本次读 \(vol.reads) 次 · 写 \(vol.writes) 次"
+        return "\(live)\n\(avg)\n累计读 \(VramAccelerator.byteText(Int(vol.readBytes))) · 写 \(VramAccelerator.byteText(Int(vol.writeBytes)))\n本次读 \(vol.reads) 次 · 写 \(vol.writes) 次"
     }
 
     private var ratio: Double {
@@ -690,7 +696,7 @@ struct VramVolumeMetricsCard: View {
 
     var body: some View {
         SectionCard(title: "显存卷（VRAM NFS）", subtitle: vol.stateSummary,
-                    icon: "externaldrive.connected.to.line.below.fill", tint: cPurple) {
+                    icon: "externaldrive.connected.to.line.below.fill", tint: cVram) {
             VStack(alignment: .leading, spacing: 6) {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
                                     GridItem(.flexible(), spacing: 6)], spacing: 6) {
@@ -702,11 +708,11 @@ struct VramVolumeMetricsCard: View {
                                detail: vol.enabled
                                     ? String(format: "%@ · 文件 %d 个\n%@", usageDataText, vol.fileCount, vol.stateSummary)
                                     : "打开开关后自动挂载\n按默认内存盘规则运行",
-                               tint: cPurple, progress: ratio, id: "vramTileUsage")
-                    MetricTile(icon: "arrow.up.arrow.down", title: "显存卷读写",
-                               value: "↑ \(VramVolumeModel.rate(vol.readBps)) · ↓ \(VramVolumeModel.rate(vol.writeBps))",
+                               tint: cVram, progress: ratio, id: "vramTileUsage")
+                    MetricTile(icon: "arrow.up.arrow.down", title: "显存卷读写量（今日）",
+                               value: vramVolumeReadWriteText,
                                detail: ratesDetail,
-                               tint: cLightBlue, id: "vramTileRates")
+                               tint: cVram, id: "vramTileRates")
                     MetricTile(icon: "display", title: "GPU 显存 · 系统口径",
                                value: gpuTotal > 0
                                     ? String(format: "活跃 %.0f · 可回收 %.0f MiB", vol.gpuInUseMiB, vol.gpuReclaimMiB)
@@ -714,7 +720,7 @@ struct VramVolumeMetricsCard: View {
                                detail: gpuTotal > 0
                                     ? String(format: "空闲 %.1f · 合计 %.0f MiB\n含全部进程（非显存卷占用）\n显存卷自身 %.1f MiB", vol.gpuFreeMiB, gpuTotal, vol.usedMiB)
                                     : "\(vol.device.isEmpty ? "未探测到 GPU" : vol.device)\n设备标记 \(vol.gpuGlobalMiB) MiB",
-                               tint: cGreen, warn: gpuInRatio > 0.85, id: "vramTileGpu")
+                               tint: cVram, warn: gpuInRatio > 0.85, id: "vramTileGpu")
                     MetricTile(icon: "sparkles.rectangle.stack.fill", title: "显存优先放置层",
                                value: vol.tierActive
                                     ? "显存 \(vol.tierVramCount) · 内存盘 \(vol.tierRamCount) · 物理 \(vol.tierDiskCount)"
@@ -722,14 +728,14 @@ struct VramVolumeMetricsCard: View {
                                detail: vol.tierActive
                                     ? String(format: "显存 %.1f / 上限 %.0f MiB · 满按 LRU 回退\n冷 %d · 热 %d · 实时 %d · 自动发现 %@", vol.tierVramMiB, vol.tierCapMiB, vol.tierLearnCold, vol.tierLearnHot, vol.tierLearnRealtime, tierDiscoverText)
                                     : "\(vol.tierReason.isEmpty ? "显存卷未开启" : vol.tierReason)；全部按默认内存盘规则",
-                               tint: cOrange, id: "vramTileTier")
+                               tint: cVram, id: "vramTileTier")
                 }
 
                 // GPU 显存构成（系统口径）：活跃 / 可回收 / 空闲 三段条 + 图标胶囊
                 Group {
                     HStack(spacing: 4) {
                         Image(systemName: "chart.bar.fill")
-                            .font(.system(size: 11.5, weight: .bold)).foregroundColor(cGreen)
+                            .font(.system(size: 11.5, weight: .bold)).foregroundColor(cVram)
                         Text("GPU 显存构成").font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
                         Spacer(minLength: 4)
                         Text(String(format: "活跃 %.0f + 可回收 %.0f + 空闲 %.0f = %.0f MiB", vol.gpuInUseMiB, vol.gpuReclaimMiB, vol.gpuFreeMiB, gpuTotal))
@@ -738,11 +744,11 @@ struct VramVolumeMetricsCard: View {
                     }
                     GeometryReader { g in
                         HStack(spacing: 1) {
-                            RoundedRectangle(cornerRadius: 2).fill(cAmber)
+                            RoundedRectangle(cornerRadius: 2).fill(cVram)
                                 .frame(width: max(1, g.size.width * CGFloat(gpuInRatio)))
-                            RoundedRectangle(cornerRadius: 2).fill(cLightBlue.opacity(0.8))
+                            RoundedRectangle(cornerRadius: 2).fill(cVram.opacity(0.55))
                                 .frame(width: max(1, g.size.width * CGFloat(gpuReclaimRatio)))
-                            RoundedRectangle(cornerRadius: 2).fill(cGreen.opacity(0.8))
+                            RoundedRectangle(cornerRadius: 2).fill(cVram.opacity(0.25))
                         }
                         .clipShape(Capsule())
                     }
@@ -750,11 +756,11 @@ struct VramVolumeMetricsCard: View {
                     .accessibilityIdentifier("vramVolGpuBar")
                     HStack(spacing: 5) {
                         StatusChip(icon: "flame.fill", label: "活跃已用",
-                                   value: String(format: "%.1f MiB", vol.gpuInUseMiB), tint: cAmber, id: "vramChipGpuIn")
+                                   value: String(format: "%.1f MiB", vol.gpuInUseMiB), tint: cVram, id: "vramChipGpuIn")
                         StatusChip(icon: "arrow.clockwise.circle.fill", label: "可回收",
-                                   value: String(format: "%.1f MiB", vol.gpuReclaimMiB), tint: cLightBlue, id: "vramChipGpuReclaim")
+                                   value: String(format: "%.1f MiB", vol.gpuReclaimMiB), tint: cVram, id: "vramChipGpuReclaim")
                         StatusChip(icon: "checkmark.circle.fill", label: "空闲",
-                                   value: String(format: "%.1f MiB", vol.gpuFreeMiB), tint: cGreen, id: "vramChipGpuFree")
+                                   value: String(format: "%.1f MiB", vol.gpuFreeMiB), tint: cVram, id: "vramChipGpuFree")
                     }
                     Text("口径说明：系统 GPU 显存为全部进程合计（活跃 + 系统可回收纹理缓存 + 空闲），不是显存卷自身占用；显存卷自身占用见下方「显存卷占用」。")
                         .font(.system(size: 11)).foregroundColor(cSub)
@@ -767,21 +773,21 @@ struct VramVolumeMetricsCard: View {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 5),
                                         GridItem(.flexible(), spacing: 5)], spacing: 5) {
                         StatusChip(icon: "memorychip.fill", label: "显存余量",
-                                   value: vol.tierVramSummary, tint: cPurple, id: "vramChipVramRoom")
+                                   value: vol.tierVramSummary, tint: cVram, id: "vramChipVramRoom")
                         StatusChip(icon: "externaldrive.fill", label: "内存盘预算",
                                    value: vol.tierRamBudgetSummary,
-                                   tint: vol.tierRamPressure ? cAmber : cBlue, id: "vramChipRamBudget")
+                                   tint: vol.tierRamPressure ? cAmber : cVram, id: "vramChipRamBudget")
                         StatusChip(icon: "brain.head.profile", label: "读写学习",
-                                   value: vol.tierLearnSummary, tint: cGreen, id: "vramChipLearn")
+                                   value: vol.tierLearnSummary, tint: cVram, id: "vramChipLearn")
                         StatusChip(icon: "magnifyingglass.circle.fill", label: "自动发现",
-                                   value: tierDiscoverText, tint: cLightBlue, id: "vramChipDiscover")
+                                   value: tierDiscoverText, tint: cVram, id: "vramChipDiscover")
                     }
                     // 显存卷数据来源：明确列出哪些源目录被放置层放进显存卷（路径 → 卷内 _tier/auto_* 软链）
                     let vramPlaced = vol.tierEntries.filter { $0.tier == "vram" }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down.doc.fill")
-                                .font(.system(size: 11, weight: .bold)).foregroundColor(cPurple)
+                                .font(.system(size: 11, weight: .bold)).foregroundColor(cVram)
                             Text("数据来源：显存优先放置层（自动发现/手动纳入的源目录 → 软链到卷内 _tier/auto_*，共 \(vramPlaced.count) 项目前在显存）")
                                 .font(.system(size: 11, weight: .semibold)).foregroundColor(cSub)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -807,7 +813,7 @@ struct VramVolumeMetricsCard: View {
                     if !vol.tierEntries.isEmpty || !vol.tierSkipped.isEmpty {
                         let skippedNote = vol.tierSkipped.isEmpty ? "" : " · 未纳入 \(vol.tierSkipped.count) 项"
                         CollapsibleBox(title: "展开 \(vol.tierEntries.count) 项放置明细\(skippedNote)",
-                                       icon: "list.bullet.rectangle.portrait.fill", tint: cPurple,
+                                       icon: "list.bullet.rectangle.portrait.fill", tint: cVram,
                                        expanded: $showTierRows) {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(Array(vol.tierEntries.prefix(6))) { e in
@@ -842,7 +848,7 @@ struct VramVolumeMetricsCard: View {
                 GeometryReader { g in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.10))
-                        Capsule().fill(ratio >= 0.85 ? cRed : (ratio >= 0.70 ? cAmber : cPurple))
+                        Capsule().fill(ratio >= 0.85 ? cRed : (ratio >= 0.70 ? cAmber : cVram))
                             .frame(width: max(2, g.size.width * CGFloat(ratio)))
                     }
                 }
@@ -859,12 +865,12 @@ struct VramVolumeMetricsCard: View {
                         .accessibilityIdentifier("vramVolCounters")
                 }
                 CollapsibleBox(title: "展开 GPU 调用进程（\(vol.gpuClients.count)）与卷内容（\(vol.vramDirs.count) 个目录）明细",
-                               icon: "list.bullet.indent", tint: cPurple,
+                               icon: "list.bullet.indent", tint: cVram,
                                expanded: $showClients) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
                             Image(systemName: "app.connected.to.app.below.fill")
-                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cPurple)
+                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cVram)
                             Text(vol.gpuClientSummary)
                                 .font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -874,18 +880,18 @@ struct VramVolumeMetricsCard: View {
                             ForEach(Array(vol.gpuClients.prefix(6))) { c in
                                 HStack(spacing: 6) {
                                     Image(systemName: "gearshape.2.fill")
-                                        .font(.system(size: 11)).foregroundColor(cPurple.opacity(0.9))
+                                        .font(.system(size: 11)).foregroundColor(cVram.opacity(0.9))
                                     Text(c.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(cText).lineLimit(1)
                                     Text("pid \(c.pid)").font(.system(size: 10.5, design: .monospaced)).foregroundColor(cSub)
                                     Spacer(minLength: 4)
-                                    Text("×\(c.clients) 客户端").font(.system(size: 11, design: .monospaced)).foregroundColor(cPurple)
+                                    Text("×\(c.clients) 客户端").font(.system(size: 11, design: .monospaced)).foregroundColor(cVram)
                                 }
                                 .accessibilityIdentifier("vramVolGpuClientRow")
                             }
                         }
                         HStack(spacing: 4) {
                             Image(systemName: "folder.fill")
-                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cPurple)
+                                .font(.system(size: 11.5, weight: .bold)).foregroundColor(cVram)
                             Text(vol.vramContentSummary)
                                 .font(.system(size: 11.5, weight: .semibold)).foregroundColor(cSub)
                                 .fixedSize(horizontal: false, vertical: true)

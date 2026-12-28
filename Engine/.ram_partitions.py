@@ -1665,6 +1665,35 @@ def _micro_cfg():
             "enabled": enabled}
 
 
+# 微块间再平衡迁移冷却：同一分片刚迁走后短期内不得被高水位/低水位调度再搬回来，
+# 杜绝同一 0.38MiB 文件在 mb02/mb03/mb04 之间每 30s ping-pong 造成无谓 IO。
+MICRO_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_MICRO_MOVE_COOLDOWN_SEC", "600")))
+_LAST_MOVE_TS = {}
+# 全卷池化调度同样需要冷却与最小搬移收益：今日 pool.moved 达 15904 次/天，
+# 大量 0.01~0.09MiB 小目录被反复搬入/搬出，收益为负且制造持续文件系统开销。
+POOL_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_POOL_MOVE_COOLDOWN_SEC", "600")))
+POOL_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0")))
+_POOL_LAST_MOVE_TS = {}
+
+
+def _pool_cooling(item, now):
+    """池化目标是否处于迁移冷却期（索引 last_move_ts 与进程内记录取新）。"""
+    if POOL_MOVE_COOLDOWN_SEC <= 0:
+        return False
+    ts = max(float(item.get("moved_at") or 0.0),
+             _POOL_LAST_MOVE_TS.get(item["key"], 0.0))
+    return ts > 0 and float(now) - ts < POOL_MOVE_COOLDOWN_SEC
+
+
+def _move_cooling(item, now):
+    """分片是否处于再平衡冷却期（索引 moved_at + 进程内记录取新，跨重启仍有效）。"""
+    if MICRO_MOVE_COOLDOWN_SEC <= 0:
+        return False
+    ts = max(float(item.get("moved_at") or 0.0),
+             _LAST_MOVE_TS.get((item.get("tkey"), item.get("rel")), 0.0))
+    return ts > 0 and float(now) - ts < MICRO_MOVE_COOLDOWN_SEC
+
+
 # 共享卷富余空间可作为借调兜底：仅借出超过自身增长护栏的部分，
 # 解决「满的卷没扩容、共享卷大量空闲却借不出去」。
 SHARED_BORROW_KEEP_MIB = float(os.environ.get("WB_RAM_SHARED_BORROW_KEEP_MIB", "24"))
@@ -2105,7 +2134,8 @@ def _pool_items_on_block(idx, key):
                     rel = os.path.relpath(p, vis)
                     out.append({"type": "direct", "tkey": tkey, "rel": rel,
                                 "link": p, "real": p, "vol_key": key,
-                                "size": _entry_size_mib(p), "age": _item_age_sec(p)})
+                                "size": _entry_size_mib(p), "age": _item_age_sec(p),
+                                "moved_at": _LAST_MOVE_TS.get((tkey, rel), 0.0)})
         for i, sh in enumerate(e.get("pool_shards") or []):
             if sh.get("vol_key") != key:
                 continue
@@ -2123,6 +2153,7 @@ def _pool_items_on_block(idx, key):
             out.append({"type": "shard", "tkey": tkey, "rel": sh.get("rel") or os.path.basename(dest),
                         "link": link, "real": dest, "vol_key": key, "shard_idx": i,
                         "size": _entry_size_mib(dest), "age": _item_age_sec(dest),
+                        "moved_at": float(sh.get("moved_at") or 0.0),
                         "is_dir": bool(sh.get("is_dir", os.path.isdir(dest)))})
     return out
 
@@ -2144,6 +2175,8 @@ def _move_pool_item(idx, item, dest_block, cfg):
     old_real = item["real"]
     old_link = item["link"]
     rel = item["rel"]
+    orig_rel = rel
+    now = time.time()
     new_dest = os.path.join(drec["mount"], MICRO_POOL_DIR, item["tkey"], "_store", rel)
     if os.path.lexists(new_dest):
         base_rel = rel
@@ -2157,6 +2190,7 @@ def _move_pool_item(idx, item, dest_block, cfg):
     if item["type"] == "shard":
         sh = e["pool_shards"][item["shard_idx"]]
         sh.update({"dest": new_dest, "vol_key": dest_block, "rel": rel,
+                   "moved_at": now,
                    "size_mib": round(_entry_size_mib(new_dest), 2)})
         _rebase_shard_links(e, old_real, new_dest)
         if old_link and os.path.islink(old_link):
@@ -2174,9 +2208,15 @@ def _move_pool_item(idx, item, dest_block, cfg):
             pass
         e.setdefault("pool_shards", []).append({
             "rel": rel, "link": old_link, "dest": new_dest, "vol_key": dest_block,
+            "moved_at": now,
             "size_mib": round(_entry_size_mib(new_dest), 2),
             "is_dir": bool(item.get("is_dir", os.path.isdir(new_dest))),
         })
+    _LAST_MOVE_TS[(item["tkey"], orig_rel)] = now
+    if len(_LAST_MOVE_TS) > 4096:
+        for k, ts in list(_LAST_MOVE_TS.items()):
+            if now - ts > max(600.0, MICRO_MOVE_COOLDOWN_SEC * 2):
+                _LAST_MOVE_TS.pop(k, None)
     e["size_mib"] = _pool_usage_mib(e)
     return True
 
@@ -2220,6 +2260,7 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
     """微块池智能再平衡：孤立分片回收 + 高水位迁出 + 低水位合并卸载（仅静默分片，RAM→RAM）。"""
     idx = idx if idx is not None else load_index()
     cfg = _micro_cfg()
+    now = time.time()
     moved, released, created, blocked = [], [], [], []
     gc = _gc_orphan_pool_shards(idx)
     blocks = _micro_blocks(idx)
@@ -2241,7 +2282,8 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
         # 余量低于半份 reserve 即需分流，不等到 85% 绝对高水位才动（避免 8MiB 卷 82% 无路可走）
         if ratio <= cfg["high"] + 1e-9 and usable >= cfg["reserve"] * 0.5:
             continue
-        items = [it for it in _pool_items_on_block(idx, key) if it["age"] >= float(idle_sec)]
+        items = [it for it in _pool_items_on_block(idx, key)
+                 if it["age"] >= float(idle_sec) and not _move_cooling(it, now)]
         items.sort(key=lambda x: (-x["size"], x["tkey"], x["rel"]))
         for item in items:
             if len(moved) >= max_moves:
@@ -2302,8 +2344,8 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
         for used, key, items in sorted(low_with_items):
             if key not in _micro_blocks(idx):
                 continue
-            if any(it["age"] < float(idle_sec) for it in items):
-                continue  # 块上仍有活跃写入：不强行搬动，避免干扰运行中的应用
+            if any(it["age"] < float(idle_sec) or _move_cooling(it, now) for it in items):
+                continue  # 活跃写入或迁移冷却期内：不强行搬动，避免 ping-pong 与干扰应用
             for item in sorted(items, key=lambda x: -x["size"]):
                 others = []
                 for k in _micro_blocks(idx):
@@ -2477,6 +2519,7 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         swap_mib = float(swap_mib)
         anti_swap = swap_mib >= ANTI_SWAP_THRESHOLD_MIB
     idle = min(float(idle_sec), 30.0) if anti_swap else float(idle_sec)
+    now = time.time()
     vols = {}
     for k, rec in idx["volumes"].items():
         if "__resize" in k or rec.get("kind") == "micro" \
@@ -2502,7 +2545,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                              "backing": e.get("backing") or "",
                              "app": e.get("app_key") or vk,
                              "size_mib": max(0.01, round(_tree_mib(dest), 2)),
-                             "age": path_max_age(dest)})
+                             "age": path_max_age(dest),
+                             "moved_at": float(e.get("last_move_ts") or 0)})
     moved, released = [], []
     touched_dest = set()
 
@@ -2528,6 +2572,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         t_by_vol[from_key] = [x for x in t_by_vol[from_key] if x["key"] != item["key"]]
         item["dest"] = dest
         t_by_vol[to_key].append(item)
+        idx["targets"].setdefault(item["key"], {})["last_move_ts"] = now
+        _POOL_LAST_MOVE_TS[item["key"]] = now
         touched_dest.add(to_key)
         moved.append({"key": item["key"], "from": from_key, "to": to_key,
                       "size_mib": item["size_mib"]})
@@ -2542,8 +2588,10 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         for item in sorted(t_by_vol[vk], key=lambda x: -x["size_mib"]):
             if len(moved) >= max_moves or vols[vk]["free"] >= reserve_mib + 8:
                 break
-            if item["age"] < idle:
+            if item["age"] < idle or _pool_cooling(item, now):
                 continue
+            if not anti_swap and item["size_mib"] < POOL_MIN_OFFLOAD_MIB:
+                continue  # 极小目录搬移收益为负，只在 Swap 高压时强制分流
             dk = pick_donor(item["size_mib"], {vk})
             if dk:
                 move_one(item, vk, dk)
@@ -2559,7 +2607,7 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         if util >= (0.55 if anti_swap else CONSOLIDATE_UTIL_RATIO):
             continue
         items = sorted(t_by_vol[vk], key=lambda x: -x["size_mib"])
-        if any(i["age"] < idle for i in items):
+        if any(i["age"] < idle or _pool_cooling(i, now) for i in items):
             continue
         ok_all = True
         moved_keys = {x["key"] for x in moved}
