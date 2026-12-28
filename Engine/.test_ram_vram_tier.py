@@ -817,6 +817,69 @@ class VramSocialTierTests(unittest.TestCase):
             t._dir_size = real
         self.assertTrue(calls, "目标消失必须回退重测体积")
 
+    def test_t29_partial_corruption_remeasures_empty_or_zero_target(self):
+        """T29：部分损坏——数据全丢（目录空）→ 重测归零；目录非空但数据部分丢 → 信任旧体积；空目录新数据 → 重测捕获。"""
+        t = self.tier
+        # 第一轮：全量登记
+        t.social_enforce(dry_run=False, active=True)
+        smap_path = t.social_map_path()
+        with open(smap_path, encoding="utf-8") as f:
+            smap = json.load(f)
+        self.assertTrue(smap, "首轮必须登记")
+        any_key = next(iter(smap))
+        rec = smap[any_key]
+        self.assertGreater(float(rec["size_mib"]), 0.0, "测试候选须有数据")
+        target = rec["target"]
+        real = t._dir_size
+        calls = []
+        def spy(path, limit=1 << 34):
+            calls.append(path)
+            return real(path, limit=limit)
+        # 场景 A：目录保留、数据全丢（目录空）→ 重测归零，pending 不虚报
+        for fn in os.listdir(target):
+            p = os.path.join(target, fn)
+            if os.path.isfile(p):
+                os.unlink(p)
+            else:
+                shutil.rmtree(p)
+        demand_before = json.load(open(t.social_demand_path(), encoding="utf-8"))["pending_mib"]
+        t._dir_size = spy
+        try:
+            t.social_enforce(dry_run=False, active=True)
+        finally:
+            t._dir_size = real
+        self.assertTrue(calls, "数据全丢（目录空）必须回退重测")
+        demand_after = json.load(open(t.social_demand_path(), encoding="utf-8"))["pending_mib"]
+        self.assertLess(demand_after, demand_before, "数据全丢后 pending 必须下降")
+        with open(smap_path, encoding="utf-8") as f:
+            smap2 = json.load(f)
+        self.assertAlmostEqual(float(smap2[any_key]["size_mib"]), 0.0, places=2,
+                               msg="重测后登记体积必须归零")
+        # 场景 B：空目录 + 新数据写入 → 重测捕获（不被 0 体积缓存漏计）
+        with open(os.path.join(target, "new.bin"), "wb") as f:
+            f.write(b"N" * (1 << 20))
+        calls.clear()
+        t._dir_size = spy
+        try:
+            t.social_enforce(dry_run=False, active=True)
+        finally:
+            t._dir_size = real
+        self.assertTrue(calls, "空目录必须重测以捕获新数据")
+        with open(smap_path, encoding="utf-8") as f:
+            smap3 = json.load(f)
+        self.assertGreater(float(smap3[any_key]["size_mib"]), 0.9,
+                           "新数据必须被重测捕获并重新登记")
+        # 场景 C：目录非空（数据在）但登记体积为旧值 → 信任旧体积，不补测
+        with open(os.path.join(target, "keep.bin"), "wb") as f:
+            f.write(b"K" * (1 << 20))
+        calls.clear()
+        t._dir_size = spy
+        try:
+            t.social_enforce(dry_run=False, active=True)
+        finally:
+            t._dir_size = real
+        self.assertEqual(calls, [], "目录非空（数据在）信任旧体积，不得补测")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

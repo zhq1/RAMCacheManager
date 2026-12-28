@@ -1185,6 +1185,20 @@ def _social_safe(rel):
     return not any(tok in low for tok in SOCIAL_CREDENTIAL_TOKENS)
 
 
+def _target_has_data(path, limit=64):
+    """目标目录是否含任意文件（部分损坏检测：目录在但数据全丢/目录空）。"""
+    try:
+        for _dp, _dns, fns in os.walk(path, followlinks=False):
+            if fns:
+                return True
+            limit -= 1
+            if limit <= 0:
+                return False
+    except OSError:
+        return False
+    return False
+
+
 def _is_social_vram_link(src, rel, vroot=None):
     vroot = (vroot or social_vram_root()).rstrip("/")
     try:
@@ -1289,10 +1303,13 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
         target = os.path.abspath(os.path.join(vroot, rkey, rel))
-        # O2 体积缓存：已登记 smap 且目标目录存在 → 信任登记体积，跳过全量 walk。
+        # O2 体积缓存：已登记 smap 且目标目录存在且目录非空且登记体积>0 → 信任登记体积。
         # 显存易失由 backing 恢复保障（目标消失→回退重测/恢复），不掩盖数据丢失。
+        # 例外：目标目录为空（从未写入/数据全丢）或登记体积为 0 → 重测，避免新数据漏计。
         rec = smap.get(src)
-        if isinstance(rec, dict) and rec.get("target") == target and os.path.isdir(target):
+        if (isinstance(rec, dict) and rec.get("target") == target
+                and os.path.isdir(target) and _target_has_data(target)
+                and float(rec.get("size_mib") or 0.0) > 0.0):
             size = float(rec.get("size_mib") or 0.0)
         else:
             size = _dir_size(src, limit=4 << 30) / 1048576.0
