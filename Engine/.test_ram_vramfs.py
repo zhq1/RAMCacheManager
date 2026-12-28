@@ -724,6 +724,88 @@ class VramfsTests(unittest.TestCase):
         self.assertIn("rsize=65536,wsize=65536", src)
         self.assertEqual(hasattr(dm.VramfsDaemon, "read_demand"), True)
 
+    # --- V24 配额变更迟滞：杜绝 96/128/160 秒级来回抖动 ---
+    def test_v24_quota_change_hysteresis_gates_jitter(self):
+        """V24：gate_quota 两道闸门 —— 方向确认 + 变更间隔。
+
+        真实故障：vramfs_server.log 21:15–21:22 配额在 96/128/160 间每 1–3 秒来回，
+        共 60 次调配额；修复后抖动必须被完全拦下，真实缩容仍需生效。
+        """
+        dm = load("wb_vramfs_daemon_v24", ".ram_vramfs_daemon.py")
+        with open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8") as f:
+            src = f.read()
+        # 常量与可覆盖开关
+        self.assertEqual(dm.AUTO_CHANGE_MIN_INTERVAL_S, 120.0)
+        self.assertEqual(dm.AUTO_SHRINK_CONFIRM, 3)
+        self.assertIn("WB_RAM_VRAM_CHANGE_MIN_INTERVAL_S", src)
+        self.assertIn("WB_RAM_VRAM_SHRINK_CONFIRM", src)
+        # 守护必须实际调用闸门（而非只在文档里提及）
+        self.assertIn("gate_quota(", src)
+        self.assertIn("urgent", src)
+        # 迟滞状态必须持久化到 auto_path，重启后不丢计数
+        self.assertIn("shrink_streak", src)
+        self.assertIn("last_quota_change", src)
+
+        # 场景A：96/128/160 每 2s 抖动 → 零变更
+        st = {"last_quota_change": 0.0, "shrink_streak": 0}
+        q = 128
+        t = 1000.0
+        changes = 0
+        for i in range(10):
+            t += 2.0
+            new = 96 if i % 2 == 0 else 160
+            gq, st = dm.gate_quota(new, q, st, t)
+            if gq != q:
+                changes += 1
+            q = gq
+        self.assertEqual(changes, 0)
+
+        # 场景B：真实持续缩容（每轮间隔 >120s）→ 每 3 轮同向才生效一次
+        st = {"last_quota_change": 0.0, "shrink_streak": 0}
+        q = 256
+        t = 1000.0
+        applied = []
+        for _ in range(6):
+            t += 130.0
+            new = max(dm.AUTO_MIN_MIB, q - 64)
+            gq, st = dm.gate_quota(new, q, st, t)
+            if gq != q:
+                applied.append(gq)
+            q = gq
+        self.assertEqual(applied, [192, 128])
+
+        # 场景C：urgent（占用逼近配额，防 ENOSPC）跳过两道闸门立即生效
+        st = {"last_quota_change": 0.0, "shrink_streak": 0}
+        gq, st = dm.gate_quota(288, 192, st, 1000.0, urgent=True)
+        self.assertEqual(gq, 288)
+        gq2, _ = dm.gate_quota(320, 288, st, 1002.0, urgent=True)
+        self.assertEqual(gq2, 320)
+
+        # 场景D：缩容中途方向翻转（抬升）清零计数，重新累计
+        st = {"last_quota_change": 0.0, "shrink_streak": 0}
+        seen = []
+        for new in (96, 64, 160, 96, 64):
+            _, st = dm.gate_quota(new, 128, st, 2000.0)
+            seen.append(st["shrink_streak"])
+        self.assertEqual(seen, [1, 2, 0, 1, 2])
+
+        # 场景E：间隔未达标时即使凑满 3 轮同向也不生效，且计数保留等待窗口
+        st = {"last_quota_change": 1000.0, "shrink_streak": 0}
+        q = 128
+        for _ in range(3):
+            gq, st = dm.gate_quota(64, q, st, 1010.0)  # 距上次变更仅 10s
+            self.assertEqual(gq, q)
+        self.assertGreaterEqual(st["shrink_streak"], 1)
+        # 等到间隔达标后才放行
+        gq, st = dm.gate_quota(64, q, st, 1200.0)
+        self.assertEqual(gq, 64)
+
+        # 场景F：持平不变更且清零计数
+        st = {"last_quota_change": 500.0, "shrink_streak": 2}
+        gq, st = dm.gate_quota(128, 128, st, 1300.0)
+        self.assertEqual(gq, 128)
+        self.assertEqual(st["shrink_streak"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

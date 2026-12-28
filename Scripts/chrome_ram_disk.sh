@@ -60,6 +60,9 @@ CHROME_CACHE_MIN_MIB=48
 FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-8}"
 FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-5}"
 LOW_STREAK_NEED="${WB_RAM_LOW_STREAK_NEED:-3}"
+# 降档方向一致性窗口：期望目标变动超过该幅度才视为「占用趋势反转」并清零累计，
+# 避免可用内存抖动让期望档位在相邻档位间来回翻转时，累计计数每轮归零而永不达标。
+SHRINK_DIR_MIB="${WB_RAM_SHRINK_DIR_MIB:-8}"
 CLEAN_MAX_AGE_HOURS="${WB_RAM_CLEAN_MAX_AGE_HOURS:-24}"
 LEARN_BOOST_MIB=0
 LEARN_CAP_MIB=0
@@ -142,6 +145,9 @@ read_state() {
   LOW_STREAK=0
   PENDING_RESIZE=0
   STATE_RESET=0
+  SHRINK_DIR=0
+  SHRINK_TARGET=0
+  SHRINK_MOUNT=0
   local day recorded v
   day="$(date '+%F')"
   if [ -r "$STATE" ]; then
@@ -153,6 +159,9 @@ read_state() {
     PEAK_OTHER_MIB="$(mib_or_zero "$(awk -F= '/^peak_other_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     LOW_STREAK="$(mib_or_zero "$(awk -F= '/^low_streak=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     PENDING_RESIZE="$(mib_or_zero "$(awk -F= '/^pending_resize=/{print $2; exit}' "$STATE" 2>/dev/null)")"
+    SHRINK_DIR="$(mib_or_zero "$(awk -F= '/^shrink_dir=/{print $2; exit}' "$STATE" 2>/dev/null)")"
+    SHRINK_TARGET="$(mib_or_zero "$(awk -F= '/^shrink_target_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
+    SHRINK_MOUNT="$(mib_or_zero "$(awk -F= '/^shrink_mount_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     recorded="$(awk -F= '/^peak_date=/{print $2; exit}' "$STATE" 2>/dev/null)"
     # 跨日不把旧峰值永久固化：峰值回落到当天当前占用
     if [ "$recorded" != "$day" ]; then
@@ -163,13 +172,17 @@ read_state() {
   [ -n "${WB_RAM_PEAK_TOTAL_MIB:-}" ] && PEAK_TOTAL_MIB="$(mib_or_zero "$WB_RAM_PEAK_TOTAL_MIB")"
   [ -n "${WB_RAM_PEAK_OTHER_MIB:-}" ] && PEAK_OTHER_MIB="$(mib_or_zero "$WB_RAM_PEAK_OTHER_MIB")"
   [ -n "${WB_RAM_LOW_STREAK:-}" ] && LOW_STREAK="$(mib_or_zero "$WB_RAM_LOW_STREAK")"
+  [ -n "${WB_RAM_SHRINK_DIR:-}" ] && SHRINK_DIR="$(mib_or_zero "$WB_RAM_SHRINK_DIR")"
+  [ -n "${WB_RAM_SHRINK_TARGET_MIB:-}" ] && SHRINK_TARGET="$(mib_or_zero "$WB_RAM_SHRINK_TARGET_MIB")"
+  [ -n "${WB_RAM_SHRINK_MOUNT_MIB:-}" ] && SHRINK_MOUNT="$(mib_or_zero "$WB_RAM_SHRINK_MOUNT_MIB")"
   PEAK_MIB="$PEAK_TOTAL_MIB"
 }
 
 write_state() {
   mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
-  printf 'peak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nlow_streak=%s\npending_resize=%s\npeak_date=%s\nupdated=%s\n' \
+  printf 'peak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nlow_streak=%s\npending_resize=%s\nshrink_dir=%s\nshrink_target_mib=%s\nshrink_mount_mib=%s\npeak_date=%s\nupdated=%s\n' \
     "$PEAK_TOTAL_MIB" "$PEAK_TOTAL_MIB" "$PEAK_OTHER_MIB" "$LOW_STREAK" "$PENDING_RESIZE" \
+    "$SHRINK_DIR" "$SHRINK_TARGET" "$SHRINK_MOUNT" \
     "$(date '+%F')" "$(date '+%F %T')" \
     > "$STATE" 2>/dev/null || true
 }
@@ -1212,6 +1225,9 @@ ensure() {
         detach_ram "$MNT"
         PENDING_RESIZE=0
         LOW_STREAK=0
+        SHRINK_DIR=0
+        SHRINK_TARGET=0
+        SHRINK_MOUNT=0
         write_state
         log "可用内存 ${avail}MiB < 2048MiB，已回写并卸载共享内存盘，回退默认磁盘缓存"
       fi
@@ -1235,7 +1251,10 @@ ensure() {
       [ "$want" -gt "$mounted" ] && want="$mounted"
     fi
     if [ "$mounted" -eq "$want" ]; then
-      LOW_STREAK=0
+      # 档位已达标：清零方向锚点与待办，但保留累计计数本身（下一轮若再次需要降档可续接）
+      SHRINK_DIR=0
+      SHRINK_TARGET=0
+      SHRINK_MOUNT=0
       PENDING_RESIZE=0
       write_state
       mkdir -p "$MNT/Default" 2>/dev/null || true
@@ -1245,10 +1264,34 @@ ensure() {
       return 0
     fi
     if [ "$want" -lt "$mounted" ]; then
-      LOW_STREAK=$((LOW_STREAK + 1))
+      # 期望目标方向判定：挂载档位变化时重置锚点；期望目标反转且幅度超过 SHRINK_DIR_MIB
+      # 才视为占用趋势真的改变并清零累计；小幅抖动（如 50→46→48→50）只更新锚点不清零，
+      # 使小幅降档能在后续轮次续接到达 LOW_STREAK_NEED，不再永久停在 1/3。
+      # 方向锚点持久化到 state 文件，进程重启后仍能续接累计，不因重启丢进度。
+      if [ "$SHRINK_MOUNT" != "$mounted" ] || [ "$SHRINK_TARGET" -le 0 ]; then
+        SHRINK_DIR=1
+        SHRINK_TARGET="$want"
+        SHRINK_MOUNT="$mounted"
+      elif [ "$want" -lt "$SHRINK_TARGET" ]; then
+        SHRINK_DIR=1
+        SHRINK_TARGET="$want"
+      elif [ "$want" -gt "$SHRINK_TARGET" ]; then
+        if [ $((want - SHRINK_TARGET)) -ge "$SHRINK_DIR_MIB" ]; then
+          SHRINK_DIR=-1
+        fi
+        SHRINK_TARGET="$want"
+      fi
+      if [ "$SHRINK_DIR" -gt 0 ]; then
+        LOW_STREAK=$((LOW_STREAK + 1))
+      elif [ "$SHRINK_DIR" -lt 0 ]; then
+        LOW_STREAK=0
+      fi
       allow_shrink=0
       [ "$LOW_STREAK" -ge "$LOW_STREAK_NEED" ] && allow_shrink=1
     else
+      SHRINK_DIR=0
+      SHRINK_TARGET=0
+      SHRINK_MOUNT=0
       LOW_STREAK=0
       allow_shrink=1
     fi
@@ -1267,6 +1310,9 @@ ensure() {
     writeback flush
     if resize_ram "$mounted" "$want"; then
       LOW_STREAK=0
+      SHRINK_DIR=0
+      SHRINK_TARGET=0
+      SHRINK_MOUNT=0
       PENDING_RESIZE=0
       write_state
       ensure_profile_cache_links
@@ -1283,6 +1329,9 @@ ensure() {
 
   PENDING_RESIZE=0
   LOW_STREAK=0
+  SHRINK_DIR=0
+  SHRINK_TARGET=0
+  SHRINK_MOUNT=0
   if mount_ram "$want"; then
     write_state
     ensure_profile_cache_links

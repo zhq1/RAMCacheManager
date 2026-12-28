@@ -200,6 +200,122 @@ class RamSmartTest(unittest.TestCase):
             self.assertEqual(int(o["desired_tier_mib"]), 72)
             self.assertLess(int(o["desired_tier_mib"]), 1024)
 
+    def test_s12_shrink_dir_anchor_never_resets_on_small_jitter(self):
+        """S12 回归：期望目标小幅抖动（如 50→46→48→50）不得把累计计数清零。
+
+        真实故障：chrome_ram_disk.log 22:19/22:24 连续两轮 "1/3"，pending_resize 长期为 1，
+        50MiB 共享卷始终降不到期望 46MiB。修复后方向锚点持久化且只按真实反转清零。
+        """
+        s = read("Scripts/chrome_ram_disk.sh")
+        # 方向锚点常量与持久化字段
+        self.assertIn('SHRINK_DIR_MIB="${WB_RAM_SHRINK_DIR_MIB:-8}"', s)
+        self.assertIn("shrink_dir=%s", s)
+        self.assertIn("shrink_target_mib=%s", s)
+        self.assertIn("shrink_mount_mib=%s", s)
+        self.assertIn("/^shrink_dir=/{print $2; exit}", s)
+        # 判定分支：只在挂载档位变化或反转幅度达标时清零，小幅抖动保留累计
+        self.assertIn('if [ "$SHRINK_MOUNT" != "$mounted" ] || [ "$SHRINK_TARGET" -le 0 ]; then', s)
+        self.assertIn('if [ $((want - SHRINK_TARGET)) -ge "$SHRINK_DIR_MIB" ]; then', s)
+        self.assertIn("elif [ \"$SHRINK_DIR\" -lt 0 ]; then", s)
+        # 6 处出口必须清空锚点：read_state 初始化 + 达标/卸载/扩容/换卷/挂载，
+        # 避免陈旧锚点误判方向
+        self.assertEqual(s.count('SHRINK_TARGET=0'), 6)
+        self.assertEqual(s.count('SHRINK_MOUNT=0'), 6)
+
+        def step(anchor, mounted, want, streak):
+            """复算 ensure() 内的方向判定与累计；返回 (锚点, streak, allow)。"""
+            d, tgt, mnt = anchor
+            if want < mounted:
+                floor = want  # 测试注入下 shrink_floor 不会抬高 want
+                if want < floor:
+                    want = floor
+                if want > mounted:
+                    want = mounted
+            if mounted == want:
+                return (0, 0, 0), streak, False
+            if want < mounted:
+                if mnt != mounted or tgt <= 0:
+                    d, tgt, mnt = 1, want, mounted
+                elif want < tgt:
+                    d, tgt = 1, want
+                elif want > tgt:
+                    if want - tgt >= 8:
+                        d = -1
+                    tgt = want
+                if d > 0:
+                    streak += 1
+                elif d < 0:
+                    streak = 0
+                return (d, tgt, mnt), streak, streak >= 3
+            return (0, 0, 0), 0, True
+
+        # 场景A：真实日志形态 —— 小幅抖动必须能续接到达 3/3
+        an = (0, 0, 0)
+        an, sk, al = step(an, 50, 46, 0)
+        self.assertEqual((an, sk, al), ((1, 46, 50), 1, False))
+        an, sk, al = step(an, 50, 48, sk)
+        self.assertEqual((an, sk, al), ((1, 48, 50), 2, False))
+        an, sk, al = step(an, 50, 46, sk)
+        self.assertEqual((an, sk, al), ((1, 46, 50), 3, True))
+
+        # 场景B：占用真实反转（期望跳升 ≥8MiB）才清零，之后重新累计
+        an, sk, al = step(an, 88, 50, sk)
+        self.assertEqual((an, sk, al), ((1, 50, 88), 4, True))
+        an, sk, al = step(an, 88, 84, sk)
+        self.assertEqual((an, sk, al), ((-1, 84, 88), 0, False))
+        an, sk, al = step(an, 88, 50, sk)
+        self.assertEqual((an, sk, al), ((1, 50, 88), 1, False))
+
+        # 场景C：挂载档位变化必须重置锚点
+        an, sk, al = step(an, 56, 60, sk)   # want>mounted 走扩容出口
+        self.assertEqual((an, sk, al), ((0, 0, 0), 0, True))
+        an, sk, al = step(an, 68, 60, sk)   # 新挂载档位 → 重建锚点
+        self.assertEqual((an, sk, al), ((1, 60, 68), 1, False))
+
+    def test_s13_shrink_dir_persistence_survives_restart(self):
+        """S13：方向锚点写盘后可被 read_state 读回，进程重启不丢累计进度。"""
+        script = os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")
+        with tempfile.TemporaryDirectory() as d:
+            sp = os.path.join(d, "chrome_ram_disk.state")
+            # 直接以 bash -c 注入方式验证写盘字段，避免依赖整脚本执行副作用
+            # （testonly 分支只加载函数定义，不触发动作）
+            code = (
+                'set -u\n'
+                '. "%s" testonly\n'
+                'PEAK_TOTAL_MIB=99\nPEAK_OTHER_MIB=96\n'
+                'LOW_STREAK=1\nPENDING_RESIZE=1\n'
+                'SHRINK_DIR=1\nSHRINK_TARGET=46\nSHRINK_MOUNT=50\n'
+                'write_state\n'
+                'read_state\n'
+                'printf "dir=%%s\\ntarget=%%s\\nmount=%%s\\nstreak=%%s\\npending=%%s\\n" '
+                '"$SHRINK_DIR" "$SHRINK_TARGET" "$SHRINK_MOUNT" "$LOW_STREAK" "$PENDING_RESIZE"\n'
+            ) % script
+            env = os.environ.copy()
+            env.update({
+                "WB_RAM_STATE_FILE": sp, "WB_RAM_MNT": "/nonexistent_ram_plan",
+                "WB_RAM_HOME": d, "WB_RAM_AVAIL_MIB": "8000", "WB_RAM_PHYS_MIB": "16384",
+            })
+            out = subprocess.run(["bash", "-c", code], env=env,
+                                 capture_output=True, text=True, timeout=20)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            fields = dict(line.split("=", 1) for line in out.stdout.strip().splitlines() if "=" in line)
+            self.assertEqual(fields["dir"], "1")
+            self.assertEqual(fields["target"], "46")
+            self.assertEqual(fields["mount"], "50")
+            self.assertEqual(fields["streak"], "1")
+            self.assertEqual(fields["pending"], "1")
+            # 落盘文件本身也应含全部锚点字段（供重启后续接）
+            with open(sp, encoding="utf-8") as f:
+                on_disk = f.read()
+            for key in ("shrink_dir=1", "shrink_target_mib=46", "shrink_mount_mib=50",
+                        "low_streak=1", "pending_resize=1"):
+                self.assertIn(key, on_disk)
+            # 重启续接：把已落盘的锚点 + streak 注入新一轮，read_state 必须原样读回
+            o = plan({"WB_RAM_STATE_FILE": sp,
+                      "WB_RAM_SHRINK_DIR": "1", "WB_RAM_SHRINK_TARGET_MIB": "46",
+                      "WB_RAM_SHRINK_MOUNT_MIB": "50", "WB_RAM_PEAK_TOTAL_MIB": "99"})
+            self.assertEqual(int(o["low_streak"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
