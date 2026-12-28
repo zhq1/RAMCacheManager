@@ -4118,9 +4118,25 @@ final class WidgetPanel: NSPanel {
 
     private var lowerWorkItem: DispatchWorkItem?
     private(set) var raisedForInteraction = false
+    private var appDeactivateObserver: Any?
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override init(contentRect: NSRect, styleMask: NSWindow.StyleMask,
+                  backing: NSWindow.BackingStoreType, defer deferFlag: Bool) {
+        super.init(contentRect: contentRect, styleMask: styleMask,
+                   backing: backing, defer: deferFlag)
+        // 其他程序被拖到上层/切换应用导致本应用失活时，主动置底，不等空闲超时。
+        appDeactivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.lowerToDesktopLayer()
+        }
+    }
+
+    deinit {
+        if let o = appDeactivateObserver { NotificationCenter.default.removeObserver(o) }
+    }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {

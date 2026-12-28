@@ -111,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.setFrameAutosaveName("RAMCacheManagerMainWindowV6")
         w.title = "RAMCacheManager"
         w.appearance = NSAppearance(named: .darkAqua)
+        // 主窗口默认置顶：桌面控件处于 floating 层，主窗口若不提层会被其遮住。
+        // 设略高于 floating 的层级，保证主窗口始终遮住桌面控件。
+        w.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         // 透明内容区：多彩/液态玻璃背景与「全局不透明度」可透出桌面（标题栏仍由系统绘制）
         w.isOpaque = false
         w.backgroundColor = .clear
