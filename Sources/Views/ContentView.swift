@@ -574,12 +574,17 @@ struct VramVolumeSettingsCard: View {
                     .disabled(vol.installing)
                     .accessibilityIdentifier("vramVolInstall")
                     .help("把 local.wb.ram-vramfs LaunchDaemon 安装到 /Library/LaunchDaemons 并启动；之后无需再输入密码")
-            } else if !vol.installing {
-                Button("更新显存卷守护（升级/修复时使用，需一次授权）") { vol.installDaemon() }
-                    .buttonStyle(.plain)
-                    .font(.caption2).foregroundColor(cSub)
+            } else {
+                Button(vol.installing ? "正在更新显存卷守护…" : "更新显存卷守护（升级/修复时使用，需一次授权）") { vol.installDaemon() }
+                    .buttonStyle(.bordered).tint(cVram)
+                    .disabled(vol.installing)
                     .accessibilityIdentifier("vramVolReinstall")
                     .help("仅更新守护程序本身时需要：会请求一次管理员授权并重启守护；日常开关、自动/手动容量调节不再输入密码。")
+                if vol.installing {
+                    Text("等待管理员授权并重启守护…")
+                        .font(.caption2).foregroundColor(cSub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             AccentToggle(label: "自动调节容量（推荐）", isOn: Binding(

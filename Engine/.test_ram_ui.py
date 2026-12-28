@@ -7172,6 +7172,30 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn('（实时速率 读 \\(VramVolumeModel.rate(vol.readBps))', cv)
         self.assertNotIn('Text("实时速率：读 \\(VramVolumeModel.rate(vol.readBps))', cv)
 
+    def test_u186_vram_daemon_install_and_update_buttons_are_bordered(self):
+        """U186：显存卷守护安装/更新按钮均为 bordered 醒目样式，更新中态保留按钮并给出提示。"""
+        cv = read(os.path.join(ROOT, "Sources", "Views", "ContentView.swift"))
+        seg = cv[cv.index("struct VramVolumeSettingsCard: View"):]
+        if "// MARK: - " in seg[20:]:
+            seg = seg[:20 + seg[20:].index("// MARK: - ")]
+        # 未安装态：bordered + tint + 标识符
+        i_install = seg.index('accessibilityIdentifier("vramVolInstall")')
+        head_install = seg[max(0, i_install - 500):i_install]
+        self.assertIn(".buttonStyle(.bordered)", head_install)
+        self.assertIn('"安装显存卷守护（仅一次管理员授权）"', head_install)
+        # 已安装态：bordered 醒目按钮，禁止 plain + caption2 浅灰小字
+        i_re = seg.index('accessibilityIdentifier("vramVolReinstall")')
+        head_re = seg[max(0, i_re - 600):i_re]
+        self.assertIn(".buttonStyle(.bordered)", head_re)
+        self.assertIn(".tint(cVram)", head_re)
+        self.assertNotIn("buttonStyle(.plain)", head_re)
+        self.assertNotIn("font(.caption2)", head_re)
+        self.assertIn("更新显存卷守护（升级/修复时使用，需一次授权）", head_re)
+        # 更新中态：按钮文案切换 + 禁用 + 等待提示
+        self.assertIn("正在更新显存卷守护…", seg)
+        self.assertIn(".disabled(vol.installing)", head_re)
+        self.assertIn("等待管理员授权并重启守护…", seg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

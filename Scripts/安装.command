@@ -67,7 +67,7 @@ install_vram_daemon() {
   plutil -lint "$tmp" >/dev/null || return 1
   # 已安装且内容完全一致、服务已加载：无需再次授权（幂等）
   if [ -f "$dst" ] && /usr/bin/cmp -s "$tmp" "$dst" && /bin/launchctl print "system/$dst_name" >/dev/null 2>&1; then
-    echo "显存卷守护已是最新（$dst），无需重新授权。"
+    echo "显存卷守护已是最新（${dst}），无需重新授权。"
     return 0
   fi
   if [ "${WB_INSTALL_ALREADY_ROOT:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
@@ -90,7 +90,7 @@ on run argv
 end run
 APPLESCRIPT
   fi
-  echo "已安装：$dst（launchctl print system/$dst_name）"
+  echo "已安装：${dst}（launchctl print system/${dst_name}）"
   return 0
 }
 
