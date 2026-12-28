@@ -498,6 +498,47 @@ retire_independent_agents() {
   done
 }
 
+# 规范安装路径：所有入口（安装.command / ui install / ui start / ui autoupdate）唯一真源。
+# 禁止再让仓库 build/Release/RAMCacheManager.app 成为可启动/被 LaunchAgent 引用的副本，
+# 否则同一 bundleId 会出现两份 App、两个状态栏图标并各自拉起一套守护。
+installed_app_path() {
+  if [ -w /Applications ]; then
+    printf '%s' "/Applications/RAMCacheManager.app"
+  else
+    printf '%s' "$HOME/Applications/RAMCacheManager.app"
+  fi
+}
+
+# 停掉本机所有实例（含仓库构建副本与已安装副本），等进程真正退出后再继续，
+# 防止新旧实例并存造成重复图标/双份托管守护。
+stop_all_ramcache_instances() {
+  pkill -x RAMCacheManager 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x RAMCacheManager >/dev/null 2>&1 || return 0
+    sleep 0.2
+  done
+  pkill -9 -x RAMCacheManager 2>/dev/null || true
+  sleep 0.2
+}
+
+# 删除仓库内构建暂存 App（绝不删规范安装副本）；避免 Finder/Spotlight/启动台
+# 把 build/Release 与 /Applications 识别成两个软件。
+remove_staging_app() {
+  local staging="$1" inst="$2"
+  [ -d "$staging" ] || return 0
+  [ "$(cd "$staging" 2>/dev/null && pwd -P)" = "$(cd "$inst" 2>/dev/null && pwd -P)" ] && return 0
+  /bin/rm -rf "$staging" 2>/dev/null || true
+}
+
+# 向 LaunchServices 重新登记规范副本（清理暂存副本后避免启动台/Spotlight 残留旧条目）
+refresh_launch_services() {
+  local inst="$1" lsr
+  lsr="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  [ -x "$lsr" ] || return 0
+  "$lsr" -f "$inst" >/dev/null 2>&1 || true
+}
+
 cmd_ui() {
   local op="${1:-status}"; shift || true
   local app="$REPO/build/Release/RAMCacheManager.app"
@@ -537,26 +578,32 @@ cmd_ui() {
       [ -x "$bin" ] || cmd_ui build
       retire_independent_agents
       mkdir -p "$HOME/Library/LaunchAgents" "$RAM_HOME/logs"
-      # 安装到 /Applications（无权限则 ~/Applications），并把守护/自启都指向已安装副本
+      # 唯一规范安装路径（/Applications，无权限则 ~/Applications）；自启与自动更新都指向它
       local inst
-      if [ -w /Applications ]; then inst="/Applications/RAMCacheManager.app"; else inst="$HOME/Applications/RAMCacheManager.app"; fi
+      inst="$(installed_app_path)"
       mkdir -p "$(dirname "$inst")"
+      stop_all_ramcache_instances
       rm -rf "$inst"
       cp -R "$app" "$inst" || { echo "错误：复制 App 到 $inst 失败" >&2; return 1; }
       xattr -dr com.apple.quarantine "$inst" 2>/dev/null || true
       codesign --force --deep --sign - "$inst" >/dev/null 2>&1 || true
+      # 修复重复 App：构建暂存副本只作中间产物，安装成功后删除，避免机器上同时存在两个 .app
+      remove_staging_app "$app" "$inst"
+      refresh_launch_services "$inst"
       sed -e "s|__APP__|$inst|g" -e "s|__HOME__|$HOME|g" "$tpl" > "$agent"
       launchctl bootout "gui/$u/local.wb.ram-monitor" 2>/dev/null || true
-      pkill -x RAMCacheManager 2>/dev/null || true
       if launchctl bootstrap "gui/$u" "$agent" 2>/dev/null; then
         echo "已安装并启动主 App：${inst}（自启：${agent}）"
       else
         launchctl unload "$agent" 2>/dev/null || true
         launchctl load "$agent" 2>/dev/null || true
         sleep 1
-        pgrep -x RAMCacheManager >/dev/null 2>&1 || open -g "$inst" 2>/dev/null || true
-        echo "已安装到 ${inst}（LaunchAgent 受沙箱限制时请从 Finder/启动台双击 RAMCacheManager）"
+        if ! pgrep -x RAMCacheManager >/dev/null 2>&1; then
+          open -g "$inst" 2>/dev/null || true
+        fi
+        echo "已安装到 ${inst}（LaunchAgent 受沙箱限制时请从 Finder/启动台双击或重新登录自启）"
       fi
+      echo "仓库构建暂存副本已清理：$( [ -d "$app" ] && echo "仍存在（请检查权限）" || echo "无" )"
       # 注册自动更新 LaunchAgent：每 6 小时检查远端，有新提交则拉取、重建并替换已安装 App
       local utpl="$REPO/LaunchAgents/local.wb.ram-autoupdate.plist"
       local uagent="$HOME/Library/LaunchAgents/local.wb.ram-autoupdate.plist"
@@ -572,7 +619,7 @@ cmd_ui() {
       retire_independent_agents
       local inst log rc
       log="$RAM_HOME/logs/autoupdate.log"
-      if [ -w /Applications ]; then inst="/Applications/RAMCacheManager.app"; else inst="$HOME/Applications/RAMCacheManager.app"; fi
+      inst="$(installed_app_path)"
       mkdir -p "$RAM_HOME/logs"
       cd "$REPO" || return 1
       git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "$(date '+%F %T') 非 git 仓库，跳过自动更新"; return 0; }
@@ -593,10 +640,14 @@ cmd_ui() {
       if ! git merge --ff-only "$new" >/dev/null 2>&1; then echo "$(date '+%F %T') 本地有未提交改动或分叉，跳过自动更新"; return 0; fi
       if cmd_ui build >/dev/null 2>&1 && [ -x "$bin" ]; then
         mkdir -p "$(dirname "$inst")"
+        stop_all_ramcache_instances
         rm -rf "$inst.new" && cp -R "$app" "$inst.new" && rm -rf "$inst" && mv "$inst.new" "$inst"
         xattr -dr com.apple.quarantine "$inst" 2>/dev/null || true
         codesign --force --deep --sign - "$inst" >/dev/null 2>&1 || true
-        launchctl kickstart -k "gui/$u/local.wb.ram-monitor" 2>/dev/null || { pkill -x RAMCacheManager 2>/dev/null || true; open -g "$inst" 2>/dev/null || true; }
+        # 构建暂存副本不得留存，否则会出现第二个 App 图标/可被误启动
+        remove_staging_app "$app" "$inst"
+        refresh_launch_services "$inst"
+        launchctl kickstart -k "gui/$u/local.wb.ram-monitor" 2>/dev/null || open -g "$inst" 2>/dev/null || true
         echo "$(date '+%F %T') 已自动更新 ${old:0:8} -> ${new:0:8} 并重启 $inst"
       else
         echo "$(date '+%F %T') 新版本构建失败，保留旧版本（${old:0:8}）"
@@ -605,17 +656,32 @@ cmd_ui() {
       fi
       ;;
     start)
-      [ -x "$bin" ] || cmd_ui build
+      local inst
+      inst="$(installed_app_path)"
+      if [ ! -d "$inst" ]; then
+        # 尚未安装（或只有仓库构建暂存）：统一走 install，复制到规范路径并清理暂存
+        [ -x "$bin" ] || cmd_ui build
+        cmd_ui install
+        return $?
+      fi
+      stop_all_ramcache_instances
       retire_independent_agents
+      remove_staging_app "$app" "$inst"
+      refresh_launch_services "$inst"
       if launchctl print "gui/$u/local.wb.ram-monitor" >/dev/null 2>&1; then
-        launchctl kickstart "gui/$u/local.wb.ram-monitor" 2>/dev/null || true
+        launchctl kickstart -k "gui/$u/local.wb.ram-monitor" 2>/dev/null || open -g "$inst" 2>/dev/null || true
+      elif launchctl bootstrap "gui/$u" "$agent" 2>/dev/null; then
+        :
       else
-        open -g "$app" 2>/dev/null || true
+        launchctl unload "$agent" 2>/dev/null || true
+        launchctl load "$agent" 2>/dev/null || true
+        sleep 1
+        pgrep -x RAMCacheManager >/dev/null 2>&1 || open -g "$inst" 2>/dev/null || true
       fi
       ;;
     stop)
       launchctl bootout "gui/$u/local.wb.ram-monitor" 2>/dev/null || true
-      pkill -x RAMCacheManager 2>/dev/null || true
+      stop_all_ramcache_instances
       ;;
     status)
       pgrep -fl RAMCacheManager || echo "RAMCacheManager 主 App 未运行"

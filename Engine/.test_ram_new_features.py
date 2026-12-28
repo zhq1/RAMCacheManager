@@ -216,6 +216,27 @@ class TestDirKnowledgeAndAppDelivery(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_f08_single_canonical_install_no_duplicate_app(self):
+        """回归：安装入口必须统一到规范安装路径，禁止仓库 build/Release 副本成为第二个 App/实例。"""
+        sh = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
+        inst = read(os.path.join(ROOT, "Scripts", "安装.command"))
+        for needle in ("installed_app_path()", "stop_all_ramcache_instances",
+                       "remove_staging_app()", "refresh_launch_services()"):
+            self.assertIn(needle, sh, needle)
+        # 安装脚本不得再把 LaunchAgent 指向仓库构建暂存副本，必须走 ui install（复制到规范路径）
+        self.assertNotIn("s|__APP__|$APP|g", inst)
+        self.assertIn('bash "$REPO/Scripts/内存盘.command" ui install', inst)
+        # ui start 不得直接打开仓库构建副本，避免与已安装副本双开
+        self.assertNotIn('open -g "$app"', sh)
+        # 设置页「开机自启」由 App 传入实际运行 bundle 路径，禁止引擎默认回写仓库路径
+        core = read(os.path.join(ROOT, "Sources", "App", "RamMonitorCore.swift"))
+        self.assertIn('out["WB_RAM_APP_BUNDLE"] = Bundle.main.bundleURL.path', core)
+        # 两个安装入口必须语法合法
+        for f in ("内存盘.command", "安装.command"):
+            r = subprocess.run(["/bin/bash", "-n", os.path.join(ROOT, "Scripts", f)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

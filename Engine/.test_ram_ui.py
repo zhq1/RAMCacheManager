@@ -1427,13 +1427,16 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         install = read(os.path.join(ROOT, "Scripts", "安装.command"))
         self.assertIn("local.wb.ram-monitor.plist", install)
         self.assertIn("wb-superseded", install)
-        self.assertNotIn('[ -e "$old.wb-superseded" ] || mv', install,
-                         "旧备份存在时也必须移走当前独立守护 plist，避免重启被再次加载")
-        self.assertIn('mv -f "$old" "$old.wb-superseded"', install)
         helper = read(os.path.join(ROOT, "Scripts", "内存盘.command"))
         self.assertIn("retire_independent_agents", helper)
         self.assertGreaterEqual(helper.count("retire_independent_agents"), 4,
                                 "install/autoupdate/start 均需停用独立守护，保持主程序单一托管")
+        # 安装脚本唯一入口委托 ui install 统一执行 retire_independent_agents；
+        # 旧备份存在时也必须移走当前独立守护 plist，避免重启被再次加载
+        self.assertIn('bash "$REPO/Scripts/内存盘.command" ui install', install)
+        self.assertIn('mv -f "$f" "$f.wb-superseded"', helper)
+        self.assertNotIn('[ -e "$f.wb-superseded" ] || mv', helper,
+                         "旧备份存在时也必须移走当前独立守护 plist，避免重启被再次加载")
 
     def test_u41_default_chrome_only_default_and_social_all_accounts(self):
         d = json.loads(self._run("--identities").stdout)

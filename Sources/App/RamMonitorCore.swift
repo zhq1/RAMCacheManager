@@ -1061,6 +1061,9 @@ final class MonitorModel: ObservableObject {
                 }
             }
         }
+        // 将当前运行 App 的 bundle 路径传给引擎助手：设置页「开机自启」写入的 LaunchAgent
+        // 必须指向实际安装副本（/Applications 或 ~/Applications），不得回写仓库 build/Release。
+        out["WB_RAM_APP_BUNDLE"] = Bundle.main.bundleURL.path
         return out
     }
 

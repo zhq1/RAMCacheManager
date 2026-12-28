@@ -8,7 +8,8 @@
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 RAM_HOME="${WB_RAM_HOME:-$HOME/Library/Application Support/RAMCacheManager}"
-APP="$REPO/build/Release/RAMCacheManager.app"
+APP="$REPO/build/Release/RAMCacheManager.app"   # 构建暂存（仅中间产物，安装后由 ui install 清理）
+if [ -w /Applications ]; then INST="/Applications/RAMCacheManager.app"; else INST="$HOME/Applications/RAMCacheManager.app"; fi
 U="$(id -u)"
 export WB_RAM_HOME="$RAM_HOME"
 export WB_REPO="$REPO"
@@ -177,28 +178,13 @@ fi
 echo "== 1/6 构建 SwiftUI 主 App =="
 bash "$REPO/Scripts/内存盘.command" ui build || exit 1
 
-echo "== 2/6 主 App LaunchAgent（全部子守护由主程序统一托管） =="
-# 清理历史遗留的独立守护与过期备份；当前独立条目移走为 .wb-superseded（保留最近一份，不累积）
+echo "== 2/6 主 App 安装到规范路径 + LaunchAgent（唯一入口，禁止仓库副本再启动） =="
+# 历史遗留的独立守护与过期备份统一由 ui install 内的 retire_independent_agents 处理；
+# 主 App 安装只走 `内存盘.command ui install`：复制到 /Applications（或 ~/Applications）、
+# 写入指向规范副本的 LaunchAgent、清理仓库 build/Release 暂存副本，避免出现两份 App。
 rm -f "$HOME"/Library/LaunchAgents/local.wb.*.plist.wb-superseded 2>/dev/null || true
-for old in "$HOME"/Library/LaunchAgents/local.wb.*.plist; do
-  [ -f "$old" ] || continue
-  name="$(basename "$old")"
-  case "$name" in
-    local.wb.ram-monitor.plist|local.wb.ram-autoupdate.plist) continue ;;
-  esac
-  launchctl bootout "gui/$U/${name%.plist}" 2>/dev/null || true
-  mv -f "$old" "$old.wb-superseded"
-  echo "  已停用旧守护 $name"
-done
-tpl="$REPO/LaunchAgents/local.wb.ram-monitor.plist"
-dst="$HOME/Library/LaunchAgents/local.wb.ram-monitor.plist"
-sed -e "s|__REPO__|$REPO|g" -e "s|__HOME__|$HOME|g" -e "s|__APP__|$APP|g" "$tpl" > "$dst"
-launchctl bootout "gui/$U/local.wb.ram-monitor" 2>/dev/null || true
-if ! launchctl bootstrap "gui/$U" "$dst" 2>/dev/null; then
-  launchctl unload "$dst" 2>/dev/null || true
-  launchctl load "$dst" 2>/dev/null || true
-fi
-echo "  local.wb.ram-monitor.plist（主程序崩溃自动拉起，手动正常退出不重启）"
+bash "$REPO/Scripts/内存盘.command" ui install || { echo "错误：主 App 安装失败" >&2; exit 1; }
+echo "  local.wb.ram-monitor.plist（指向 ${INST}；崩溃自动拉起，手动正常退出不重启）"
 
 echo "== 3/6 显存卷 root 守护（仅此步需一次管理员授权；无 GPU 自动跳过） =="
 if [ "${WB_INSTALL_SKIP_VRAM:-0}" = "1" ]; then
@@ -214,12 +200,21 @@ install_chrome_extension || echo "  警告：Chrome 扩展部署失败（不影�
 
 echo "== 5/6 自检 =="
 echo "  状态目录：$RAM_HOME"
-echo "  App：$([ -d "$APP" ] && echo 就绪 || echo 缺失)"
+echo "  App（规范安装副本）：$([ -d "$INST" ] && echo "就绪 $INST" || echo "缺失 $INST")"
+echo "  仓库构建暂存副本：$([ -d "$APP" ] && echo "仍存在（异常，请检查权限）" || echo "已清理（无重复 App）")"
 echo "  显存守护：$(launchctl print system/local.wb.ram-vramfs >/dev/null 2>&1 && echo 已加载 || echo 未加载/无GPU跳过)"
 echo "  显存卷开关：默认关闭（App → 设置 → 显存卷 打开即挂载，无需密码）"
 echo "  Chrome 扩展配置：$RAM_HOME/chrome_ext_variant.json"
 
-echo "== 6/6 启动主 App =="
-bash "$REPO/Scripts/内存盘.command" ui start
+echo "== 6/6 确认主 App 运行（单实例，仅规范副本） =="
+n="$(pgrep -x RAMCacheManager 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$n" = "1" ]; then
+  echo "  主 App 已在运行：$(pgrep -fl "RAMCacheManager.app/Contents/MacOS/RAMCacheManager" | head -1 | cut -c1-160)"
+else
+  if [ "$n" -gt 1 ]; then
+    echo "  检测到 ${n} 个主 App 实例，重启为单实例…"
+  fi
+  bash "$REPO/Scripts/内存盘.command" ui start
+fi
 
 echo "完成。全部安装步骤已合并到本脚本（显存守护、内存盘/浏览器扩展示例、主守护与统一托管）。"
