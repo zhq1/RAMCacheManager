@@ -41,6 +41,9 @@ EXCLUDE_PARTS = frozenset((
 ))
 
 
+_MOD_CACHE = {}
+
+
 def _load_mod(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
     mod = importlib.util.module_from_spec(spec)
@@ -48,12 +51,22 @@ def _load_mod(name, filename):
     return mod
 
 
+def _cached_mod(name, filename):
+    """模块级缓存：daemon 每轮都 _parts()/_social()/_load_mod(tier)，进程内源码不变，
+    重复 exec_module 每轮多 3 次完整加载。缓存按 name 复用同一模块实例。"""
+    mod = _MOD_CACHE.get(name)
+    if mod is None:
+        mod = _load_mod(name, filename)
+        _MOD_CACHE[name] = mod
+    return mod
+
+
 def _parts():
-    return _load_mod("wb_coord_parts", ".ram_partitions.py")
+    return _cached_mod("wb_coord_parts", ".ram_partitions.py")
 
 
 def _social():
-    return _load_mod("wb_coord_social", ".ram_social.py")
+    return _cached_mod("wb_coord_social", ".ram_social.py")
 
 
 def _read_state():
@@ -387,7 +400,7 @@ def purge_trash_all():
     if not PURGE_TRASH:
         return out
     try:
-        sh = _load_mod("wb_coord_selfheal", ".ram_selfheal.py")
+        sh = _cached_mod("wb_coord_selfheal", ".ram_selfheal.py")
         lines = sh._mount_lines()
         for _dev, mp, _opt in sh._ram_volumes(lines):
             freed, removed = sh.purge_trash_dir(mp)

@@ -233,10 +233,38 @@ def _real_mounted(path):
         return False
 
 
+_STATUS_CACHE = {"ts": 0.0, "val": None}
+_STATUS_CACHE_TTL = 3.0
+
+
+def _status_cached(now=None):
+    """vramfs_status.json 微缓存：单轮 enforce 会重复读 10+ 次，3s 内复用同一份。
+
+    守护每 2s 才写一次状态，3s 缓存不会掩盖配额/占用的真实变化；测试隔离模式下
+    每个用例重写状态文件，缓存键含 mtime 以避免跨用例串数据。
+    """
+    now = time.time() if now is None else now
+    path = status_path()
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        mt = 0.0
+    key = "%s|%s" % (path, mt)
+    if (_STATUS_CACHE["val"] is not None
+            and _STATUS_CACHE.get("key") == key
+            and now - _STATUS_CACHE["ts"] < _STATUS_CACHE_TTL):
+        return _STATUS_CACHE["val"]
+    d = _load_json(path, {})
+    _STATUS_CACHE["ts"] = now
+    _STATUS_CACHE["key"] = key
+    _STATUS_CACHE["val"] = d
+    return d
+
+
 def vram_active(now=None):
     """显存优先层是否生效：守护心跳新鲜 + enabled + mounted + 挂载点真实存在。"""
     now = time.time() if now is None else now
-    d = _load_json(status_path(), {})
+    d = _status_cached(now)
     if not isinstance(d, dict) or not d.get("daemon"):
         return False, "显存守护未就绪"
     if not d.get("enabled"):
@@ -256,7 +284,7 @@ def vram_active(now=None):
 
 def vram_free_mib():
     """按守护状态计算显存卷还可写入的容量（扣除当前已用与安全余量）。"""
-    d = _load_json(status_path(), {})
+    d = _status_cached()
     if not isinstance(d, dict):
         return 0.0
     try:
@@ -390,7 +418,7 @@ def _ext_group(filename):
 
 def vram_cap_mib():
     """显存卷硬上限（守护探测的设备可分配上限），未知则 0。"""
-    d = _load_json(status_path(), {})
+    d = _status_cached()
     try:
         return max(0.0, float(d.get("hard_limit_mib") or 0)) if isinstance(d, dict) else 0.0
     except (TypeError, ValueError):
