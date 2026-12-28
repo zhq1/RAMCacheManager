@@ -784,6 +784,39 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.qq_pic))
         self.assertNotIn("_cross_borrow", os.readlink(self.qq_pic))
 
+    def test_t28_registered_candidate_skips_dir_size_remeasure(self):
+        """T28：已登记 smap 且目标存在 → 跳过 _dir_size 重测，信任登记体积；目标消失回退重测。"""
+        t = self.tier
+        # 第一轮：全量登记（_dir_size 测量 + 写入 size_mib）
+        t.social_enforce(dry_run=False, active=True)
+        smap_path = t.social_map_path()
+        smap = json.load(open(smap_path, encoding="utf-8"))
+        self.assertTrue(smap, "首轮必须登记 social_vram_map")
+        any_key = next(iter(smap))
+        self.assertIn("size_mib", smap[any_key], "登记必须带体积缓存字段")
+        self.assertGreater(float(smap[any_key]["size_mib"]), 0.0)
+        # 第二轮：mock _dir_size，验证已登记候选不再触发全量 walk
+        calls = []
+        real = t._dir_size
+        def spy(path, limit=1 << 34):
+            calls.append(path)
+            return real(path, limit=limit)
+        t._dir_size = spy
+        try:
+            t.social_enforce(dry_run=False, active=True)
+        finally:
+            t._dir_size = real
+        self.assertEqual(calls, [], "已登记且目标存在的候选不得重测体积")
+        # 第三轮：目标目录消失（显存易失）→ 回退重测
+        shutil.rmtree(t.social_vram_root(), ignore_errors=True)
+        calls.clear()
+        t._dir_size = spy
+        try:
+            t.social_enforce(dry_run=False, active=True)
+        finally:
+            t._dir_size = real
+        self.assertTrue(calls, "目标消失必须回退重测体积")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

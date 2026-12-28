@@ -1283,17 +1283,24 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         quota, used = 0.0, 0.0
     left = max(0.0, vram_free_mib())
     cap = max(0.0, vram_cap_mib())
-    total_demand = 0.0   # 诊断：全部候选体积
     pending = 0.0        # 尚未入显存的候选体积（需额外配额）
     placed = 0
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
-        size = _dir_size(src, limit=4 << 30) / 1048576.0
-        total_demand += size
         key = ent["key"]
         target = os.path.abspath(os.path.join(vroot, rkey, rel))
+        # O2 体积缓存：已登记 smap 且目标目录存在 → 信任登记体积，跳过全量 walk。
+        # 显存易失由 backing 恢复保障（目标消失→回退重测/恢复），不掩盖数据丢失。
+        rec = smap.get(src)
+        if isinstance(rec, dict) and rec.get("target") == target and os.path.isdir(target):
+            size = float(rec.get("size_mib") or 0.0)
+        else:
+            size = _dir_size(src, limit=4 << 30) / 1048576.0
         if _is_social_vram_link(src, rel, vroot):
-            smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind}
+            if isinstance(rec, dict):
+                rec["size_mib"] = round(size, 2)
+            smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
+                         "size_mib": round(size, 2)}
             placed += 1
             # 显存卷服务重建后数据易失：从 backing 恢复，恢复不了改链回 backing，保证 0 悬空
             if not dry_run and not os.path.isdir(target):
@@ -1367,7 +1374,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             errors.append((key, "改链失败: %r" % (e,)))
             _remove_tree(target)
             continue
-        smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind}
+        smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
+                     "size_mib": round(size, 2)}
         placed += 1
         left = max(0.0, left - size)
         actions.append((key, "wx_ramdisk->vram" if was_linked else "disk->vram", "ok"))
@@ -1380,8 +1388,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         _atomic_write(social_demand_path(),
                       {"demand_mib": round(demand, 1), "ts": now,
                        "candidates": len(cands), "placed": placed,
-                       "pending_mib": round(pending, 1),
-                       "total_demand_mib": round(total_demand, 1)})
+                       "pending_mib": round(pending, 1)})
     return {"candidates": len(cands), "placed": placed,
             "demand_mib": round(demand, 1), "actions": actions,
             "errors": errors, "skipped": skipped}
