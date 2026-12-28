@@ -505,7 +505,7 @@ def daemon(interval=60):
             # 显存优先智能缓存放置层：随显存卷状态自动升/降层与 LRU；任何异常不阻塞协同调度
             if os.environ.get("WB_RAM_VRAM_TIER", "1") != "0":
                 try:
-                    _tier_mod = _load_mod("wb_vram_tier", ".ram_vram_tier.py")
+                    _tier_mod = _cached_mod("wb_vram_tier", ".ram_vram_tier.py")
                     _tier_mod.enforce()
                 except Exception as e:
                     sys.stderr.write("[coordinator] vram_tier: %s\n" % e)

@@ -1141,6 +1141,29 @@ def _tier_social_mod():
     return mod
 
 
+_TIER_SOCIAL_MOD_CACHE = {}
+
+
+def _tier_social_mod_cached():
+    """社交模块实例缓存：daemon 每轮都 exec_module(.ram_social.py) 浪费编译/初始化。
+
+    缓存键含 .ram_social.py 的 mtime：源码更新后自动重编译，不影响开发迭代。
+    测试用例以独立实例加载（load("wb_social_vram_test", ...)），不经过本函数。
+    """
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_social.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        mt = 0.0
+    key = "%s|%s" % (p, mt)
+    mod = _TIER_SOCIAL_MOD_CACHE.get(key)
+    if mod is None:
+        mod = _tier_social_mod()
+        _TIER_SOCIAL_MOD_CACHE.clear()
+        _TIER_SOCIAL_MOD_CACHE[key] = mod
+    return mod
+
+
 def social_vram_root():
     return os.path.join(vram_mnt(), SOCIAL_DIR)
 
@@ -1245,14 +1268,14 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 "actions": actions, "errors": errors, "skipped": skipped}
     if active is None:
         active, _ = vram_active(now)
-    m = _tier_social_mod()
+    m = _tier_social_mod_cached()
     run = m.identity_running_map(m.roots())
     cands = social_candidate_entries(m, run)
     smap = _load_json(social_map_path(), {})
     if not isinstance(smap, dict):
         smap = {}
     vroot = social_vram_root()
-    st = _load_json(status_path(), {}) or {}
+    st = _status_cached(now) or {}
     try:
         quota = float(st.get("quota_mib") or 0.0)
         used = float(st.get("used_mib") or 0.0)
@@ -1593,7 +1616,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     # 3) LRU 淘汰：显存占用逼近配额时把最久未用的受管项迁回内存盘（受内存盘预算约束）
     evicted = []
     if active and not dry_run:
-        d = _load_json(status_path(), {})
+        d = _status_cached(now)
         try:
             quota = float(d.get("quota_mib") or 0)
             used = float(d.get("used_mib") or 0)
