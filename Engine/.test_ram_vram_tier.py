@@ -710,8 +710,8 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertEqual(m.dangling_links(r), [])
         self.assertTrue(os.path.isdir(src))
 
-    def test_t24_inactive_vram_keeps_physical_and_used_reduces_demand(self):
-        """T24：显存不可用时保持物理/内存盘；used 升高时 demand 相应下降。"""
+    def test_t24_inactive_vram_keeps_physical_and_used_tracks_demand(self):
+        """T24：显存不可用时保持物理/内存盘；demand=used+pending 随 used 同步。"""
         t = self.tier
         t.social_enforce(dry_run=False, active=False)
         self.assertFalse(os.path.islink(self.qq_cache))
@@ -719,7 +719,8 @@ class VramSocialTierTests(unittest.TestCase):
         with open(os.path.join(self.qq_cache, "big.bin"), "wb") as f:
             f.write(b"Y" * (1 << 20))
         t.social_enforce(dry_run=False, active=True)
-        d1 = json.load(open(t.social_demand_path(), encoding="utf-8"))["demand_mib"]
+        f1 = json.load(open(t.social_demand_path(), encoding="utf-8"))
+        d1 = f1["demand_mib"] - f1["pending_mib"]
         st_path = t.status_path()
         with open(st_path, encoding="utf-8") as f:
             st = json.load(f)
@@ -727,8 +728,35 @@ class VramSocialTierTests(unittest.TestCase):
         with open(st_path, "w", encoding="utf-8") as f:
             json.dump(st, f)
         t.social_enforce(dry_run=False, active=True)
-        d2 = json.load(open(t.social_demand_path(), encoding="utf-8"))["demand_mib"]
-        self.assertAlmostEqual(d1 - d2, 0.5, places=1)
+        f2 = json.load(open(t.social_demand_path(), encoding="utf-8"))
+        d2 = f2["demand_mib"] - f2["pending_mib"]
+        # demand_mib = used + pending；剥离 pending 后 used 增加 0.5 → 分量增加 0.5
+        self.assertAlmostEqual(d2 - d1, 0.5, places=1)
+
+    def test_t26_pending_large_chat_images_drive_quota_growth(self):
+        """T26：已迁 used 高于旧总需求时，未迁 40MiB 聊天图仍须上报 demand 并驱动扩容。"""
+        t = self.tier
+        d = load("wb_vram_daemon_test", ".ram_vramfs_daemon.py")
+        # 模拟真实环境：used=100.75MiB / quota=128MiB，未迁聊天图片 40MiB > 余量 27.25MiB
+        st_path = t.status_path()
+        with open(st_path, encoding="utf-8") as f:
+            st = json.load(f) if os.path.exists(st_path) else {}
+        st.update({"used_mib": 100.75, "quota_mib": 128.0,
+                   "enabled": True, "mounted": True, "updated": time.time(),
+                   "heartbeat": time.time()})
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        with open(os.path.join(self.wx_sns, "chat.jpg"), "wb") as f:
+            f.write(b"Z" * (40 << 20))
+        rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        demand_file = json.load(open(t.social_demand_path(), encoding="utf-8"))
+        self.assertGreaterEqual(demand_file["demand_mib"], 140.0)
+        self.assertGreater(demand_file["pending_mib"], 39.0)
+        q, _ = d.plan_auto({"samples": [100.75] * 50}, 100.75, 128, 1024,
+                           1000.0, sample=False,
+                           demand_mib=demand_file["demand_mib"])
+        self.assertGreaterEqual(q, 176, "demand 必须驱动配额突破 128MiB 死锁")
 
     def test_t25_vram_service_rebuild_recovers_from_backing_zero_dangling(self):
         """T25：显存服务重建清空后，逐条从 backing 恢复；无 backing 回退物理空目录，0 悬空。"""
@@ -743,6 +771,18 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertEqual(m.dangling_links(r), [], "服务重建后必须 0 悬空")
         self.assertTrue(os.path.isfile(os.path.join(
             os.path.realpath(self.qq_cache), "blob.bin")))
+
+    def test_t27_cross_borrow_dangling_link_heals_and_keeps_chat_usable(self):
+        """T27：历史 _cross_borrow 悬空链自愈回退物理 backing，运行中 QQ 图片目录 0 悬空。"""
+        m = self.social
+        r = [x for x in m.roots() if x["key"] == "qq"][0]
+        shutil.rmtree(self.qq_pic)
+        os.symlink("/Volumes/RAMcache/_cross_borrow/dead/beef", self.qq_pic)
+        self.assertIn(self.qq_pic, m.dangling_links(r))
+        self.assertGreaterEqual(m.heal_dangling_links(r), 1)
+        self.assertEqual(m.dangling_links(r), [])
+        self.assertTrue(os.path.isdir(self.qq_pic))
+        self.assertNotIn("_cross_borrow", os.readlink(self.qq_pic))
 
 
 if __name__ == "__main__":

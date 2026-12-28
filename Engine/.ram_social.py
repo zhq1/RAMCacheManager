@@ -716,7 +716,8 @@ def _discover_managed_links(r):
                     link = os.readlink(p)
                 except OSError:
                     continue
-                if MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link:
+                if (MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link
+                        and "/_cross_borrow/" not in link):
                     continue
                 rel = _rel_of_path(r, p)
                 if not rel:
@@ -827,6 +828,22 @@ def heal_dangling_links(r):
         if rel not in planned:
             if _restore_link_to_physical(r, rel, src, back, ram):
                 fixed += 1
+            continue
+        if "_cross_borrow/" in link:
+            # 历史 coordinator 跨卷借调链：内存盘重建后目标永久丢失，导致运行中 QQ 图片
+            # 加载失败（ENOENT）。直接回退物理 backing，保证聊天读写永不悬空。
+            dest = back
+            if not os.path.isdir(dest):
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except OSError:
+                    continue
+            try:
+                os.unlink(src)
+                os.symlink(os.path.relpath(dest, os.path.dirname(src)), src)
+                fixed += 1
+            except OSError:
+                pass
             continue
         if MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link:
             continue  # 非本程序托管软链，绝不接管

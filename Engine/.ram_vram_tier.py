@@ -1232,12 +1232,13 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         quota, used = 0.0, 0.0
     left = max(0.0, vram_free_mib())
     cap = max(0.0, vram_cap_mib())
-    total_demand = 0.0
+    total_demand = 0.0   # 诊断：全部候选体积
+    pending = 0.0        # 尚未入显存的候选体积（需额外配额）
     placed = 0
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         size = _dir_size(src, limit=4 << 30) / 1048576.0
-        total_demand += size  # 含可重建缓存图片：驱动守护扩容以容纳聊天图/朋友圈广告图
+        total_demand += size
         key = ent["key"]
         target = os.path.abspath(os.path.join(vroot, rkey, rel))
         if _is_social_vram_link(src, rel, vroot):
@@ -1262,6 +1263,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             continue
         if not active:
             continue
+        pending += size  # 待迁入体积：与已迁 used 相加得到显存卷目标总容量
         if cap > 0 and size > cap:
             skipped.append({"key": key, "path": src, "category": ent["category"],
                             "size_mib": round(size, 2),
@@ -1318,12 +1320,17 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         placed += 1
         left = max(0.0, left - size)
         actions.append((key, "wx_ramdisk->vram" if was_linked else "disk->vram", "ok"))
-    demand = max(0.0, total_demand - used)
+    # demand_mib 语义 = 显存卷目标总容量 = 已迁占用 used + 尚未迁入的候选体积 pending。
+    # 旧口径 total_demand - used 会把已迁占用扣掉：已迁满后 demand 归零，大体积未迁候选
+    # （如 40MiB 聊天图片）永远等不到需求驱动扩容，形成死锁。
+    demand = max(used, used + pending)
     if not dry_run:
         _atomic_write(social_map_path(), smap)
         _atomic_write(social_demand_path(),
                       {"demand_mib": round(demand, 1), "ts": now,
-                       "candidates": len(cands), "placed": placed})
+                       "candidates": len(cands), "placed": placed,
+                       "pending_mib": round(pending, 1),
+                       "total_demand_mib": round(total_demand, 1)})
     return {"candidates": len(cands), "placed": placed,
             "demand_mib": round(demand, 1), "actions": actions,
             "errors": errors, "skipped": skipped}
