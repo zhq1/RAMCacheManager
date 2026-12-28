@@ -318,7 +318,16 @@ final class VramVolumeModel: ObservableObject {
                         self?.message = "显存卷守护已安装，可用开关直接启动（不再需要密码）"
                     }
                 } else {
-                    let t = outText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // osascript 授权失败时输出常含多行重复 policy 报错；按行去重再截断，避免重复拼接。
+                    let seen = NSMutableSet()
+                    let lines = outText.split(separator: "\n").compactMap { line -> String? in
+                        let s = line.trimmingCharacters(in: .whitespaces)
+                        guard !s.isEmpty else { return nil }
+                        if seen.contains(s) { return nil }
+                        seen.add(s)
+                        return s
+                    }
+                    let t = lines.joined(separator: "；")
                     self?.message = "安装未完成：\(t.isEmpty ? "已取消或授权失败" : String(t.prefix(120)))"
                 }
                 self?.lastSignature = ""
