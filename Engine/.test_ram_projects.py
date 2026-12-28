@@ -1265,6 +1265,16 @@ class TestKernelIo(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(fbdir, "ram_io_phys_kernel.json")))
             ps = m.physical_kernel_summary(now=t0 + 3)
             self.assertTrue(ps.get("ok"))
+            # 主路径恢复可写后：自动收回并删除兜底副本，停止在物理盘保留 runtime
+            m.KERNEL_RUNTIME = os.path.join(base, "ram", "ram_io_kernel.json")
+            m.PHYS_KERNEL_RUNTIME = os.path.join(base, "ram", "ram_io_phys_kernel.json")
+            self.addCleanup(os.environ.pop, "WB_RAM_IO_RUNTIME_FALLBACK_DIR", None)
+            k3 = m.kernel_sample(now=t0 + 4, raw=raw2)
+            self.assertTrue(os.path.isfile(m.KERNEL_RUNTIME), "主路径恢复后应写回内存盘 runtime")
+            self.assertFalse(os.path.exists(os.path.join(fbdir, "ram_io_kernel.json")),
+                             "主路径恢复后必须清理兜底 runtime，避免持续写物理盘")
+            # 兜底目录中已无更新的 kernel 数据：主路径文件为最新且可正常读取
+            self.assertAlmostEqual(k3["today_read_mib"], round((2 * 1048576) / 1048576.0, 2), places=2)
 
 
 class TestDiskIoParse(unittest.TestCase):

@@ -157,6 +157,7 @@ class VramfsDaemon(object):
         self.device_info = {}
         self.last_probe = 0.0
         self.stopping = False
+        self.last_gc = 0.0
         self.known_hard_mib = 0
         self.was_auto = True
         os.makedirs(self.state_dir, exist_ok=True)
@@ -351,6 +352,33 @@ class VramfsDaemon(object):
         except Exception:
             pass
 
+    def cleanup_legacy_artifacts(self, now):
+        """清理显存卷内历史测试/异常中断遗留文件（root 才能删的 .bench* 基准残留、tmp 文件）。"""
+        if now - self.last_gc < 60.0:
+            return
+        self.last_gc = now
+        removed = 0
+        freed = 0
+        try:
+            names = os.listdir(self.mount_point)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith(".bench") or ".tmp." in name or name.endswith(".tmp")):
+                continue
+            p = os.path.join(self.mount_point, name)
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    continue
+                sz = os.lstat(p).st_size
+                os.unlink(p)
+                removed += 1
+                freed += sz
+            except OSError:
+                continue
+        if removed:
+            self.log("清理显存卷遗留文件 %d 个，释放 %.1f MiB" % (removed, freed / 1048576.0))
+
     # ---------- status ----------
     def base_status(self, desired, enabled, mounted, stats, now):
         stats = stats or {}
@@ -453,6 +481,8 @@ class VramfsDaemon(object):
             self.write_status(st, force=True)
             return
 
+        if self.is_mounted():
+            self.cleanup_legacy_artifacts(now)
         stats = read_json(self.stats_path, {}) or {}
         hard = int(stats.get("hard_limit_mib") or 0)
         if hard > 0:
@@ -509,6 +539,7 @@ class VramfsDaemon(object):
             mounted = True
             self.log("已挂载显存卷 %s quota=%dMiB" % (self.mount_point, self.quota_mib))
             self.last_error = ""
+            self.cleanup_legacy_artifacts(now)
 
         st = self.base_status(desired, True, mounted, stats, now)
         st["quota_mib"] = self.quota_mib

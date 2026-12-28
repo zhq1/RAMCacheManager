@@ -13,6 +13,28 @@ U="$(id -u)"
 export WB_RAM_HOME="$RAM_HOME"
 export WB_REPO="$REPO"
 
+# 动态解析 Python 3（与 Scripts/内存盘.command 同口径，避免把 /usr/bin/python3 写死进 LaunchDaemon）
+resolve_python() {
+  local _p
+  if [ -n "${WB_RAM_PYTHON:-}" ] && "${WB_RAM_PYTHON}" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo "${WB_RAM_PYTHON}"; return 0
+  fi
+  for _p in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+            /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+            "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$_p" ] && [ -x "$_p" ] && [ "$_p" != "/usr/bin/python3" ] || continue
+    "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1 \
+      && { echo "$_p"; return 0; }
+  done
+  if [ -x /usr/bin/python3 ] && { [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] \
+       || /usr/bin/xcode-select -p >/dev/null 2>&1; } \
+     && /usr/bin/python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    echo /usr/bin/python3; return 0
+  fi
+  command -v python3 2>/dev/null || echo /usr/bin/python3
+}
+PY="$(resolve_python)"
+
 # ---------- 显存卷 root 守护（原 安装显存卷.command 合并至此） ----------
 install_vram_daemon() {
   local src="$REPO/LaunchAgents/local.wb.ram-vramfs.plist"
@@ -22,7 +44,7 @@ install_vram_daemon() {
   [ -f "$src" ] || { echo "缺少模板：$src" >&2; return 1; }
   mkdir -p "$RAM_HOME/logs"
   # 无 GPU / 无 OpenCL 设备：不安装守护，按默认内存盘规则运行（不影响其它功能）
-  probe="$(/usr/bin/python3 -I -B "$REPO/Engine/.ram_vramfs.py" --probe 2>/dev/null || echo '[]')"
+  probe="$("$PY" -I -B "$REPO/Engine/.ram_vramfs.py" --probe 2>/dev/null || echo '[]')"
   case "$probe" in
     ""|"[]"|"null")
       echo "未检测到可用 GPU：跳过显存卷守护安装，按默认内存盘规则运行（显存卷不可用，不影响其它功能）。"
@@ -31,7 +53,7 @@ install_vram_daemon() {
   local tmp
   tmp="$(mktemp "${TMPDIR:-/tmp}/wb-vramfs-plist.XXXXXX")"
   trap 'rm -f "$tmp"' RETURN
-  sed -e "s|__REPO__|$REPO|g" -e "s|__RAM_HOME__|$RAM_HOME|g" "$src" > "$tmp"
+  sed -e "s|__REPO__|$REPO|g" -e "s|__RAM_HOME__|$RAM_HOME|g" -e "s|__PY__|$PY|g" "$src" > "$tmp"
   plutil -lint "$tmp" >/dev/null || return 1
   if [ "${WB_INSTALL_ALREADY_ROOT:-0}" = "1" ] && [ "$(id -u)" = "0" ]; then
     /bin/cp "$tmp" "$dst"

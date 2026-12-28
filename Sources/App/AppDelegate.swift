@@ -275,17 +275,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rtT = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.model.refreshRuntimeIO() }
         RunLoop.main.add(rtT, forMode: .common)
         runtimeIOTimer = rtT
-        let ioT = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in self?.model.refreshIO() }
+        let ioT = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in self?.model.refreshIO() }
         RunLoop.main.add(ioT, forMode: .common)
         ioTimer = ioT
         // 物理盘兜底：主路径已由 2s runtime 刷新覆盖，这里仅兜底旧 helper 缺少 phys_* 时的采样
-        let diskT = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in self?.model.refreshDiskIO() }
+        let diskT = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in self?.model.refreshDiskIO() }
         RunLoop.main.add(diskT, forMode: .common)
         diskTimer = diskT
         let cleanT = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in self?.tickPeriodicClean() }
         RunLoop.main.add(cleanT, forMode: .common)
         periodicCleanTimer = cleanT
-        let procT = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in self?.model.refreshProcLive() }
+        let procT = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in self?.model.refreshProcLive() }
         RunLoop.main.add(procT, forMode: .common)
         procLiveTimer = procT
         activity = ProcessInfo.processInfo.beginActivity(

@@ -36,6 +36,9 @@ DEFAULT_HTTP_CACHE = os.path.join(HOME, "Library/Caches/Google/Chrome/Default")
 STATE_FILE = os.environ.get(
     "WB_RAM_STATE_FILE", os.path.join(RAM_HOME, "日志", "chrome_ram_disk.state"))
 RAM_RESERVE_MIB = 1
+# 与 chrome_ram_disk.sh 同口径：外部程序安全余量 = max(8MiB, 有效峰值 5%)
+FREE_RESERVE_MIB = int(os.environ.get("WB_RAM_FREE_RESERVE_MIB", "8"))
+FREE_RATIO_PCT = int(os.environ.get("WB_RAM_FREE_RATIO_PCT", "5"))
 CHROME_CACHE_MIN_MIB = 48
 LOCK_FILE = os.path.join(RAM_HOME, "日志", ".ram_hud.lock")
 DESKTOP = os.path.join(HOME, "Desktop")
@@ -141,8 +144,8 @@ def read_ram_state():
 
 
 def free_target_mib(peak_total_mib):
-    """与 chrome_ram_disk.sh 同口径的外部程序可用余量目标。"""
-    return max(1, int(peak_total_mib or 0) * 0 // 100)
+    """与 chrome_ram_disk.sh 同口径的外部程序可用余量目标：max(8MiB, 峰值 5%)。"""
+    return max(FREE_RESERVE_MIB, int(peak_total_mib or 0) * FREE_RATIO_PCT // 100)
 
 
 def chrome_cache_limit_mib(total_mib, other_mib):
@@ -152,7 +155,8 @@ def chrome_cache_limit_mib(total_mib, other_mib):
     if total <= 0:
         return 0
     cache = max(CHROME_CACHE_MIN_MIB, total - other - RAM_RESERVE_MIB)
-    hard = max(CHROME_CACHE_MIN_MIB, total - 16)
+    reserve = max(16, free_target_mib(total))
+    hard = max(CHROME_CACHE_MIN_MIB, total - reserve)
     return min(cache, hard)
 
 

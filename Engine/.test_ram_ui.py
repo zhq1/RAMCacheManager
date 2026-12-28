@@ -1529,10 +1529,9 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         m = json.load(open(os.path.join(ROOT, "Resources", "daemon_manifest.json"), encoding="utf-8"))
         d = json.loads(self._run("--daemons-status").stdout)
         self.assertEqual(d["total"], len(m["daemons"]))
-        self.assertEqual(d["total"], 7)
         ids = {x["id"] for x in m["daemons"]}
         self.assertEqual(ids, {"chrome-watch", "apps", "social", "writeback",
-                               "shutdown-guard", "hud", "write-trace"})
+                               "shutdown-guard", "hud", "write-trace", "coordinator"})
 
     def test_u47_ui_wires_occupancy_three_flags_and_supervisor(self):
         cv = read(CONTENTVIEW)
@@ -3443,11 +3442,11 @@ class TestFolderDiscoveryAndRealMetrics(unittest.TestCase):
         self.assertEqual(desired(2500, 2048), 1472, "可用 2500 → 留 1024 后上限 1472（16MiB 对齐）")
         self.assertEqual(desired(1500, 2048), 0, "可用 <2048 必须返回 0（不挂载）")
         self.assertEqual(desired(4000, 4000), 2976, "可用 4000 → 房间上限 2976（16MiB 对齐）")
-        self.assertEqual(desired(7000, raw="bad"), 1, "非法下限忽略，自适应档位最小 1MiB")
-        self.assertEqual(desired(7000, raw="999999"), 1, "超界下限忽略")
+        self.assertEqual(desired(7000, raw="bad"), 8, "非法下限忽略，自适应档位最小 8MiB（安全余量）")
+        self.assertEqual(desired(7000, raw="999999"), 8, "超界下限忽略")
         with open(floor_path, "w", encoding="utf-8") as f:
             f.write("0\n")
-        self.assertEqual(desired(7000), 1, "无下限时最小 1MiB")
+        self.assertEqual(desired(7000), 8, "无下限时最小 8MiB（安全余量）")
         txt = read(script)
         for needle in ("capacity_floor_mib()", "apply_capacity_floor()", "capacity_floor_mib=%s"):
             self.assertIn(needle, txt, needle)
@@ -4206,13 +4205,13 @@ class TestWriteAttributionSafetyAndLearning(unittest.TestCase):
     def test_u144_write_attribution_and_trace_append_only(self):
         tr = read(os.path.join(ROOT, "Engine", ".ram_write_trace.py"))
         self.assertIn('with open(LOG, "a", encoding="utf-8") as f:', tr)
-        self.assertIn("if os.path.getsize(LOG) > 320 * 1024:", tr)
+        self.assertIn("if os.path.getsize(LOG) > 96 * 1024:", tr)
         self.assertNotIn('if len(lines) > 400:\n            lines = lines[-250:]', tr)
         pi = read(os.path.join(ROOT, "Engine", ".ram_proc_io.py"))
         self.assertIn("含页缓存重复写/内存盘写入/写放大", pi)
         self.assertIn('"metric": "logical-io-vs-physical"', pi)
         self.assertIn("physical_write_mib", pi)
-        # 追加写只递增不重写整文件；超 320 KiB 才裁剪一次
+        # 追加写只递增不重写整文件；超 96 KiB 才裁剪一次
         script = r"""
 import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("tr", os.path.join(os.environ["T_ENGINE"], ".ram_write_trace.py"))
@@ -6472,7 +6471,7 @@ print("DEADLOCK_FIX_SELFTEST_OK %.2fs" % (time.monotonic() - t0))
                        'SectionCard(title: "分软件实时"',
                        'Text("↑ \\(fmtRate(rr))")',
                        'Text("↓ \\(fmtRate(rw))")',
-                       '.font(.system(size: 12, weight: .semibold))'):
+                       '.font(.system(size: 12, weight: .bold, design: .monospaced))'):
             self.assertIn(needle, core, needle)
         self.assertNotIn('Text(live.map { "\\($0.id) \\(fmtRate(max($0.readRate, $0.writeRate)))" }', core)
         code = r"""
@@ -6905,8 +6904,10 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("split(separator: \" \").map(String.init)", src)
         self.assertIn("out.sorted { $0.swappedMiB > $1.swappedMiB }", src)
         self.assertIn("@Published var swapTop: [SwapProc] = []", src)
-        self.assertIn("func collectSwapTop(limit: Int = 4, candidates: Int = 18)", src)
-        self.assertIn("RSS Top 18", src)
+        self.assertIn("func collectSwapTop(limit: Int = 4, candidates: Int = 8)", src)
+        self.assertIn("RSS Top 8", src)
+        self.assertNotIn('URL(fileURLWithPath: "/sbin/mount")', src)
+        self.assertIn("getfsstat(nil, 0, MNT_NOWAIT)", src)
 
     def test_v08_daily_stats_crash_safe_wal(self):
         """V08：显存今日累计写崩溃安全 WAL 并在启动时按同日最大值恢复。"""
@@ -6917,13 +6918,14 @@ class TestVirtualMemoryCards(unittest.TestCase):
         self.assertIn("static let totalsPersistDelay: TimeInterval = 0.5", vram_src)
         self.assertIn("当日累计 WAL 未落盘", read(SRC))
 
-    def test_v09_collect_volumes_parses_mount_paths_with_spaces(self):
-        """V09：/sbin/mount 挂载路径含空格（Application Support）时不得被截断。"""
+    def test_v09_collect_volumes_uses_getfsstat_no_subprocess(self):
+        """V09：collectVolumes 改用 getfsstat syscall（零子进程），不再拉起 /sbin/mount 解析文本。"""
         src = read(SRC)
-        self.assertIn('guard let on = s.range(of: " on ")', src)
-        self.assertIn('s[on.upperBound...].range(of: " (")', src)
-        self.assertIn('let path = String(s[on.upperBound..<par.lowerBound])', src)
-        self.assertNotIn('let f = line.split(separator: " ", omittingEmptySubsequences: true)', src)
+        self.assertIn("getfsstat(nil, 0, MNT_NOWAIT)", src)
+        self.assertIn("getfsstat(p.baseAddress", src)
+        self.assertIn("MNT_NODEV", src)
+        self.assertNotIn('URL(fileURLWithPath: "/sbin/mount")', src)
+        self.assertNotIn('guard let on = s.range(of: " on ")', src)
 
     def test_v07_real_vmmap_swapped_parse(self):
         """真机 vmmap TOTAL SWAPPED 列可解析为真实 MiB。"""
@@ -7039,15 +7041,21 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
                        'todayAvgReadBps', 'todayAvgWriteBps',
                        'rateColumn(arrow: "arrow.up.circle.fill"',
                        'rateColumn(arrow: "arrow.down.circle.fill"',
-                       'size: 17.5, weight: .heavy'):
+                       'size: 18.5, weight: .heavy',
+                       'Text(rate.isEmpty ? "—" : "实时 " + rate)',
+                       'size: 12, weight: .semibold',
+                       '读写量为主'):
             self.assertIn(needle, core, needle)
         for needle in ("struct CollapsibleBox", "DisclosureGroup(isExpanded:",
                        "private var showPartitions = false", "private var showSchedule = false",
                        "private var showProjects = false", "private var showClean = false"):
             self.assertIn(needle, core, needle)
         for needle in ("expanded: $showTierRows", "expanded: $showClients", "expanded: $showNotes",
-                       "usageDataText", "vol.dataMiB > 0", "todayHasStats", "今日累计 读取中"):
+                       "usageDataText", "vol.dataMiB > 0", "todayHasStats", "今日累计 读取中",
+                       "vramVolTierSource", "数据来源：显存优先放置层", "source: e.path", "source: s.path"):
             self.assertIn(needle, cv, needle)
+        for needle in ("ioVramSource", "显存盘数据来源："):
+            self.assertIn(needle, core, needle)
         vd = read(os.path.join(ROOT, "Engine", ".ram_vramfs_daemon.py"))
         for needle in ('"today_read_bytes"', '"today_write_bytes"', '"data_mib"', '"day"'):
             self.assertIn(needle, vd, needle)

@@ -776,6 +776,34 @@ struct VramVolumeMetricsCard: View {
                         StatusChip(icon: "magnifyingglass.circle.fill", label: "自动发现",
                                    value: tierDiscoverText, tint: cLightBlue, id: "vramChipDiscover")
                     }
+                    // 显存卷数据来源：明确列出哪些源目录被放置层放进显存卷（路径 → 卷内 _tier/auto_* 软链）
+                    let vramPlaced = vol.tierEntries.filter { $0.tier == "vram" }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.doc.fill")
+                                .font(.system(size: 11, weight: .bold)).foregroundColor(cPurple)
+                            Text("数据来源：显存优先放置层（自动发现/手动纳入的源目录 → 软链到卷内 _tier/auto_*，共 \(vramPlaced.count) 项目前在显存）")
+                                .font(.system(size: 11, weight: .semibold)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if vramPlaced.isEmpty {
+                            Text("• 当前无目录放入显存卷；下方「放置明细」列出每项源路径与去留原因")
+                                .font(.system(size: 10.5)).foregroundColor(cSub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(Array(vramPlaced.prefix(4))) { e in
+                                Text("• \(e.path) → \(e.category) · \(String(format: "%.1f", e.bytesMiB)) MiB")
+                                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(cText)
+                                    .lineLimit(2).truncationMode(.middle)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if vramPlaced.count > 4 {
+                                Text("• 其余 \(vramPlaced.count - 4) 项见下方放置明细（展开可查看全部源路径）")
+                                    .font(.system(size: 10.5)).foregroundColor(cSub)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("vramVolTierSource")
                     if !vol.tierEntries.isEmpty || !vol.tierSkipped.isEmpty {
                         let skippedNote = vol.tierSkipped.isEmpty ? "" : " · 未纳入 \(vol.tierSkipped.count) 项"
                         CollapsibleBox(title: "展开 \(vol.tierEntries.count) 项放置明细\(skippedNote)",
@@ -787,13 +815,15 @@ struct VramVolumeMetricsCard: View {
                                                  tag: "\(e.category) · \(e.tier == "vram" ? "显存" : (e.tier == "ram" ? "内存盘" : "物理盘"))",
                                                  value: String(format: "%.1f MiB", e.bytesMiB),
                                                  reason: e.reason.isEmpty ? e.status : e.reason,
-                                                 tint: tierTintColor(e.tier), id: "vramVolTierRow")
+                                                 tint: tierTintColor(e.tier), id: "vramVolTierRow",
+                                                 source: e.path)
                                 }
                                 ForEach(Array(vol.tierSkipped.prefix(4))) { s in
                                     TierEntryRow(icon: "exclamationmark.triangle.fill", name: s.name,
                                                  tag: "未纳入 · \(s.heat == "hot" ? "热写" : (s.realtime ? "实时" : "冷缓存"))",
                                                  value: String(format: "%.0f MiB", s.sizeMiB),
-                                                 reason: s.reason, tint: cAmber, id: "vramVolSkipRow")
+                                                 reason: s.reason, tint: cAmber, id: "vramVolSkipRow",
+                                                 source: s.path)
                                 }
                             }
                         }

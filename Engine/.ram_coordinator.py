@@ -339,6 +339,26 @@ def do_return(src, st, volumes=None):
         st["borrows"].pop(src, None)
         _write_state(st)
         return True, "borrow dir gone, link restored"
+    # 归还前预检空间：原卷未必放得下整笔借调（如 16MiB QQ 卷归还 18.58MiB Pic），
+    # 否则 copytree 会在 ENOSPC 时留下半截目录并反复重试写满原卷。
+    if not os.path.isdir(back_dir):
+        need = 0
+        for dp, _dn, fns in os.walk(borrow_dir, followlinks=False):
+            for fn in fns:
+                try:
+                    need += os.lstat(os.path.join(dp, fn)).st_size
+                except OSError:
+                    pass
+        probe = os.path.dirname(back_dir)
+        while probe and not os.path.exists(probe):
+            probe = os.path.dirname(probe)
+        try:
+            free = shutil.disk_usage(probe).free
+        except OSError:
+            free = 0
+        if need > free:
+            return False, "insufficient space: need %.2fMiB free %.2fMiB" % (
+                need / 1048576.0, free / 1048576.0)
     try:
         os.makedirs(os.path.dirname(back_dir), exist_ok=True)
         if not os.path.isdir(back_dir):
@@ -398,7 +418,10 @@ def run_once(now=None, do_purge=True):
         if not owner or not donor:
             continue
         donor_free = donor_capacity(donor)
-        if owner["ratio"] <= 1.0 - RECOVER_RATIO or donor_free < 0.5:
+        need_mib = float(entry.get("size_mib") or 0.0) * 1.05
+        owner_room = float(owner.get("free_mib") or 0.0)
+        owner_can_fit = owner_room + 0.1 >= need_mib
+        if owner_can_fit and (owner["ratio"] <= 1.0 - RECOVER_RATIO or donor_free < 0.5):
             ok, why = do_return(src, st, vols)
             events.append({"action": "return", "owner": entry["owner"], "src": src,
                            "ok": ok, "reason": why})

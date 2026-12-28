@@ -45,6 +45,7 @@ struct TierEntry: Identifiable, Equatable {
 struct TierSkipNote: Identifiable, Equatable {
     let key: String
     let name: String
+    let path: String
     let sizeMiB: Double
     let reason: String
     let heat: String
@@ -159,13 +160,15 @@ final class VramVolumeModel: ObservableObject {
 
     init() {
         loadDesired()
-        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        // 2s 轮询状态文件（降频减少 SwiftUI 重算与主线程抖动）；变更由 sig 去重，不重复发布
+        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         // 立即读一次，避免面板首次显示为空
         refresh()
         refreshGpu()
-        let g = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in self?.refreshGpu() }
+        // GPU ioreg 5s 一次（原 3s），内部仍限流 4s
+        let g = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in self?.refreshGpu() }
         RunLoop.main.add(g, forMode: .common)
         gpuTimer = g
     }
@@ -406,6 +409,7 @@ final class VramVolumeModel: ObservableObject {
                 skips.append(TierSkipNote(
                     key: (s["key"] as? String) ?? base,
                     name: base.isEmpty ? ((s["key"] as? String) ?? "—") : base,
+                    path: p,
                     sizeMiB: (s["size_mib"] as? NSNumber)?.doubleValue ?? 0,
                     reason: (s["reason"] as? String) ?? "",
                     heat: (s["heat"] as? String) ?? "",
@@ -593,14 +597,14 @@ final class VramVolumeModel: ObservableObject {
 
     private func refreshGpu() {
         let now = Date().timeIntervalSince1970
-        if now - lastGpuFetch < 2.0 { return }
+        if now - lastGpuFetch < 4.0 { return }
         lastGpuFetch = now
         let mp = mountPoint
         let mountedNow = mounted
         // 内容明细只在挂载且用量变化或满 20s 时扫描，避免每 3s 全卷枚举制造大量 NFS RPC
         let contentKey = "\(mountedNow)|\(Int(usedMiB))|\(Int(allocatedMiB))|\(quotaMiB)"
         let nowMain = Date().timeIntervalSince1970
-        let scanContent = mountedNow && (nowMain - lastContentScan >= 20.0 || contentKey != lastContentKey)
+        let scanContent = mountedNow && (nowMain - lastContentScan >= 60.0 || contentKey != lastContentKey)
         if scanContent {
             lastContentScan = nowMain
             lastContentKey = contentKey
@@ -669,10 +673,10 @@ final class VramVolumeModel: ObservableObject {
                     .map { VramFileUsage(path: $0.0, bytes: $0.1) })
             }
 
-            // GPU 调用进程（每 20s 拉一次：ioreg -l -w 0 输出很大，降低频率减少 CPU/IO 开销）
+            // GPU 调用进程（每 60s 拉一次：ioreg -l -w 0 输出很大，降低频率减少 CPU/IO 开销）
             var clients: [GpuClientUsage]? = nil
             let nowT = Date().timeIntervalSince1970
-            if nowT - (self?.lastClientsFetch ?? 0) >= 20.0 {
+            if nowT - (self?.lastClientsFetch ?? 0) >= 60.0 {
                 self?.lastClientsFetch = nowT
                 let p2 = Process()
                 p2.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")

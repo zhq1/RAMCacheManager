@@ -12,7 +12,7 @@
   .ram_write_trace.py --once         # 单次输出最近窗口摘要（测试/人工查看）
   .ram_write_trace.py --seconds 60   # 先跟踪 60 秒再退出
 
-日志：/Volumes/RAMcache/.wb_runtime/write_trace.log（自动轮转保留最近 250 行）
+日志：/Volumes/RAMcache/.wb_runtime/write_trace.log（超 96 KiB 自动轮转保留最近 250 行）
 """
 import argparse
 import importlib.util
@@ -167,12 +167,12 @@ def snap(io):
 
 
 def _append_log(line):
-    """追加写而非每 15s 全量重写（减少内存盘/逻辑写入写放大）；仅文件超 320 KiB 时裁剪一次。"""
+    """追加写而非每 15s 全量重写（减少内存盘/逻辑写入写放大）；仅文件超 96 KiB 时裁剪一次。"""
     try:
         os.makedirs(RUNTIME, exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(line + "\n")
-        if os.path.getsize(LOG) > 320 * 1024:
+        if os.path.getsize(LOG) > 96 * 1024:
             with open(LOG, encoding="utf-8", errors="ignore") as f:
                 lines = f.read().splitlines()
             with open(LOG, "w", encoding="utf-8") as f:

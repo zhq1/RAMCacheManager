@@ -2,6 +2,7 @@
 // RAM 内存盘状态：仅桌面可拖动/可缩放图表控件（不显示菜单栏/Dock/浮窗，不覆盖其它窗口）。
 // 只读 statfs / vm_stat / ioreg / ram_learn.state / helper(--projects,--items,--diskio)。
 import Cocoa
+import Darwin
 import SwiftUI
 
 // MARK: - 版本与编译日期（由 Info.plist WBBuildDate 在构建时注入）
@@ -429,12 +430,16 @@ final class MonitorModel: ObservableObject {
             m.swapWriteRateMiBps = Double(mem.swapouts - prev.outs) * mibPerPage / dt
         }
         lastSwapSample = (now, mem.swapins, mem.swapouts, mem.pageSizeBytes)
-        // 进程级 Swap 排行：低频后台采样，避免阻塞 UI 刷新
-        if now - lastSwapTopAt >= 60 {
+        // 进程级 Swap 排行：3 分钟低频后台采样（vmmap 较重），仅当确有 Swap 占用时执行；无 swap 直接清空
+        if now - lastSwapTopAt >= 180 {
             lastSwapTopAt = now
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let top = collectSwapTop()
-                DispatchQueue.main.async { self?.metricsState.swapTop = top }
+            if m.swapUsedMiB >= 8 {
+                DispatchQueue.global(qos: .background).async { [weak self] in
+                    let top = collectSwapTop()
+                    DispatchQueue.main.async { self?.metricsState.swapTop = top }
+                }
+            } else if !metricsState.swapTop.isEmpty {
+                metricsState.swapTop = []
             }
         }
         let st = readLearnState()
@@ -2436,28 +2441,24 @@ func volumeStat(path: String, name: String, shared: Bool) -> VolumeStat? {
 }
 
 func collectVolumes() -> [VolumeStat] {
-    // 通用挂载点发现：直接解析内核 mount 表，不硬编码任何应用 bundle、账号别名或容器路径。
-    // 共享卷、任意应用的多实例 .wx_ramdisk、Partitions/<key> 均可自动识别。
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/sbin/mount")
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    do { try p.run() } catch { return [] }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    guard let text = String(data: data, encoding: .utf8) else { return [] }
+    // 通用挂载点发现：直接 getfsstat 内核 syscall，不再每次拉起 /sbin/mount 子进程（避免主线程阻塞与进程开销）。
+    // 共享卷、任意应用的多实例 .wx_ramdisk、Partitions/<key> 均可自动识别（hfs + nodev）。
+    let n0 = getfsstat(nil, 0, MNT_NOWAIT)
+    guard n0 > 0 else { return [] }
+    var buf = [Darwin.statfs](repeating: Darwin.statfs(), count: Int(n0) + 8)
+    let got = buf.withUnsafeMutableBufferPointer { p -> Int32 in
+        getfsstat(p.baseAddress, Int32(p.count * MemoryLayout<statfs>.size), MNT_NOWAIT)
+    }
+    guard got > 0 else { return [] }
     var out: [VolumeStat] = []
     var seen = Set<String>()
-    for line in text.split(separator: "\n") {
-        // mount 路径可含空格（如 ~/Library/Application Support/...），必须按 " on " 与 " (" 定界，
-        // 禁止按空白分词，否则所有内存盘挂载点被截断为 ~/Library/Application。
-        let s = String(line)
-        guard let on = s.range(of: " on "),
-              let par = s[on.upperBound...].range(of: " (") else { continue }
-        let path = String(s[on.upperBound..<par.lowerBound])
-        let opts = String(s[par.upperBound...])
-        guard opts.contains("hfs") && opts.contains("nodev") else { continue }
-        guard !seen.contains(path) else { continue }
+    for i in 0..<Int(got) {
+        let st = buf[i]
+        guard tupleString(st.f_fstypename) == "hfs" else { continue }
+        // 与 mount 选项 nodev 等价：内存卷以 nodev 挂载，普通数据卷排除
+        guard (st.f_flags & UInt32(MNT_NODEV)) != 0 else { continue }
+        let path = tupleString(st.f_mntonname)
+        guard !path.isEmpty, !seen.contains(path) else { continue }
         let isShared = (path == SHARED_MOUNT)
         let name: String
         if isShared {
@@ -2577,7 +2578,7 @@ func parseVmmapSwappedMiB(_ text: String) -> Double? {
     return nil
 }
 
-func collectSwapTop(limit: Int = 4, candidates: Int = 18) -> [SwapProc] {
+func collectSwapTop(limit: Int = 4, candidates: Int = 8) -> [SwapProc] {
     var pids: [pid_t] = []
     let n = wb_proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
     guard n > 0 else { return [] }
@@ -3027,6 +3028,7 @@ struct TierEntryRow: View {
     let reason: String
     let tint: Color
     var id: String = ""
+    var source: String = ""
 
     var body: some View {
         HStack(alignment: .top, spacing: 7) {
@@ -3051,6 +3053,14 @@ struct TierEntryRow: View {
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(tint)
                         .lineLimit(1)
+                }
+                if !source.isEmpty {
+                    Text("来源 " + source)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(cSub.opacity(0.95))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if !reason.isEmpty {
                     Text(reason)
@@ -3309,7 +3319,8 @@ struct ReadWriteRow: View {
     let writeSub: String
     let writeTint: Color
     let writeHint: String
-    // 大字 IO 模式（ioCard 使用）：实时速率为主，今日累计/均速为明细；留空则退回紧凑两行样式（显存热缓存卡）
+    // 大字 IO 模式（ioCard 使用）：今日读写量（累计）为主，实时速率次之，均速(平均 IO)最末；
+    // 留空则退回紧凑两行样式（显存热缓存卡）
     var icon: String = ""
     var readRate: String = ""
     var writeRate: String = ""
@@ -3322,19 +3333,22 @@ struct ReadWriteRow: View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
                 Image(systemName: arrow)
-                    .font(.system(size: 15, weight: .heavy))
+                    .font(.system(size: 14, weight: .heavy))
                     .foregroundColor(tint)
-                Text(rate)
-                    .font(.system(size: 17.5, weight: .heavy, design: .rounded))
+                // 首要：今日读写量（累计）大字
+                Text(total)
+                    .font(.system(size: 18.5, weight: .heavy, design: .rounded))
                     .foregroundColor(tint)
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
             }
-            Text(total)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .foregroundColor(cText)
+            // 次要：实时速率（小字，位于读写量下方）
+            Text(rate.isEmpty ? "—" : "实时 " + rate)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundColor(cText.opacity(0.92))
                 .lineLimit(1)
                 .minimumScaleFactor(0.70)
+            // 最末：均速（今日累计 ÷ 今日已过秒数，平均 IO）
             if !avg.isEmpty {
                 Text(avg)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -3538,7 +3552,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n显存卷：\(v.stateSummary)；已用 \(String(format: "%.1f", v.usedMiB)) / 配额 \(v.quotaMiB) MiB；读写实时 读 \(VramVolumeModel.rate(v.readBps)) 写 \(VramVolumeModel.rate(v.writeBps))；GPU 系统口径（含全部进程，非显存卷占用）活跃已用 \(String(format: "%.1f", v.gpuInUseMiB)) MiB / 可回收 \(String(format: "%.1f", v.gpuReclaimMiB)) MiB / 空闲 \(String(format: "%.1f", v.gpuFreeMiB)) MiB；显存卷关闭或无 GPU 时按默认内存盘规则运行。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64) + ioreg IOAccelerator；排行来自 proc_pidinfo RSS Top 18 的 vmmap --summary TOTAL SWAPPED 实测。")
+        .help("内存盘 \(m.volumes.count) 个内存卷的已用/剩余/总量与整体占用率；剩余占比 >30% 绿色、12%–30% 琥珀色、≤12% 红色。当前 \(m.volumes.count) 卷：已用 \(fmtMiB(m.usedMiB)) / 总计 \(fmtMiB(m.totalMiB))，剩余 \(fmtMiB(m.freeMiB))。\n虚拟内存（内核实时数据，非估算）：Swap 已用 \(fmtMiB(m.swapUsedMiB)) / 总量 \(fmtMiB(m.swapTotalMiB))，空闲 \(fmtMiB(m.swapFreeMiB))；Swap 读 \(fmtRate(m.swapReadRateMiBps))、写 \(fmtRate(m.swapWriteRateMiBps))（Swapins/Swapouts 页数 × 页大小 15s 差分）；压缩器占用 \(fmtCompact(m.compressorMiB))。\n真实物理内存：总 \(fmtMiB(m.physMiB))，真实占用 \(fmtMiB(m.physUsedMiB))，内存盘占用 \(fmtMiB(m.totalMiB))（其中已用 \(fmtMiB(m.usedMiB))），剩余可用 \(fmtMiB(m.memAvailMiB))，学习退避预算 \(fmtCompact(m.budgetMiB))。\n显存卷：\(v.stateSummary)；已用 \(String(format: "%.1f", v.usedMiB)) / 配额 \(v.quotaMiB) MiB；读写实时 读 \(VramVolumeModel.rate(v.readBps)) 写 \(VramVolumeModel.rate(v.writeBps))；GPU 系统口径（含全部进程，非显存卷占用）活跃已用 \(String(format: "%.1f", v.gpuInUseMiB)) MiB / 可回收 \(String(format: "%.1f", v.gpuReclaimMiB)) MiB / 空闲 \(String(format: "%.1f", v.gpuFreeMiB)) MiB；显存卷关闭或无 GPU 时按默认内存盘规则运行。\n来源：sysctl hw.memsize + vm.swapusage + host_statistics64(HOST_VM_INFO64) + ioreg IOAccelerator；排行来自 proc_pidinfo RSS Top 8 的 vmmap --summary TOTAL SWAPPED 实测。")
     }
 
     private func ioCard(_ m: Metrics) -> some View {
@@ -3554,7 +3568,7 @@ struct WidgetView: View {
         let vramAvgW = vv.todayHasStats ? "均写 " + VramVolumeModel.rate(vv.todayAvgWriteBps) : "均写 —"
         let vramStateText = vv.enabled ? (vv.mounted ? "" : "未挂载") : "未开启"
         return SectionCard(title: "读写",
-                           subtitle: "实时大字 · 读 ↑ 左 · 写 ↓ 右 · 今日累计+实时+均速",
+                           subtitle: "读 ↑ 左 · 写 ↓ 右 · 今日累计+实时+均速 · 读写量为主/实时速率次之/均速(平均IO)最末",
                            icon: "arrow.up.arrow.down.circle.fill", tint: cBlue) {
             VStack(spacing: 6) {
                 ReadWriteRow(
@@ -3562,11 +3576,11 @@ struct WidgetView: View {
                     read: m.diskOK ? "今日 " + fmtMiB(m.diskReadTodayMiB) : "不可用",
                     readSub: m.diskOK ? "实时 " + fmtRate(m.diskReadRateMiBps) : "不可用",
                     readTint: cGreen,
-                    readHint: "从真实磁盘读取（↑ 绿色）：整块物理 SSD 当日累计读取量（全系统所有进程），来自内核 ioreg 物理盘 Bytes (Read) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为实时读取速度（实时 " + fmtRate(m.diskReadRateMiBps) + "）。",
+                    readHint: "从真实磁盘读取（↑ 绿色）：整块物理 SSD 当日累计读取量（全系统所有进程），来自内核 ioreg 物理盘 Bytes (Read) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为今日累计读取量，下方为实时读取速度（实时 " + fmtRate(m.diskReadRateMiBps) + "）。",
                     write: m.diskOK ? "今日 " + fmtMiB(m.diskWriteTodayMiB) : "不可用",
                     writeSub: m.diskOK ? "实时 " + fmtRate(m.diskWriteRateMiBps) : "不可用",
                     writeTint: cPurple,
-                    writeHint: "往真实磁盘写入（↓ 紫色）：整块物理 SSD 当日累计写入量（系统、所有应用、交换分区等全部写入），来自内核 ioreg 物理盘 Bytes (Write) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为实时写入速度（实时 " + fmtRate(m.diskWriteRateMiBps) + "）。",
+                    writeHint: "往真实磁盘写入（↓ 紫色）：整块物理 SSD 当日累计写入量（系统、所有应用、交换分区等全部写入），来自内核 ioreg 物理盘 Bytes (Write) 差分（2 秒刷新，排除 ram:// 虚拟盘）；大字为今日累计写入量，下方为实时写入速度（实时 " + fmtRate(m.diskWriteRateMiBps) + "）。",
                     icon: "internaldrive.fill", readRate: m.diskOK ? fmtRate(m.diskReadRateMiBps) : "--",
                     writeRate: m.diskOK ? fmtRate(m.diskWriteRateMiBps) : "--", labelTint: cGreen)
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
@@ -3575,11 +3589,11 @@ struct WidgetView: View {
                     read: "今日 " + fmtMiB(m.todayReadMiB),
                     readSub: "实时 " + fmtRate(m.ramReadRateMiBps),
                     readTint: cLightBlue,
-                    readHint: "从内存盘读取（↑ 淡蓝）：全部内存卷（共享卷 + 微信/QQ 容器卷）内核级 ram:// 块设备 Bytes (Read) 统计；每 2 秒采样刷新，今日累计清理缓存不会扣减；大字为实时读取速度（实时 " + fmtRate(m.ramReadRateMiBps) + "）；均读 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）。",
+                    readHint: "从内存盘读取（↑ 淡蓝）：全部内存卷（共享卷 + 微信/QQ 容器卷）内核级 ram:// 块设备 Bytes (Read) 统计；每 2 秒采样刷新，今日累计清理缓存不会扣减；大字为今日累计读取量（首要），下方实时读取速度（实时 " + fmtRate(m.ramReadRateMiBps) + "，次要），最末均读 = 今日累计 ÷ 今日已过秒数（平均 IO）。",
                     write: "今日 " + fmtMiB(m.todayWriteMiB),
                     writeSub: "实时 " + fmtRate(m.ramWriteRateMiBps),
                     writeTint: cOrange,
-                    writeHint: "往内存盘写入（↓ 橙色）：全部内存卷内核级 ram:// 块设备 Bytes (Write) 统计；每 2 秒采样刷新，今日累计清理/删除缓存不会扣减；大字为实时写入速度（实时 " + fmtRate(m.ramWriteRateMiBps) + "）；均写 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；是否落真实磁盘见下一行。",
+                    writeHint: "往内存盘写入（↓ 橙色）：全部内存卷内核级 ram:// 块设备 Bytes (Write) 统计；每 2 秒采样刷新，今日累计清理/删除缓存不会扣减；大字为今日累计写入量（首要），下方实时写入速度（实时 " + fmtRate(m.ramWriteRateMiBps) + "，次要），最末均写 = 今日累计 ÷ 今日已过秒数（平均 IO）；是否落真实磁盘见下一行。",
                     icon: "memorychip.fill", readRate: fmtRate(m.ramReadRateMiBps),
                     writeRate: fmtRate(m.ramWriteRateMiBps),
                     readAvg: "均读 " + ramAvgR, writeAvg: "均写 " + ramAvgW, labelTint: cLightBlue)
@@ -3589,28 +3603,37 @@ struct WidgetView: View {
                     read: vramMounted ? vramTotalR : vramStateText,
                     readSub: "实时 " + VramVolumeModel.rate(vv.readBps),
                     readTint: cPurple,
-                    readHint: "从显存盘读取（↑ 紫）：大字为显存卷 NFS 实时读取速度；下方今日累计由显存服务按本地自然日统计（跨日归零、同日重启续接）；均读 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；未开启/未挂载时显示状态而非伪造数值。",
+                    readHint: "从显存盘读取（↑ 紫）：大字为显存卷 NFS 今日累计读取量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时读取速度（次要）；最末均读 = 今日累计 ÷ 今日已过秒数（平均 IO）；数据来自显存优先放置层自动发现/手动纳入的源目录（卷内 _tier/auto_* 软链）；未开启/未挂载时显示状态而非伪造数值。",
                     write: vramMounted ? vramTotalW : vramStateText,
                     writeSub: "实时 " + VramVolumeModel.rate(vv.writeBps),
                     writeTint: cPurple,
-                    writeHint: "往显存盘写入（↓ 紫）：大字为显存卷 NFS 实时写入速度；下方今日累计由显存服务按本地自然日统计（跨日归零、同日重启续接）；均写 = 今日累计 ÷ 今日已过秒数（今日平均 IO 速度）；显存卷仅承载可重建冷缓存，易失不持久化。",
+                    writeHint: "往显存盘写入（↓ 紫）：大字为显存卷 NFS 今日累计写入量（首要，由显存服务按本地自然日统计，跨日归零、同日重启续接）；下方为实时写入速度（次要）；最末均写 = 今日累计 ÷ 今日已过秒数（平均 IO）；显存卷仅承载可重建冷缓存，易失不持久化。",
                     icon: "sparkles.rectangle.stack.fill",
                     readRate: vramMounted ? VramVolumeModel.rate(vv.readBps) : "--",
                     writeRate: vramMounted ? VramVolumeModel.rate(vv.writeBps) : "--",
                     readAvg: vramMounted ? vramAvgR : "未挂载",
                     writeAvg: vramMounted ? vramAvgW : "未挂载",
                     labelTint: cPurple)
+                let vramSrcPaths = vv.tierEntries.filter { $0.tier == "vram" }.prefix(3).map { $0.path }
+                Text("显存盘数据来源：" + (vramSrcPaths.isEmpty
+                    ? "暂无放置到显存卷的目录（放置层自动发现/手动纳入后软链到卷内 _tier/auto_*）"
+                    : vramSrcPaths.joined(separator: "、") + "（显存优先放置层软链到卷内 _tier/auto_*）"))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(cSub)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("ioVramSource")
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
                 ReadWriteRow(
                     label: "内存盘⇄盘",
                     read: "今日 " + fmtMiB(m.backingFromDiskMiB),
                     readSub: "实时 " + fmtRate(m.backingFromDiskRateMiBps) + " · 盘→RAM",
                     readTint: cGreen,
-                    readHint: "此内存盘从真实磁盘读回（↑ 绿色）：断电/重挂后从磁盘 backing 回灌 RAM、或恢复历史数据时从真实磁盘读取的字节数；大字为最近 15 秒实时速度（盘→RAM），下方为今日累计；仅统计本内存盘系统自身流量。",
+                    readHint: "此内存盘从真实磁盘读回（↑ 绿色）：断电/重挂后从磁盘 backing 回灌 RAM、或恢复历史数据时从真实磁盘读取的字节数；大字为今日累计（首要），下方为最近 15 秒实时速度（盘→RAM，次要）；仅统计本内存盘系统自身流量。",
                     write: "今日 " + fmtMiB(m.backingToDiskMiB),
                     writeSub: "实时 " + fmtRate(m.backingToDiskRateMiBps) + " · RAM→盘",
                     writeTint: cPurple,
-                    writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；大字为最近 15 秒实时速度（RAM→盘），下方为今日累计；不包含其它程序的磁盘写入。",
+                    writeHint: "此内存盘往真实磁盘写入（↓ 紫色）：本内存盘系统把数据从 RAM 卷写到真实磁盘的字节数，包含备份回写（rsync 到磁盘 backing 目录）、读热文件/目录下沉到磁盘、CleanUp 回写等；大字为今日累计（首要），下方为最近 15 秒实时速度（RAM→盘，次要）；不包含其它程序的磁盘写入。",
                     icon: "arrow.triangle.2.circlepath",
                     readRate: fmtRate(m.backingFromDiskRateMiBps),
                     writeRate: fmtRate(m.backingToDiskRateMiBps), labelTint: cAmber)
@@ -3689,7 +3712,7 @@ struct WidgetView: View {
                 }
             }
         }
-        .help("读写四类口径分开统计：大字为实时速度（自适应 B/s·KB/s·MB/s/GB/s），下方为今日累计与内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务实时/当日累计读写（易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写均为紫色。")
+        .help("读写四类口径分开统计：大字为今日读写量（累计，首要），其下小字为实时速度（自适应 B/s·KB/s·MB/s/GB/s，次要），最末为内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数，平均 IO）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务当日累计/实时读写（数据来自显存优先放置层自动发现·手动纳入的源目录软链到卷内 _tier/auto_*；易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写均为紫色。")
     }
 
     private func volumesCard(_ m: Metrics) -> some View {

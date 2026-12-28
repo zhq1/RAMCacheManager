@@ -635,6 +635,14 @@ def ensure_target(t):
         _record_backing(to_disk=moved)
     elif not r_has and b_has:
         moved = _snap_bytes(snapshot(t["backing"]))
+        try:
+            free = shutil.disk_usage(ram).free
+        except OSError:
+            free = 0
+        if moved > free:
+            # 目标卷放不下整份备份：拒绝半截复制，避免把内存盘写满后产生不完整目录
+            return False, "insufficient space: need %.2fMiB free %.2fMiB" % (
+                moved / 1048576.0, free / 1048576.0)
         rc, _, err = _run(["/usr/bin/rsync", "-a", t["backing"] + "/", ram + "/"])
         if rc != 0:
             return False, err
@@ -2501,6 +2509,7 @@ def daemon():
     last_major = 0.0
     last_pending = 0.0
     last_partition = 0.0
+    last_ram_check = 0.0
     last_targets_sig = _settings_sig()
     chrome_prev = chrome_running()
     while running[0]:
@@ -2536,6 +2545,14 @@ def daemon():
                     import traceback as _tb
                     _last = [ln.strip() for ln in _tb.format_exc().splitlines() if ln.strip()][-2:]
                     log("PARTITION_SWITCH_TICK_ERR %r | %s" % (e, " / ".join(_last)))
+            # 共享卷容量/余量周期自检（300s）：Chrome 长时间运行不退出时也要推进扩容/过期缓存清理，
+            # 否动态容量决策长期停在旧档位，80MiB 卷会被写满到 ENOSPC。
+            if now - last_ram_check >= 300:
+                last_ram_check = now
+                try:
+                    trigger_ram_ensure()
+                except Exception as e:
+                    log("RAM_ENSURE_TICK_ERR %r" % e)
             # 独立小卷调度（30s）：借用归还 + 应用退出即释放空闲卷，不依赖 Chrome
             if now - last_partition >= 30:
                 last_partition = now

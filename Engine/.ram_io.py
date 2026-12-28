@@ -74,8 +74,44 @@ def _phys_runtime_fallback():
     return os.path.join(_runtime_fallback_dir(), "ram_io_phys_kernel.json")
 
 
+def _reconcile_runtime_fallback(primary, fallback):
+    """主 runtime 恢复可写后收回兜底副本并删除备选文件，停止继续在物理盘留副本。
+
+    仅删已存在的备选 json 与残留 tmp；若备选副本更新则先原子迁回主路径。
+    """
+    try:
+        if os.path.isfile(fallback):
+            fb = _json(fallback, {})
+            pm = _json(primary, {})
+            fb_ts = float(fb.get("ts", 0) or 0) if isinstance(fb, dict) else 0.0
+            pm_ts = float(pm.get("ts", 0) or 0) if isinstance(pm, dict) else 0.0
+            if isinstance(fb, dict) and fb and fb_ts > pm_ts:
+                tmp = primary + ".reconcile.%d" % os.getpid()
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(fb, f, ensure_ascii=False, separators=(",", ":"))
+                    os.replace(tmp, primary)
+                except OSError:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            os.unlink(fallback)
+        d = os.path.dirname(fallback)
+        if os.path.isdir(d):
+            for name in os.listdir(d):
+                if name.endswith((".tmp", ".tmp.%d" % os.getpid())) or ".tmp." in name:
+                    try:
+                        os.unlink(os.path.join(d, name))
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def _write_runtime_json(primary, fallback, data):
-    """优先写内存盘 runtime；失败（如内存盘 100% 满 ENOSPC）时写备选 runtime 目录。"""
+    """优先写内存盘 runtime；失败（内存盘写满 ENOSPC）时才临时写备选目录。
+    主路径恢复可写后立即收回并删除备选副本，物理盘不长期留存 runtime。"""
     for fp in (primary, fallback):
         tmp = fp + ".tmp.%d" % os.getpid()
         try:
@@ -83,6 +119,8 @@ def _write_runtime_json(primary, fallback, data):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             os.replace(tmp, fp)
+            if fp == primary:
+                _reconcile_runtime_fallback(primary, fallback)
             return True
         except OSError:
             try:

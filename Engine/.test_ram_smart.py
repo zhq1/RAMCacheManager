@@ -46,20 +46,34 @@ class RamSmartTest(unittest.TestCase):
 
     def test_s01_realtime_usage_drives_expansion(self):
         """剩余低于外部程序余量目标时主动扩档。"""
-        # 峰值 100，实时占用 300 -> 有效峰值 100，需 300+1=301 -> 自适应 ceil2 302
+        # 安全余量 max(8, peak*5%)：峰值 100 -> 8，实时 300 -> 需 308 -> 自适应 ceil8 312
         o = plan({"WB_RAM_PEAK_TOTAL_MIB": "100", "WB_RAM_PEAK_OTHER_MIB": "20",
                   "WB_RAM_CUR_TOTAL_MIB": "300"})
-        self.assertEqual(int(o["desired_tier_mib"]), 304)
-        self.assertEqual(int(o["free_target_mib"]), 1)
-        # 实时 600 -> 余量目标 1，需 600+1=601 -> 自适应 ceil8 608
+        self.assertEqual(int(o["desired_tier_mib"]), 312)
+        self.assertEqual(int(o["free_target_mib"]), 8)
+        # 实时 600 -> 余量目标 max(8,30)=30，需 600+30=630 -> 自适应 ceil8 632
         o = plan({"WB_RAM_PEAK_TOTAL_MIB": "600", "WB_RAM_CUR_TOTAL_MIB": "600"})
-        self.assertEqual(int(o["free_target_mib"]), 1)
-        self.assertEqual(int(o["desired_tier_mib"]), 608)
+        self.assertEqual(int(o["free_target_mib"]), 30)
+        self.assertEqual(int(o["desired_tier_mib"]), 632)
 
     def test_s02_free_target_ratio_and_hud_parity(self):
         for peak in (0, 64, 100, 400, 1400):
             o = plan({"WB_RAM_PEAK_TOTAL_MIB": str(peak), "WB_RAM_CUR_TOTAL_MIB": "0"})
             self.assertEqual(int(o["free_target_mib"]), rh.free_target_mib(peak))
+
+    def test_s02b_safety_margin_never_one_mib_and_no_full(self):
+        """回归：余量目标不得退化为 1MiB 紧贴策略，80MiB 满盘场景期望升档且余量 >=8MiB。"""
+        s = read("Scripts/chrome_ram_disk.sh")
+        self.assertIn('FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-8}"', s)
+        self.assertIn('FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-5}"', s)
+        self.assertGreaterEqual(rh.FREE_RESERVE_MIB, 8)
+        for peak in (0, 8, 79, 80, 200, 600):
+            ft = rh.free_target_mib(peak)
+            self.assertGreaterEqual(ft, 8, peak)
+            self.assertEqual(ft, max(8, peak * 5 // 100), peak)
+        o = plan({"WB_RAM_PEAK_TOTAL_MIB": "79", "WB_RAM_CUR_TOTAL_MIB": "80"})
+        self.assertGreaterEqual(int(o["free_target_mib"]), 8)
+        self.assertGreaterEqual(int(o["desired_tier_mib"]), 80 + int(o["free_target_mib"]))
 
     def test_s03_shrink_floor_and_hysteresis_contract(self):
         s = read("Scripts/chrome_ram_disk.sh")
@@ -124,11 +138,14 @@ class RamSmartTest(unittest.TestCase):
         self.assertFalse(cc.under_cache_root("CleanUp/records/a.json"))
         self.assertTrue(cc.under_cache_root("CleanUp/Caches/Cache.db-wal"))
 
-    def test_s07_clean_only_when_cannot_expand(self):
+    def test_s07_clean_when_free_below_safety_target(self):
+        """余量低于安全目标即清理（不再要求先达到 max_tier/低内存才清理）。"""
         s = read("Scripts/chrome_ram_disk.sh")
         self.assertIn('smart_clean "$avail" "$phys" "$mounted"', s)
-        self.assertIn('{ [ "$mounted" -ge "$max" ] || [ "$avail" -lt 5120 ]; } || return 0', s)
+        self.assertNotIn('{ [ "$mounted" -ge "$max" ] || [ "$avail" -lt 5120 ]; } || return 0', s)
         self.assertIn('[ "$free_now" -ge "$target" ] && return 0', s)
+        self.assertIn('CLEAN_MAX_AGE_HOURS=1', s)
+        self.assertIn('purge_legacy_shared_apps', s)
         self.assertIn("--max-age-hours \"$CLEAN_MAX_AGE_HOURS\"", s)
 
     def test_s08_recent_cache_never_deleted(self):
@@ -178,8 +195,9 @@ class RamSmartTest(unittest.TestCase):
             o = plan({"WB_RAM_LEARN_STATE": lp,
                       "WB_RAM_CUR_TOTAL_MIB": "64",
                       "WB_RAM_PEAK_TOTAL_MIB": "200"})
-            # peak_eff=64, free=9, boost<=32, quota_cap=ceil16(64+9)=80
-            self.assertEqual(int(o["desired_tier_mib"]), 68)
+            # peak_eff=64, 余量目标 max(8, 64*5%)=8, boost<=32, quota_cap=ceil4(64+8)=72
+            self.assertEqual(int(o["free_target_mib"]), 8)
+            self.assertEqual(int(o["desired_tier_mib"]), 72)
             self.assertLess(int(o["desired_tier_mib"]), 1024)
 
 

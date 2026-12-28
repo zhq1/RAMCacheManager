@@ -108,7 +108,7 @@ TESTS = [
     "TestVirtualMemoryCards.test_v05_swap_rate_diff",
     "TestVirtualMemoryCards.test_v06_swap_top_real_source",
     "TestVirtualMemoryCards.test_v08_daily_stats_crash_safe_wal",
-    "TestVirtualMemoryCards.test_v09_collect_volumes_parses_mount_paths_with_spaces",
+    "TestVirtualMemoryCards.test_v09_collect_volumes_uses_getfsstat_no_subprocess",
 ]
 
 suite = unittest.defaultTestLoader.loadTestsFromNames(TESTS, mod)

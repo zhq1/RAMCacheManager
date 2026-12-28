@@ -7,7 +7,7 @@
     <!-- 显存卷（VRAM NFS）root 守护：安装时授权一次，之后 App 开关/调容量无需密码 -->
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
+        <string>__PY__</string>
         <string>-I</string>
         <string>-B</string>
         <string>__REPO__/Engine/.ram_vramfs_daemon.py</string>

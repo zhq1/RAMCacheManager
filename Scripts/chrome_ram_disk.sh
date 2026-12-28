@@ -54,9 +54,11 @@ TIER_STEP_MIB="${WB_RAM_TIER_STEP_MIB:-8}"   # 自适应档位的最大步长上
 TIER_MIN_MIB="${WB_RAM_TIER_MIN_MIB:-1}"
 HEADROOM_MIB="${WB_RAM_HEADROOM_MIB:-1}"
 CHROME_CACHE_MIN_MIB=48
-# 实时占用紧贴策略：剩余 ≤ 已用（1:1 上限），平常更小；历史峰值不抬高当前档位
-FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-1}"
-FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-0}"
+# 安全余量：动态扩缩/清理都必须给外部程序留下可写空间，杜绝 100% 写满导致 ENOSPC。
+# 硬下限 8MiB + 有效峰值 5% 取大（80MiB 小卷至少 8MiB，1.4GiB 大卷约 70MiB）；
+# 余量低于目标时 ensure 会清理过期可再生缓存并推进扩容，不再紧贴 1MiB 把卷写满。
+FREE_RESERVE_MIB="${WB_RAM_FREE_RESERVE_MIB:-8}"
+FREE_RATIO_PCT="${WB_RAM_FREE_RATIO_PCT:-5}"
 LOW_STREAK_NEED="${WB_RAM_LOW_STREAK_NEED:-3}"
 CLEAN_MAX_AGE_HOURS="${WB_RAM_CLEAN_MAX_AGE_HOURS:-24}"
 LEARN_BOOST_MIB=0
@@ -233,23 +235,79 @@ sample_peak() {
   PEAK_MIB="$PEAK_TOTAL_MIB"
 }
 
-# 仅当已达容量上限（或内存紧张）且剩余低于余量目标时清理过期可再生缓存
+# 余量低于目标即清理过期可再生缓存（不再等到容量上限/内存紧张才清理，
+# 否则扩容被运行中程序占用阻塞时 80MiB 卷会被写满到 ENOSPC）。
 smart_clean() {
   local avail="$1" phys="$2" mounted="$3" cleaner max free_kb free_now target out deleted freed
   cleaner="$ROOT/Engine/.ram_cache_clean.py"
   [ -x "$cleaner" ] && [ -d "$MNT" ] || return 0
   max="$(max_tier_mib "$phys")"
-  { [ "$mounted" -ge "$max" ] || [ "$avail" -lt 5120 ]; } || return 0
   free_kb="$(df -k "$MNT" 2>/dev/null | awk 'NR==2{print $4}')"
   free_now=$(( $(mib_or_zero "$free_kb") / 1024 ))
   target="$(free_target_mib)"
   [ "$free_now" -ge "$target" ] && return 0
   case "$BACKOFF_LEVEL" in PRESSURE|CRITICAL) CLEAN_MAX_AGE_HOURS=1 ;; esac
+  # 余量已低于目标一半：加速回收 1 小时以上可再生缓存，避免继续滑向写满
+  if [ "$free_now" -le $((target / 2)) ] && [ "$CLEAN_MAX_AGE_HOURS" -gt 1 ] 2>/dev/null; then
+    CLEAN_MAX_AGE_HOURS=1
+  fi
   out="$("$PY" -B "$cleaner" --mnt "$MNT" --reserve-mib "$target" \
           --max-age-hours "$CLEAN_MAX_AGE_HOURS" 2>/dev/null)" || return 0
   deleted="$(printf '%s' "$out" | "$PY" -c 'import sys,json;print(json.load(sys.stdin).get("deleted_files",0))' 2>/dev/null || echo 0)"
   freed="$(printf '%s' "$out" | "$PY" -c 'import sys,json;print(json.load(sys.stdin).get("freed_mib",0))' 2>/dev/null || echo 0)"
   [ "$deleted" -gt 0 ] && log "智能清理过期缓存：删除 ${deleted} 个文件，释放 ${freed} MiB（余量目标 ${target} MiB）"
+  return 0
+}
+
+# 清理旧版布局残留：$MNT/Apps 下未被任何托管软链/目标引用的历史副本（迁到分区后遗留，
+# 曾占用共享卷约 49MiB 导致 80MiB 卷 100% 写满）。只删确实无人引用的普通目录，不碰软链与当前目标。
+purge_legacy_shared_apps() {
+  local apps="$MNT/Apps" e base refs="" removed=0 freed_kb=0 kb
+  [ -d "$apps" ] || return 0
+  refs="$("$PY" -B - <<'PYREF' 2>/dev/null
+import json, os
+home = os.path.expanduser("~")
+ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
+out = []
+try:
+    idx = json.load(open(os.path.join(ram_home, "partition_index.json"), encoding="utf-8"))
+    for e in (idx.get("targets") or {}).values():
+        if isinstance(e, dict) and e.get("src"):
+            out.append(e["src"])
+except Exception:
+    pass
+try:
+    st = json.load(open(os.path.join(ram_home, "settings.json"), encoding="utf-8"))
+    for meta in (st.get("user_folders") or {}).values():
+        if isinstance(meta, dict) and meta.get("path"):
+            out.append(os.path.expanduser(str(meta["path"])))
+except Exception:
+    pass
+for p in out:
+    try:
+        if os.path.islink(p):
+            print(os.path.realpath(p))
+    except OSError:
+        pass
+PYREF
+)"
+  for e in "$apps"/*; do
+    [ -e "$e" ] || continue
+    [ -L "$e" ] && continue
+    base="$(basename "$e")"
+    if printf '%s\n' "$refs" | grep -Fq -- "$(cd "$e" 2>/dev/null && pwd -P)"; then
+      continue
+    fi
+    kb="$(du -sk "$e" 2>/dev/null | awk '{print $1}')"
+    if /bin/rm -rf -- "$e" 2>/dev/null; then
+      removed=$((removed + 1))
+      freed_kb=$((freed_kb + $(mib_or_zero "${kb:-0}")))
+    fi
+  done
+  rmdir "$apps" 2>/dev/null || true
+  if [ "$removed" -gt 0 ]; then
+    log "清理旧版共享卷 Apps 残留：移除 ${removed} 个无引用目录，释放 $((freed_kb / 1024)) MiB"
+  fi
   return 0
 }
 
@@ -620,11 +678,14 @@ _desired_tier_raw() {
 
 # Chrome 缓存上限 MiB：扣除非 Chrome 项目峰值与预留空间
 cache_size_mib() {
-  local tier="$1" cache hard
+  local tier="$1" cache hard reserve
   [ "$tier" -le 0 ] && { echo 0; return; }
   cache=$((tier - PEAK_OTHER_MIB - HEADROOM_MIB))
   [ "$cache" -lt "$CHROME_CACHE_MIN_MIB" ] && cache="$CHROME_CACHE_MIN_MIB"
+  # 硬上限至少给外部程序留 16MiB 或余量目标（取大），防止 Chrome 写满整卷
+  reserve="$(free_target_mib)"
   hard=$((tier - 16))
+  [ "$reserve" -gt 16 ] && hard=$((tier - reserve))
   [ "$hard" -lt "$CHROME_CACHE_MIN_MIB" ] && hard="$CHROME_CACHE_MIN_MIB"
   [ "$cache" -gt "$hard" ] && cache="$hard"
   echo "$cache"
@@ -1161,7 +1222,9 @@ ensure() {
   if [ "$mounted" -gt 0 ]; then
     # 独立可变区轮转优先：与 Chrome 运行状态无关，随时释放高频可删日志
     trim_volatile
-    # 已达容量上限且余量不足时，仅清理过期可再生缓存（不碰项目数据）
+    # 根因级清理：旧版共享卷遗留副本（无引用才删）不再占用共享卷
+    purge_legacy_shared_apps
+    # 余量低于目标时清理过期可再生缓存（不碰项目数据）
     smart_clean "$avail" "$phys" "$mounted"
     current_usage_mib
     # 收缩下限：不得低于当前实际占用 + 外部程序余量目标
@@ -1213,6 +1276,7 @@ ensure() {
     fi
     PENDING_RESIZE=1
     write_state
+    log "容量调整未完成：当前 ${mounted}MiB / 期望 ${want}MiB（目标 ${CUR_TOTAL_MIB}MiB + 余量 $(free_target_mib)MiB）；旧盘仍被占用时保留旧盘，余量不足会先清理过期缓存，待占用释放后自动换卷"
     emit_cache "$mounted"
     return 0
   fi
@@ -1441,18 +1505,30 @@ case "${1:-ensure}" in
   watch-loop)
     _lock="$HOME/Library/Application Support/Google/Chrome/SingletonLock"
     _prev=0
+    _last_ensure="$(date +%s)"
     while :; do
       if [ -e "$_lock" ]; then _cur=1; else _cur=0; fi
       if [ "$_prev" = "1" ] && [ "$_cur" = "0" ]; then
         "$0" watch-chrome >/dev/null 2>&1 || true
       fi
       _prev="$_cur"
+      # 周期自检（300s）：Chrome 长时间不退出时也要推进扩容/清理过期缓存，避免动态容量停滞把卷写满
+      _now="$(date +%s)"
+      if [ $((_now - _last_ensure)) -ge 300 ]; then
+        _last_ensure="$_now"
+        "$0" ensure >/dev/null 2>&1 || true
+      fi
       sleep 2
     done ;;
   ensure) ensure; ensure_writeback_daemon; ensure_writeback_guard; ensure_apps_daemon; ensure_chrome_bundle; ensure_hud ;;
   # 独立可变区即时轮转：不检查 Chrome、不重建卷、不换链；任意时刻可安全清理高频可删数据
   trim)
+    read_learn
+    read_state
+    sample_peak
+    current_usage_mib
     trim_volatile
+    purge_legacy_shared_apps
     avail="$(available_mib)"; phys="$(physical_mib)"; mounted="$(mounted_tier_mib)"
     smart_clean "$avail" "$phys" "$mounted"
     current_usage_mib
