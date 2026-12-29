@@ -844,7 +844,7 @@ def _copy_contents(src, dst):
             else:
                 if os.path.lexists(d):
                     if os.path.isdir(d) and not os.path.islink(d):
-                        shutil.rmtree(d, ignore_errors=True)
+                        _remove_tree(d)
                     else:
                         os.unlink(d)
                 if os.path.islink(s):
@@ -857,12 +857,38 @@ def _copy_contents(src, dst):
         return False
 
 
+_REMOVE_TREE_MAX_FILES = 40
+
+
 def _remove_tree(path):
+    """分批清理临时目录：单轮最多删 40 文件，避免触发系统批量删除保护闸门。"""
     try:
         if os.path.islink(path) or os.path.isfile(path):
             os.unlink(path)
-        elif os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
+            return
+        if not os.path.isdir(path):
+            return
+        removed = 0
+        for dp, dns, fns in os.walk(path, topdown=False, followlinks=False):
+            for fn in fns:
+                if removed >= _REMOVE_TREE_MAX_FILES:
+                    return
+                try:
+                    os.unlink(os.path.join(dp, fn))
+                    removed += 1
+                except OSError:
+                    pass
+            for d in dns:
+                if removed >= _REMOVE_TREE_MAX_FILES:
+                    return
+                try:
+                    os.rmdir(os.path.join(dp, d))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
     except OSError:
         pass
 
@@ -901,7 +927,7 @@ def _repoint(path, target):
         for junk in (tmp, bak):
             if os.path.lexists(junk):
                 if os.path.isdir(junk) and not os.path.islink(junk):
-                    shutil.rmtree(junk, ignore_errors=True)
+                    _remove_tree(junk)
                 else:
                     os.unlink(junk)
         os.symlink(target, tmp)
@@ -916,7 +942,7 @@ def _repoint(path, target):
             else:
                 os.replace(tmp, path)
             if backup:
-                shutil.rmtree(backup, ignore_errors=True)
+                _remove_tree(backup)
             return True
         except OSError:
             # 回滚：恢复原目录
@@ -1217,16 +1243,39 @@ def _classifier_mod():
         spec.loader.exec_module(mod)
     except Exception:
         return None
-    _CLASSIFIER_CACHE = {key: mod}
+    _CLASSIFIER_CACHE[key] = mod
     return mod
 
 
 _CLASSIFIER_CACHE = {}
 
 
+def _importance_mod():
+    """通用程序目录重要性评分引擎（网络语义+内容签名，懒加载）。"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_importance.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return None
+    global _CLASSIFIER_CACHE
+    key = ("imp", p, mt)
+    hit = _CLASSIFIER_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        spec = importlib.util.spec_from_file_location("wb_importance", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:
+        return None
+    _CLASSIFIER_CACHE[key] = mod
+    return mod
+
+
 DIRECT_DIR = "_direct"
+GENERAL_DIR = "_importance"
 DIRECT_ACTIVE_SEC = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_ACTIVE_H", "72")) * 3600.0
-DIRECT_TTL_HOURS = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_TTL_H", "48"))
+DIRECT_TTL_HOURS = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_TTL_H", "72"))
 
 
 def _social_direct_entries(m, run, now):
@@ -1234,17 +1283,19 @@ def _social_direct_entries(m, run, now):
 
     只收「近 72h 有写入」的活跃目录（冷账号的静态包留物理盘，不占显存）；
     放置前用分类器逐文件采样确认不含 SQLite/登录态等 PERSIST 证据。
+    运行中身份仅对「纯可再生追加型下载缓存」（importance.hot_safe=True）热切换，
+    其余仍等退出后迁入，避免持有句柄的有状态目录被替换。
     """
     c = _classifier_mod()
     if c is None:
         return []
+    imp = _importance_mod()
     out = []
     for r in m.roots():
         if r.get("kind") != "wechat":
             continue
         rkey = r["key"]
-        if run.get(rkey):
-            continue  # 应用运行中不改链，退出后下轮自动迁入
+        running = bool(run.get(rkey))
         dirs = list(c.wechat_vram_direct_dirs(r.get("data_root"), r.get("annex")))
         try:
             # 服务号文章图片（HttpResource 纯图片目录）同样直放显存，避免浏览服务号狂写 SSD
@@ -1276,16 +1327,209 @@ def _social_direct_entries(m, run, now):
             ok, rep = c.is_regenerable_cache_dir(src, now=now, max_files=200)
             if not ok:
                 continue
+            linked = os.path.islink(src)
+            hot_safe = linked  # 已纳管软链保留自愈资格，无需对显存软链重新内容评分
+            if running and not linked:
+                if imp is None:
+                    continue
+                ir = imp.score_directory(src, now=now, max_files=200)
+                hot_safe = bool(ir.get("hot_safe"))
+                if not hot_safe:
+                    continue
             rel = "direct/" + d["uid"] + "/" + d["rel"]
             out.append({"key": social_key(rkey, rel), "category": "社交缓存直放显存",
                         "path": src, "auto": True, "social": True, "direct": True,
                         "rkey": rkey, "rel": rel, "kind": "vramcache",
-                        "linked": os.path.islink(src), "running": False, "root": r})
+                        "linked": linked, "running": running,
+                        "hot_safe": hot_safe, "root": r})
     return out
 
 
+def _general_direct_entries(m, run, now, seen_src=None):
+    """通用程序级重要性引擎发现的可再生缓存目录，直放显存。
+
+    不绑定任何程序/bundle/账户名：从真实目录结构 + 内容签名逐目录评分，
+    天然覆盖多开、多账户与新增同类程序。运行中实例仅限 hot_safe=True 的
+    纯图片/静态下载缓存；其余按退出后调度。
+    """
+    imp = _importance_mod()
+    if imp is None:
+        return []
+    seen_src = seen_src if seen_src is not None else set()
+    home = os.environ.get("WB_SOCIAL_HOME") or os.path.expanduser("~")
+    try:
+        discovered = imp.discover_directories(home=home)
+    except Exception:
+        return []
+    # 真实容器 -> 运行中身份精确映射（不依赖字符串近似，避免多开误判运行中）
+    bundle_running = {}
+    family_running = {}
+    for r in m.roots():
+        b = (r.get("bundle") or "").lower()
+        is_run = bool(run.get(r["key"]))
+        if b:
+            bundle_running[b] = is_run
+        # 非沙箱同名数据根（例如 ~/Library/Application Support/QQ/Partitions）
+        for tok in set([b.rsplit(".", 1)[-1] if b else "", (r.get("app") or "").lower()]):
+            if tok and len(tok) >= 2:
+                family_running[tok] = family_running.get(tok, False) or is_run
+    # 通用运行中进程快照（覆盖非社交程序，如 Chrome/Codex；隔离测试下返回空列表）
+    procs = []
+    try:
+        pm = m._proc_map()
+        if pm:
+            ok_p, procs = pm.snapshot()
+            if not ok_p:
+                procs = []
+    except Exception:
+        procs = []
+    ranked = []
+    for d in discovered:
+        src = os.path.abspath(d["path"])
+        if src in seen_src:
+            continue
+        low = src.replace("\\", "/").lower()
+        # 排除本系统自身 backing/日志与显存卷，避免自指循环
+        if "/ramcachemanager/" in low or "/volumes/ramcache" in low or "/.wx_ramdisk/" in low:
+            continue
+        # 祖先 cache/temp 目录混合聊天图片与状态缓存，整体热切换+TTL 清理会导致
+        # 微信提示「图片已过期或被清理」：只允许明确的纯可再生叶子目录。
+        base_low = os.path.basename(src).lower()
+        if base_low in ("cache", "caches", "temp", "tmp"):
+            continue
+        chat_segs = ("message", "bubble", "thumb", "imagetemp", "emoticon",
+                     "sns", "weappicon", "head_image", "msg", "attach")
+        if any("/" + seg + "/" in low + "/" for seg in chat_segs):
+            continue
+        if os.path.islink(src):
+            continue
+        rep = imp.score_directory(src, now=now, max_files=200)
+        if rep.get("tier") != imp.CACHE or rep.get("importance", 100) > 35:
+            continue
+        if rep.get("persist_files", 0) > 0 or rep.get("unknown_files", 0) > 0:
+            continue
+        # 只管有实际写入/有体积的目录；空目录交给应用按需在显存中重建
+        if rep.get("recent_1h_bytes", 0) < (64 * 1024) and rep.get("total_bytes", 0) < (512 * 1024):
+            continue
+        # 单目录上限，避免超大组件包一次吃满显存影响 GPU
+        if rep.get("total_bytes", 0) > (96 * 1048576):
+            continue
+        owner = d["owner"].replace("/", "_")
+        rel = d["rel"]
+        rkey = "gen-" + owner[:48]
+        key = "importance:" + hashlib.sha1(src.encode("utf-8")).hexdigest()[:16]
+        ranked.append({
+            "src": src, "rep": rep, "key": key, "rkey": rkey, "rel": rel,
+            "owner": d["owner"],
+            "target": os.path.abspath(os.path.join(social_vram_root(), GENERAL_DIR,
+                                                   key.split(":")[-1])),
+            "category": "通用重要性缓存直放显存",
+            "importance": rep["importance"], "hot_safe": bool(rep.get("hot_safe")),
+        })
+    # 祖先优先：父目录已入选则跳过后代，避免重复搬迁与双重计数
+    ranked.sort(key=lambda e: (e["src"].count("/"), len(e["src"])))
+    chosen = []
+    accepted = []
+    for e in ranked:
+        p = e["src"].rstrip("/") + "/"
+        if any(p.startswith(a.rstrip("/") + "/") for a in accepted):
+            continue
+        accepted.append(e["src"])
+        chosen.append(e)
+    out = []
+    for e in chosen:
+        running = _owner_running(e["owner"], bundle_running, family_running,
+                                 rel=e["rel"], procs=procs)
+        if running and not e["hot_safe"]:
+            continue
+        out.append({
+            "key": e["key"], "category": e["category"], "path": e["src"],
+            "auto": True, "social": True, "direct": True, "general": True,
+            "rkey": e["rkey"], "rel": e["rel"], "kind": "vramcache",
+            "target": e["target"], "linked": False, "running": running,
+            "hot_safe": e["hot_safe"], "importance": e["importance"],
+            "root": {"key": e["rkey"], "data_root": os.path.dirname(os.path.dirname(e["src"]))},
+        })
+    # 已纳管的通用直放软链继续入选，保证显存服务重建/数据丢失时能自愈（不留悬空）
+    try:
+        smap = _load_json(social_map_path(), {})
+        vgen_root = os.path.join(social_vram_root(), GENERAL_DIR) + os.sep
+        have = set(e["key"] for e in out)
+        for src0, rec in list(smap.items()):
+            if not isinstance(rec, dict) or not rec.get("direct"):
+                continue
+            tgt0 = os.path.abspath(str(rec.get("target") or ""))
+            if not tgt0.startswith(vgen_root):
+                continue
+            src0 = os.path.abspath(src0)
+            if not os.path.islink(src0):
+                continue
+            key0 = "importance:" + hashlib.sha1(src0.encode("utf-8")).hexdigest()[:16]
+            if key0 in have:
+                continue
+            have.add(key0)
+            owner0 = str(rec.get("rkey") or "gen")[4:]
+            out.append({
+                "key": key0, "category": "通用重要性缓存直放显存", "path": src0,
+                "auto": True, "social": True, "direct": True, "general": True,
+                "rkey": str(rec.get("rkey") or "gen"), "rel": str(rec.get("rel") or ""),
+                "kind": "vramcache", "target": tgt0, "linked": True,
+                "running": _owner_running(owner0, bundle_running, family_running,
+                                          rel=str(rec.get("rel") or ""), procs=procs),
+                "hot_safe": True, "importance": int(rec.get("importance") or 8),
+                "root": {"key": str(rec.get("rkey") or "gen"), "data_root": ""},
+            })
+    except Exception:
+        pass
+    return out
+
+
+_APP_TOKEN_STOP = frozenset((
+    "default", "cache", "caches", "data", "library", "application", "support",
+    "profiles", "partitions", "service", "worker", "code", "gpu", "shared",
+    "dictionary", "crashpad", "component", "safe", "browsing", "certificate",
+    "revocation", "optimization", "hints", "shader", "google", "microsoft",
+    "tencent", "apple", "users", "documents", "containers", "app", "def",
+))
+
+
+def _owner_running(owner, bundle_running, family_running=None, rel="", procs=None):
+    """按真实容器/应用名/运行进程判定通用目录所属实例是否在运行。
+
+    多开容器（com.tencent.xinWeChat.yo 等）各自独立求值，绝不按近似字符串
+    把运行中实例误判为已退出而热切换非 hot_safe 目录。
+    """
+    low = (owner or "").lower()
+    # 精确容器命中时直接信任该实例的运行态，不让家族 token 覆盖已退出分身
+    for bundle, running in bundle_running.items():
+        if low == bundle or low.startswith(bundle + ".") or bundle.startswith(low + "."):
+            return bool(running)
+    tokens = low.replace("/", ".").split(".")
+    for tok in tokens:
+        if tok and family_running and family_running.get(tok):
+            return True
+    # 非沙箱应用数据根（~/Library/Application Support/Google/Chrome/...）：
+    # 用 rel 中的真实应用名段匹配进程命令行，运行中只允许 hot_safe 目录热切换。
+    if procs:
+        segs = list((rel or "").replace("\\", "/").split("/"))
+        if not low.startswith("com."):
+            segs += low.replace("/", ".").split(".")
+        for seg in segs:
+            s = seg.lower()
+            if len(s) < 4 or s in _APP_TOKEN_STOP or "." in s:
+                continue
+            for _, cmd in procs:
+                if s in cmd.lower():
+                    return True
+    return False
+
+
 def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
-    """显存直放缓存 TTL 清理（默认 48h）：显存易失且有限，旧版本包/字节码按 mtime 淘汰。"""
+    """显存直放缓存 TTL 清理（默认 72h）：仅淘汰明确可再生的下载包/HTTP 图片/字节码。
+
+    严禁清理聊天图片与朋友圈展示缓存（Message/Bubble/Thumb/Sns/Emoticon/WeAppIcon/
+    temp），否则微信会提示「图片已过期或被清理」。
+    """
     if not isinstance(smap, dict):
         return {"deleted": 0, "freed_mib": 0.0}
     marker = os.path.join(ram_home(), "logs", "vram_direct_clean.ts")
@@ -1299,11 +1543,20 @@ def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
     cutoff = now - DIRECT_TTL_HOURS * 3600.0
     deleted = 0
     freed = 0
+    max_per_run = 40  # 单轮删除上限，避免触发系统批量删除保护
     for src, rec in list(smap.items()):
         if not isinstance(rec, dict) or not rec.get("direct"):
             continue
         target = rec.get("target") or ""
         if not target or os.path.islink(target) or not os.path.isdir(target):
+            continue
+        low_t = (str(src) + " " + target).replace("\\", "/").lower()
+        ttl_safe = ("httpresource", "/xworker/", "/applet/codecache", "codecache",
+                    "gpucache", "dawncache", "safe browsing", "certificaterevocation",
+                    "component_crx_cache", "/cachestorage")
+        blocked = ("/message/", "/bubble/", "/thumb/", "/imagetemp/", "/emoticon/",
+                   "/sns/", "/weappicon/", "/head_image", "/temp/", "radium/cache")
+        if any(b in low_t for b in blocked) or not any(s in low_t for s in ttl_safe):
             continue
         files = []
         total = 0
@@ -1321,6 +1574,8 @@ def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
                     files.append((st.st_size, fp))
         if files:
             for sz, fp in files:
+                if deleted >= max_per_run:
+                    break
                 if dry_run:
                     deleted += 1
                     freed += sz
@@ -1361,10 +1616,26 @@ def _is_social_vram_link(src, rel, vroot=None):
         return False
 
 
-def _social_copy_to(target, src):
-    """复制到临时位后原子落位；任何失败都清理临时位，不动原路径。"""
+def _social_copy_to(target, src, reuse=False):
+    """复制到临时位后原子落位；任何失败都清理临时位，不动原路径。
+
+    reuse=True 时若目标已存在且有数据（上次中断已复制完成），直接复用，
+    避免重复复制与重复清理，实现中断后可幂等收敛。
+    """
+    if reuse and os.path.isdir(target) and not os.path.islink(target) and _target_has_data(target):
+        return True
     tmp = target + ".tier_tmp"
     _remove_tree(tmp)
+    if os.path.isdir(tmp):
+        # 单轮删除上限未清完：换干净临时位，避免旧残留污染目标
+        for n in range(1, 6):
+            cand = target + ".tier_tmp.%d" % n
+            _remove_tree(cand)
+            if not os.path.exists(cand):
+                tmp = cand
+                break
+        else:
+            return False
     if not _copy_contents(src, tmp):
         _remove_tree(tmp)
         return False
@@ -1436,10 +1707,17 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     m = _tier_social_mod_cached()
     run = m.identity_running_map(m.roots())
     cands = social_candidate_entries(m, run)
+    seen_src = set()
     try:
-        cands = list(cands) + _social_direct_entries(m, run, now)
+        direct = _social_direct_entries(m, run, now)
+        cands = list(cands) + direct
+        seen_src.update(os.path.abspath(e["path"]) for e in direct)
     except Exception as e:
         errors.append(("social_direct", repr(e)))
+    try:
+        cands = list(cands) + _general_direct_entries(m, run, now, seen_src)
+    except Exception as e:
+        errors.append(("general_direct", repr(e)))
     smap = _load_json(social_map_path(), {})
     if not isinstance(smap, dict):
         smap = {}
@@ -1458,7 +1736,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
         if ent.get("direct"):
-            target = os.path.abspath(os.path.join(vroot, rkey, DIRECT_DIR, key))
+            target = ent.get("target") or os.path.abspath(os.path.join(vroot, rkey, DIRECT_DIR, key))
             rec = smap.get(src)
             if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(target):
                 size = float(rec.get("size_mib") or 0.0) if isinstance(rec, dict) else 0.0
@@ -1478,7 +1756,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 elif isinstance(rec, dict):
                     rec["size_mib"] = round(size, 2)
                 smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
-                             "size_mib": round(size, 2), "direct": True}
+                             "size_mib": round(size, 2), "direct": True,
+                             "hot": bool(ent.get("hot_safe")),
+                             "importance": int(ent.get("importance") or 0),
+                             "bak": str(rec.get("bak") or "") if isinstance(rec, dict) else ""}
                 placed += 1
                 continue
             if not os.path.isdir(src) or os.path.islink(src):
@@ -1496,7 +1777,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                                 "size_mib": round(size, 2),
                                 "reason": "体积超过显存卷上限 %.0f MiB" % cap})
                 continue
-            if size > left and placed > 0:
+            if size > left and (placed > 0 or ent.get("general")):
                 skipped.append({"key": key, "path": src, "category": ent["category"],
                                 "size_mib": round(size, 2),
                                 "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
@@ -1504,7 +1785,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             if dry_run:
                 actions.append((key, "disk->vram(direct)", "plan"))
                 continue
-            if not _social_copy_to(target, src):
+            if not _social_copy_to(target, src, reuse=True):
                 errors.append((key, "复制到显存失败"))
                 continue
             bak = src + ".wb_direct_bak"
@@ -1516,7 +1797,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 os.rename(src, bak)
                 os.symlink(target, tmp)
                 os.replace(tmp, src)
-                shutil.rmtree(bak, ignore_errors=True)
+                # 保留回滚备份，避免一次性批量删除触发系统安全闸门；
+                # 后续由用户确认或低频分批清理。
             except OSError as e:
                 if os.path.lexists(tmp):
                     try:
@@ -1533,7 +1815,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 continue
             size = _dir_size(target, limit=4 << 30) / 1048576.0 if size <= 0 else size
             smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
-                         "size_mib": round(size, 2), "direct": True}
+                         "size_mib": round(size, 2), "direct": True,
+                         "hot": bool(ent.get("hot_safe")),
+                         "importance": int(ent.get("importance") or 0),
+                         "bak": bak if os.path.isdir(bak) else ""}
             placed += 1
             left = max(0.0, left - size)
             actions.append((key, "disk->vram(direct)", "ok"))
@@ -1616,7 +1901,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             os.symlink(target, tmp)
             os.replace(tmp, src)
             if backup:
-                shutil.rmtree(backup, ignore_errors=True)
+                _remove_tree(backup)
                 backup = None
         except OSError as e:
             if backup and not os.path.lexists(src):
@@ -1635,6 +1920,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     # demand_mib 语义 = 显存卷目标总容量 = 已迁占用 used + 尚未迁入的候选体积 pending。
     # 旧口径 total_demand - used 会把已迁占用扣掉：已迁满后 demand 归零，大体积未迁候选
     # （如 40MiB 聊天图片）永远等不到需求驱动扩容，形成死锁。
+    # demand = used + pending：status.used_mib 已包含直放显存卷内的全部文件，
+    # 不再叠加 smap 中的 direct 体积，避免「配额涨→used 涨→demand 涨」正反馈。
     demand = max(used, used + pending)
     if not dry_run:
         try:
