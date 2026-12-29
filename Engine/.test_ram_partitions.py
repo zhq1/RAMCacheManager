@@ -30,8 +30,9 @@ class PartitionTests(unittest.TestCase):
         self.orig_run = self.m.RUN
         self.m.RUN = self._run
         self.m._RESIZE_FAIL_AT = {}
-        # 生产默认 0.05MiB；既有搬移逻辑用例显式归零保持原覆盖语义，阈值由 P110 独立验证
+        # 生产默认 0.05/0.5MiB；既有搬移逻辑用例显式归零保持原覆盖语义，阈值由 P110/P111 独立验证
         self.m.POOL_MIN_OFFLOAD_MIB = 0.0
+        self.m.MICRO_MIN_OFFLOAD_MIB = 0.0
         self.m.PART_ROOT = os.path.join(self.tmp, "Partitions")
         self.m.RAM_HOME = self.tmp
         self.m.BACK_ROOT = os.path.join(self.tmp, "backing")
@@ -2242,6 +2243,35 @@ class PartitionTests(unittest.TestCase):
                  ({}, False, False)]
         for item, anti, want in cases:
             self.assertEqual(m._pool_offload_worthy(item, anti), want, (item, anti, want))
+
+
+    def test_p111_micro_high_water_min_benefit_matrix(self):
+        """P111：微块高水位最小搬移收益逐实例 + Swap 高压放行 + 低水位清空卸载保留。"""
+        with open(os.path.join(HERE, ".ram_partitions.py"), encoding="utf-8") as fh:
+            core = fh.read()
+        self.assertIn("WB_RAM_MICRO_MIN_OFFLOAD_MIB", core)
+        self.assertIn('os.environ.get("WB_RAM_MICRO_MIN_OFFLOAD_MIB", "0.5")', core)
+        for needle in ("def _micro_offload_worthy(item, anti_swap):",
+                       "and _micro_offload_worthy(it, anti_swap)"):
+            self.assertIn(needle, core, needle)
+        self.assertEqual(core.count("and _micro_offload_worthy(it, anti_swap)"), 1)
+        m = load_mod()
+        self.assertEqual(m.MICRO_MIN_OFFLOAD_MIB, 0.5)
+        m.MICRO_MIN_OFFLOAD_MIB = 0.5
+        cases = [({"size": 0.0}, False, False),
+                 ({"size": 0.03}, False, False),
+                 ({"size": 0.38}, False, False),
+                 ({"size": 0.49}, False, False),
+                 ({"size": 0.5}, False, True),
+                 ({"size": 3.63}, False, True),
+                 ({"size": 6.57}, False, True),
+                 ({"size": 0.0}, True, True),
+                 ({"size": 0.38}, True, True),
+                 ({}, False, False)]
+        for item, anti, want in cases:
+            self.assertEqual(m._micro_offload_worthy(item, anti), want, (item, anti, want))
+        m.MICRO_MIN_OFFLOAD_MIB = 0.0
+        self.assertTrue(m._micro_offload_worthy({"size": 0.0}, False))
 
 
 if __name__ == "__main__":

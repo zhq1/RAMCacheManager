@@ -48,8 +48,7 @@ class VramfsTests(unittest.TestCase):
         body = self.nfs(9, self.v.pop_(pfh) + self.v.pstr(name) + sattr)
         st, o = self.v.u32(body, 0)
         self.assertEqual(st, 0, "MKDIR %r -> %d" % (name, st))
-        follow, o = self.v.u32(body, o)
-        self.assertEqual(follow, 1, "MKDIR post_op_fh3 missing")
+        # RFC 1813：MKDIR3resok.obj 是裸 nfs_fh3（无 present 布尔）
         cfh, o = self.v.uopaque(body, o)
         return cfh
 
@@ -58,8 +57,7 @@ class VramfsTests(unittest.TestCase):
         body = self.nfs(8, self.v.pop_(pfh) + self.v.pstr(name) + self.v.p32(0) + sattr)
         st, o = self.v.u32(body, 0)
         self.assertEqual(st, 0, "CREATE %r -> %d" % (name, st))
-        follow, o = self.v.u32(body, o)
-        self.assertEqual(follow, 1)
+        # RFC 1813：CREATE3resok.obj 是裸 nfs_fh3（无 present 布尔）
         return self.v.uopaque(body, o)[0]
 
     def lookup(self, pfh, name):
@@ -243,9 +241,8 @@ class VramfsTests(unittest.TestCase):
                         + sattr + self.v.pstr(target))
         st, o = self.v.u32(body, 0)
         self.assertEqual(st, 0)
-        follow, o = self.v.u32(body, o)  # SYMLINK3resok: post_op_fh3 带 present 布尔
-        self.assertEqual(follow, 1)
-        self.v.uopaque(body, o)
+        # SYMLINK3resok.obj 是裸 nfs_fh3（无 present 布尔；READDIRPLUS 才用 post_op_fh3）
+        cfh, o = self.v.uopaque(body, o)
         body = self.lookup(root, b"ln")
         self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
         lfh, o = self.v.uopaque(body, 4)
@@ -283,7 +280,8 @@ class VramfsTests(unittest.TestCase):
                 body = self.v.rpc_call(srv.nfs_port, self.v.PROG_NFS, 3, 8,
                                        self.v.pop_(fh) + self.v.pstr(b"big") + self.v.p32(0) + sattr)
                 self.assertEqual(struct.unpack_from(">I", body, 0)[0], 0)
-                ffh, o = self.v.uopaque(body, 8)
+                # CREATE3resok.obj 为裸 nfs_fh3，紧跟状态字（offset 4）
+                ffh, o = self.v.uopaque(body, 4)
                 payload = b"q" * (3 << 20)
                 body = self.v.rpc_call(srv.nfs_port, self.v.PROG_NFS, 3, 7,
                                        self.v.pop_(ffh) + self.v.p64(0) + self.v.p32(len(payload))
@@ -805,6 +803,69 @@ class VramfsTests(unittest.TestCase):
         gq, st = dm.gate_quota(128, 128, st, 1300.0)
         self.assertEqual(gq, 128)
         self.assertEqual(st["shrink_streak"], 0)
+
+
+class VramfsRFC1813ShapeTests(unittest.TestCase):
+    """RFC 1813 CREATE/MKDIR/SYMLINK 回复结构：obj 为裸 nfs_fh3，resfail 仅 wcc_data。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.v = load("wb_vramfs_shape_test", ".ram_vramfs.py")
+
+    def setUp(self):
+        self.store = self.v.HostStore(max_bytes=1 << 20)
+        self.vfs = self.v.Vfs(self.store)
+        self.h = self.v.NfsHandler(self.vfs)
+        self.root = self.v.p64(1)
+
+    def test_v25_exclusive_create_and_resok_shape(self):
+        v = self.v
+        sattr = v.p32(0) * 6
+        args = v.pop_(self.root) + v.pstr(b"excl") + v.p32(2) + b"12345678"
+        body = self.h.nfs(8, args)
+        st, o = v.u32(body, 0)
+        self.assertEqual(st, 0)
+        # CREATE3resok.obj 是裸 nfs_fh3（4 字节长度 + 8 字节 handle），无 present 布尔
+        fh, o = v.uopaque(body, o)
+        self.assertEqual(len(fh), 8)
+        present, o = v.u32(body, o)
+        self.assertEqual(present, 1, "obj_attributes post_op_attr missing")
+        # obj_attributes(84) + dir_wcc(4+4+84)
+        self.assertEqual(len(body) - o, 84 + 4 + 4 + 84)
+        self.assertEqual(len(body), 4 + 12 + 88 + 92)
+
+    def test_v26_create_mkdir_symlink_resfail_shape(self):
+        v = self.v
+        sattr = v.p32(1) + v.p32(0o644) + v.p32(0) * 5
+        # 先建目录 d，再对已存在名字重复 CREATE/MKDIR/SYMLINK，触发 resfail
+        ok = self.h.nfs(9, v.pop_(self.root) + v.pstr(b"d") + sattr)
+        self.assertEqual(v.u32(ok, 0)[0], 0)
+        dfh = v.uopaque(ok, 4)[0]
+        # 先建一个普通文件 exists，供三个 proc 触发 EXIST resfail
+        self.assertEqual(v.u32(self.h.nfs(8, v.pop_(dfh) + v.pstr(b"exists")
+                                          + v.p32(0) + sattr), 0)[0], 0)
+        for proc, args in (
+            (8, v.pop_(dfh) + v.pstr(b"exists") + v.p32(1) + sattr),
+            (9, v.pop_(dfh) + v.pstr(b"exists") + sattr),
+            (10, v.pop_(dfh) + v.pstr(b"exists") + sattr + v.pstr(b"tgt")),
+        ):
+            # CREATE with GUARDED 命中已存在；MKDIR/SYMLINK 命中 FileExistsError
+            body = self.h.nfs(proc, args)
+            st, o = v.u32(body, 0)
+            self.assertEqual(st, v.NFSERR_EXIST)
+            pre, o = v.u32(body, o)
+            self.assertEqual(pre, 0)
+            post, o = v.u32(body, o)
+            self.assertEqual(post, 1)
+            # resfail 只有 wcc_data，不得出现 obj/post_fh/post_attr 多余 8 字节
+            self.assertEqual(len(body) - o, 84)
+            self.assertEqual(len(body), 96)
+
+    def test_v27_post_fh_still_post_op_fh3_for_readdirplus(self):
+        v = self.v
+        n = self.vfs.create(self.vfs.nodes[1], b"f", "file")
+        self.assertEqual(v.u32(self.vfs.post_fh(n), 0)[0], 1)
+        self.assertEqual(len(self.vfs.post_fh(n)), 4 + 4 + 8)
 
 
 if __name__ == "__main__":

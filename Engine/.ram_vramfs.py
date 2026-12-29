@@ -583,9 +583,18 @@ class Vfs(object):
         return p32(1) + self.fattr(n)
 
     def post_fh(self, n):
+        """post_op_fh3：READDIRPLUS entry3.name_handle 使用（含 present 布尔）。"""
         if n is None:
             return p32(0)
         return p32(1) + pop_(self.fh(n))
+
+    def fh3(self, n):
+        """裸 nfs_fh3：CREATE/MKDIR/SYMLINK3resok.obj 使用，无 present 布尔。
+
+        RFC 1813：CREATE3resok = nfs_fh3 obj + post_op_attr + wcc_data；
+        多写一个 p32(1) 会让 macOS NFS 客户端解析报 RPC struct is bad (72)。
+        """
+        return pop_(self.fh(n)) if n is not None else p32(0)
 
     def wcc(self, n):
         # pre_op_attr = absent；post_op_attr = 当前属性
@@ -910,41 +919,42 @@ class NfsHandler(object):
                 if how in (0, 1):
                     attrs, off = sattr3_parse(a, off)
                 else:
-                    _verf, off = uopaque(a, off)
+                    # EXCLUSIVE: nfs_verf3[8] 固定 8 字节，无 XDR 长度前缀
+                    _verf, off = a[off:off + 8], off + 8
                 d = v.get(fh)
                 if not d or d.kind != "dir":
-                    return p32(NFSERR_NOTDIR) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_NOTDIR) + v.wcc(d)
                 if how == 1 and name in (d.children or {}):
-                    return p32(NFSERR_EXIST) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_EXIST) + v.wcc(d)
                 if name in (d.children or {}):
                     n = v.nodes[d.children[name]]
                     if n.kind == "dir":
-                        return p32(NFSERR_ISDIR) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                        return p32(NFSERR_ISDIR) + v.wcc(d)
                 else:
                     try:
                         n = v.create(d, name, "file", attrs.get("mode", 0o644))
                     except FileExistsError:
-                        return p32(NFSERR_EXIST) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                        return p32(NFSERR_EXIST) + v.wcc(d)
                     except ValueError:
-                        return p32(NFSERR_INVAL) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                        return p32(NFSERR_INVAL) + v.wcc(d)
                 apply_sattr(v, n, {k: x for k, x in attrs.items() if k != "size"})
                 if "size" in attrs:
                     v.truncate(n, attrs["size"])
-                return p32(0) + v.post_fh(n) + v.post_attr(n) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
             if proc == 9:  # MKDIR
                 fh, off = uopaque(a, 0)
                 name, off = uopaque(a, off)
                 attrs, off = sattr3_parse(a, off)
                 d = v.get(fh)
                 if not d or d.kind != "dir":
-                    return p32(NFSERR_NOTDIR) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
                     n = v.create(d, name, "dir", attrs.get("mode", 0o755))
                 except FileExistsError:
-                    return p32(NFSERR_EXIST) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_EXIST) + v.wcc(d)
                 except ValueError:
-                    return p32(NFSERR_INVAL) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
-                return p32(0) + v.post_fh(n) + v.post_attr(n) + v.wcc(d)
+                    return p32(NFSERR_INVAL) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
             if proc == 10:  # SYMLINK
                 fh, off = uopaque(a, 0)
                 name, off = uopaque(a, off)
@@ -952,13 +962,13 @@ class NfsHandler(object):
                 target, off = uopaque(a, off)
                 d = v.get(fh)
                 if not d or d.kind != "dir":
-                    return p32(NFSERR_NOTDIR) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
                     n = v.create(d, name, "symlink", 0o777)
                 except FileExistsError:
-                    return p32(NFSERR_EXIST) + v.post_fh(None) + v.post_attr(None) + v.wcc(d)
+                    return p32(NFSERR_EXIST) + v.wcc(d)
                 n.target = target
-                return p32(0) + v.post_fh(n) + v.post_attr(n) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
             if proc in (11, 15):  # MKNOD / LINK unsupported
                 fh, off = uopaque(a, 0)
                 return p32(NFSERR_NOTSUPP) + v.wcc(v.get(fh))
@@ -1378,9 +1388,8 @@ def selftest(store):
         body = rpc_call(srv.nfs_port, PROG_NFS, 3, 8, args)
         st = struct.unpack_from(">I", body, 0)[0]
         assert st == 0, "CREATE %d" % st
-        follow, off = u32(body, 4)
-        assert follow == 1, "CREATE post_op_fh missing"
-        nfh, off = uopaque(body, off)
+        # RFC 1813：CREATE3resok.obj 是裸 nfs_fh3，无 present 布尔
+        nfh, off = uopaque(body, 4)
         # WRITE 3MiB pattern crossing chunk boundaries
         payload = (b"0123456789abcdef" * (3 * 1024 * 1024 // 16))
         args = pop_(nfh) + p64(0) + p32(len(payload)) + p32(0) + pop_(payload)
@@ -1426,8 +1435,7 @@ def selftest(store):
                         pop_(fh) + pstr(b"dir1") + sattr)
         st, o = u32(body, 0)
         assert st == 0, "MKDIR dir1 %d" % st
-        follow, o = u32(body, o)
-        assert follow == 1, "MKDIR post_op_fh missing"
+        # RFC 1813：MKDIR3resok.obj 是裸 nfs_fh3，无 present 布尔
         dir1_fh, o = uopaque(body, o)
         body = rpc_call(srv.nfs_port, PROG_NFS, 3, 16,
                         pop_(fh) + p64(0) + b"\0" * 8 + p32(4096))

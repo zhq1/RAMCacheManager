@@ -2026,5 +2026,52 @@ class TestDemoteDanglingHeal(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestCopyToRam(unittest.TestCase):
+    """显存卷 NFS 回灌改用 cp -R；普通内存盘沿用 rsync -a。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_mod("wb_ram_social_copy_test")
+
+    def test_s75_nfs_target_uses_cp_r_content_identical(self):
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-copy-nfs-")
+        try:
+            src = os.path.join(tmp, "back")
+            vram = os.path.join(tmp, "RAMCacheVRAM", "_social", "qq", "Pic")
+            os.makedirs(os.path.join(src, "2026-12", "Thumb"))
+            for i in range(20):
+                with open(os.path.join(src, "2026-12", "Thumb", "f%02d.jpg" % i), "wb") as f:
+                    f.write(("IMG%02d" % i).encode() * 16)
+            old = m.SOCIAL_VRAM_ROOT
+            m.SOCIAL_VRAM_ROOT = os.path.join(tmp, "RAMCacheVRAM")
+            try:
+                rc, _, err = m._copy_to_ram(src, vram)
+            finally:
+                m.SOCIAL_VRAM_ROOT = old
+            self.assertEqual(rc, 0, err)
+            for i in range(20):
+                a = open(os.path.join(src, "2026-12", "Thumb", "f%02d.jpg" % i), "rb").read()
+                b = open(os.path.join(vram, "2026-12", "Thumb", "f%02d.jpg" % i), "rb").read()
+                self.assertEqual(a, b)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_s76_plain_target_uses_rsync(self):
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-copy-plain-")
+        try:
+            src = os.path.join(tmp, "back")
+            dst = os.path.join(tmp, "ram")
+            os.makedirs(src)
+            with open(os.path.join(src, "a.txt"), "wb") as f:
+                f.write(b"hello")
+            rc, _, err = m._copy_to_ram(src, dst)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(open(os.path.join(dst, "a.txt"), "rb").read(), b"hello")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

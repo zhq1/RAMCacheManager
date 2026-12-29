@@ -1610,6 +1610,20 @@ def _tree_bytes(path):
     return total
 
 
+def _copy_to_ram(src, dst):
+    """回灌历史媒体到内存/显存目录。
+
+    显存卷为自定义用户态 NFSv3：macOS rsync 2.6.9 的 mkstemp 在批量 EXCLUSIVE CREATE 时
+    会反复触发 RPC struct is bad (72)（实测 25012 次），而 cp -R 20/20 一致且 0 错误。
+    仅对显存卷目标改用 cp -R；普通 hfs 内存盘沿用 rsync -a 保持增量语义。
+    """
+    if (SOCIAL_VRAM_ROOT and (dst == SOCIAL_VRAM_ROOT
+                              or dst.startswith(SOCIAL_VRAM_ROOT + os.sep))):
+        os.makedirs(dst, exist_ok=True)
+        return _run(["/bin/cp", "-R", src.rstrip(os.sep) + "/.", dst.rstrip(os.sep) + "/"])
+    return _run(["/usr/bin/rsync", "-a", src.rstrip(os.sep) + "/", dst.rstrip(os.sep) + "/"])
+
+
 def recover_empty_targets(r):
     """断电/重挂保护：RAM 目录为空但磁盘 backing 非空时先回灌，禁止后续回写清空 backing。"""
     if not mounted(r["mount"]):
@@ -1626,7 +1640,7 @@ def recover_empty_targets(r):
         if _files_in(ram) == 0 and _files_in(back) > 0:
             sz = _tree_bytes(back)
             os.makedirs(os.path.dirname(ram), exist_ok=True)
-            rc, _, err = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            rc, _, err = _copy_to_ram(back, ram)
             if rc == 0:
                 restored += 1
                 restored_bytes += sz
@@ -1798,7 +1812,7 @@ def flush_root(r, force=False, smart=False, projects=None):
         # 断电/异常重挂后 RAM 为空：先回灌，绝不用空目录 --delete 抹掉磁盘备份
         if _files_in(ram) == 0 and _files_in(back) > 0:
             sz = _tree_bytes(back)
-            rc, _, err = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            rc, _, err = _copy_to_ram(back, ram)
             if rc != 0:
                 errors.append(rel)
                 log("RECOVER_ERR %s/%s %s" % (r["key"], rel, err))
@@ -2403,7 +2417,7 @@ def _ensure_cache_dirs(r):
                 back = backing_of(r, rel)
                 if os.path.isdir(back):
                     os.makedirs(ram, exist_ok=True)
-                    _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+                    _copy_to_ram(back, ram)
             else:
                 os.makedirs(ram, exist_ok=True)
         except OSError:
@@ -2429,7 +2443,7 @@ def _restore_from_backing(r):
         os.makedirs(os.path.dirname(ram), exist_ok=True)
         if os.path.isdir(back):
             sz = _tree_bytes(back)
-            rc, _, _ = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+            rc, _, _ = _copy_to_ram(back, ram)
             if rc == 0:
                 restored_bytes += sz
     _record_backing(from_disk=restored_bytes)
@@ -2455,7 +2469,7 @@ def relink_backing_targets(r):
         try:
             os.makedirs(ram, exist_ok=True)
             if kind == "media" and os.path.isdir(back):
-                rc, _, _ = _run(["/usr/bin/rsync", "-a", back + "/", ram + "/"])
+                rc, _, _ = _copy_to_ram(back, ram)
                 if rc != 0:
                     continue
             os.unlink(src)

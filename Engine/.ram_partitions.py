@@ -1674,6 +1674,16 @@ _LAST_MOVE_TS = {}
 POOL_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_POOL_MOVE_COOLDOWN_SEC", "600")))
 POOL_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0.05")))
 _POOL_LAST_MOVE_TS = {}
+# 微块池再平衡最小收益：RAM→RAM 搬 0~0.4MiB 文件无收益且制造持续 IO/日志
+# （实测 16005 次搬移中 14193 次 <0.5MiB，含 2519 次 0MiB 空文件）。
+MICRO_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_MICRO_MIN_OFFLOAD_MIB", "0.5")))
+
+
+def _micro_offload_worthy(item, anti_swap):
+    """微块再平衡最小收益判据：Swap 高压时强制分流，否则低于阈值不搬。"""
+    if anti_swap:
+        return True
+    return float(item.get("size") or 0.0) + 1e-9 >= MICRO_MIN_OFFLOAD_MIB
 
 
 def _pool_cooling(item, now):
@@ -2274,6 +2284,10 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
     now = time.time()
     moved, released, created, blocked = [], [], [], []
     gc = _gc_orphan_pool_shards(idx)
+    try:
+        _swap_mib, anti_swap = _swap_pressure()
+    except Exception:
+        anti_swap = False
     blocks = _micro_blocks(idx)
     if not blocks:
         return {"ok": True, "moved": moved, "released": released, "created": created,
@@ -2294,7 +2308,8 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
         if ratio <= cfg["high"] + 1e-9 and usable >= cfg["reserve"] * 0.5:
             continue
         items = [it for it in _pool_items_on_block(idx, key)
-                 if it["age"] >= float(idle_sec) and not _move_cooling(it, now)]
+                 if it["age"] >= float(idle_sec) and not _move_cooling(it, now)
+                 and _micro_offload_worthy(it, anti_swap)]
         items.sort(key=lambda x: (-x["size"], x["tkey"], x["rel"]))
         for item in items:
             if len(moved) >= max_moves:
@@ -2355,6 +2370,7 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
         for used, key, items in sorted(low_with_items):
             if key not in _micro_blocks(idx):
                 continue
+            # 低水位合并需清空整块才能卸载归还物理内存，仅受静默/冷却约束，不设最小收益阈值
             if any(it["age"] < float(idle_sec) or _move_cooling(it, now) for it in items):
                 continue  # 活跃写入或迁移冷却期内：不强行搬动，避免 ping-pong 与干扰应用
             for item in sorted(items, key=lambda x: -x["size"]):
