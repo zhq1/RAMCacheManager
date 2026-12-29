@@ -641,7 +641,11 @@ cmd_ui() {
         fi
       }
       if [ "$rc" -ne 0 ]; then echo "$(date '+%F %T') 检查更新失败（网络不可用或代理未配置），保留当前版本"; return 0; fi
-      new="$(git rev-parse origin/HEAD 2>/dev/null || git rev-parse origin/main 2>/dev/null || git rev-parse origin/master 2>/dev/null || true)"
+      # --verify --quiet：origin/HEAD 缺失时 git rev-parse 会回显字面量并返回 0，
+      # 导致把 "origin/HEAD" 当作提交哈希传给 merge 而误报「本地有未提交改动或分叉」
+      new="$(git rev-parse --verify --quiet origin/HEAD 2>/dev/null || true)"
+      [ -n "$new" ] || new="$(git rev-parse --verify --quiet origin/main 2>/dev/null || true)"
+      [ -n "$new" ] || new="$(git rev-parse --verify --quiet origin/master 2>/dev/null || true)"
       if [ -z "$new" ] || [ "$new" = "$old" ]; then echo "$(date '+%F %T') 已是最新版本（${old:0:8}）"; return 0; fi
       if ! git merge --ff-only "$new" >/dev/null 2>&1; then echo "$(date '+%F %T') 本地有未提交改动或分叉，跳过自动更新"; return 0; fi
       if cmd_ui build >/dev/null 2>&1 && [ -x "$bin" ]; then
