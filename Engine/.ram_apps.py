@@ -56,6 +56,10 @@ CLEAN_INTERVAL = int(os.environ.get("WB_RAM_APPS_CLEAN_INTERVAL", "1800"))
 # 用户纳入目录（如 ~/.workbuddy/logs）独立有界日志轮转：128 MiB / 48h，仅 .log/.old.log
 VOLATILE_LOG_MAX_MIB = int(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_MIB", "128"))
 VOLATILE_LOG_MAX_AGE_HOURS = float(os.environ.get("WB_RAM_VOLATILE_LOG_MAX_AGE_HOURS", "48"))
+# 自身运行日志上限（落物理盘，仅保留尾部，避免长期单调增长）：8MiB 触发截断到 4MiB。
+SELF_LOG_MAX_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
+SELF_LOG_KEEP_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_KEEP_BYTES", str(4 * 1024 * 1024)))
+
 VOLATILE_LOG_SUFFIXES = tuple(
     s.strip().lower() for s in os.environ.get(
         "WB_RAM_VOLATILE_LOG_SUFFIXES", ".log,.old.log").split(",") if s.strip())
@@ -370,9 +374,32 @@ APP_PROCS = {
 _LOG_THROTTLE = {}
 
 
+def rotate_self_log():
+    """自身运行日志有界截断：超过上限保留尾部，原子替换，失败不影响主流程。"""
+    try:
+        if not os.path.isfile(LOG) or os.path.getsize(LOG) < SELF_LOG_MAX_BYTES:
+            return {"rotated": False}
+        keep = max(0, int(SELF_LOG_KEEP_BYTES))
+        with open(LOG, "rb") as f:
+            if keep <= 0:
+                f.seek(0, os.SEEK_END)
+                tail = b""
+            else:
+                f.seek(max(0, os.path.getsize(LOG) - keep))
+                tail = f.read()
+        tmp = LOG + ".wb_rotate.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, LOG)
+        return {"rotated": True, "kept_bytes": len(tail)}
+    except OSError:
+        return {"rotated": False}
+
+
 def log(msg):
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        rotate_self_log()
         with open(LOG, "a", encoding="utf-8") as f:
             f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except OSError:

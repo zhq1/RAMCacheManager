@@ -53,6 +53,10 @@ RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Applicat
 BACK_ROOT = os.environ.get("WB_SOCIAL_BACKING", os.path.join(RAM_HOME, "内存盘社交数据"))
 STATE = os.environ.get("WB_SOCIAL_STATE", os.path.join(RAM_HOME, "日志", "ram_social.state"))
 LOG = os.environ.get("WB_SOCIAL_LOG", os.path.join(RAM_HOME, "日志", "ram_social.log"))
+# 自身运行日志上限（落物理盘，仅保留尾部，避免长期单调增长）：8MiB 触发截断到 4MiB。
+SELF_LOG_MAX_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
+SELF_LOG_KEEP_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_KEEP_BYTES", str(4 * 1024 * 1024)))
+
 SUSPENDED_PATH = os.environ.get("WB_SOCIAL_SUSPENDED",
                                 os.path.join(RAM_HOME, "日志", "social_suspended.json"))
 ARCHIVE_PARENT = os.environ.get("WB_SOCIAL_ARCHIVE", os.path.join(RAM_HOME, "归档"))
@@ -323,9 +327,32 @@ def _proc_map():
 _LOG_THROTTLE = {}
 
 
+def rotate_self_log():
+    """自身运行日志有界截断：超过上限保留尾部，原子替换，失败不影响主流程。"""
+    try:
+        if not os.path.isfile(LOG) or os.path.getsize(LOG) < SELF_LOG_MAX_BYTES:
+            return {"rotated": False}
+        keep = max(0, int(SELF_LOG_KEEP_BYTES))
+        with open(LOG, "rb") as f:
+            if keep <= 0:
+                f.seek(0, os.SEEK_END)
+                tail = b""
+            else:
+                f.seek(max(0, os.path.getsize(LOG) - keep))
+                tail = f.read()
+        tmp = LOG + ".wb_rotate.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, LOG)
+        return {"rotated": True, "kept_bytes": len(tail)}
+    except OSError:
+        return {"rotated": False}
+
+
 def log(msg):
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        rotate_self_log()
         with open(LOG, "a", encoding="utf-8") as f:
             f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except OSError:

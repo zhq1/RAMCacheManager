@@ -30,6 +30,8 @@ class PartitionTests(unittest.TestCase):
         self.orig_run = self.m.RUN
         self.m.RUN = self._run
         self.m._RESIZE_FAIL_AT = {}
+        # 生产默认 0.05MiB；既有搬移逻辑用例显式归零保持原覆盖语义，阈值由 P110 独立验证
+        self.m.POOL_MIN_OFFLOAD_MIB = 0.0
         self.m.PART_ROOT = os.path.join(self.tmp, "Partitions")
         self.m.RAM_HOME = self.tmp
         self.m.BACK_ROOT = os.path.join(self.tmp, "backing")
@@ -2215,6 +2217,31 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(len(r3["moved"]), 1, r3)
         finally:
             self.m.free_mib = orig_free
+
+
+    def test_p110_pool_offload_min_benefit_dual_entry_and_matrix(self):
+        """P110：最小搬移收益判据逐组合 + 两个搬移入口都应用，禁止只改首个。"""
+        with open(os.path.join(HERE, ".ram_partitions.py"), encoding="utf-8") as fh:
+            core = fh.read()
+        self.assertIn("WB_RAM_POOL_MIN_OFFLOAD_MIB", core)
+        self.assertNotIn('os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0")', core)
+        for needle in ("def _pool_offload_worthy(item, anti_swap):",
+                       "if anti_swap:",
+                       'return float(item.get("size_mib") or 0.0) + 1e-9 >= POOL_MIN_OFFLOAD_MIB',
+                       "if not _pool_offload_worthy(item, anti_swap):"):
+            self.assertIn(needle, core, needle)
+        # 两个入口（爆满分流 / 低利用合并）各一次调用，逐实例核对不抽样
+        self.assertEqual(core.count("if not _pool_offload_worthy(item, anti_swap):"), 2, core)
+        m = load_mod()
+        m.POOL_MIN_OFFLOAD_MIB = 0.05
+        cases = [({"size_mib": 0.01}, False, False),
+                 ({"size_mib": 0.049}, False, False),
+                 ({"size_mib": 0.05}, False, True),
+                 ({"size_mib": 1.0}, False, True),
+                 ({"size_mib": 0.01}, True, True),
+                 ({}, False, False)]
+        for item, anti, want in cases:
+            self.assertEqual(m._pool_offload_worthy(item, anti), want, (item, anti, want))
 
 
 if __name__ == "__main__":

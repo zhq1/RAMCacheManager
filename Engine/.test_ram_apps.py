@@ -702,6 +702,23 @@ class TestPartitionSwitchCooldown(unittest.TestCase):
             m.TARGETS = orig
             m._PARTITION_SWITCH_FAIL_AT.clear()
 
+    def test_self_log_bounded_rotation_two_instances(self):
+        """自身运行日志有界截断：两个阈值边界逐点覆盖，未超不动、超限保留尾部。"""
+        m = load_apps()
+        m.LOG = os.path.join(tempfile.mkdtemp(prefix="wb-apps-log-"), "self.log")
+        m.SELF_LOG_MAX_BYTES = 100
+        m.SELF_LOG_KEEP_BYTES = 40
+        with open(m.LOG, "wb") as f:
+            f.write(b"OLD" * 10)
+        self.assertFalse(m.rotate_self_log()["rotated"])
+        self.assertEqual(os.path.getsize(m.LOG), 30)
+        with open(m.LOG, "wb") as f:
+            f.write(b"0123456789" * 10)
+        r = m.rotate_self_log()
+        self.assertTrue(r["rotated"])
+        self.assertEqual(r["kept_bytes"], 40)
+        self.assertEqual(open(m.LOG, "rb").read(), b"0123456789" * 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

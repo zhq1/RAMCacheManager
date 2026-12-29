@@ -1672,7 +1672,7 @@ _LAST_MOVE_TS = {}
 # 全卷池化调度同样需要冷却与最小搬移收益：今日 pool.moved 达 15904 次/天，
 # 大量 0.01~0.09MiB 小目录被反复搬入/搬出，收益为负且制造持续文件系统开销。
 POOL_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_POOL_MOVE_COOLDOWN_SEC", "600")))
-POOL_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0")))
+POOL_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0.05")))
 _POOL_LAST_MOVE_TS = {}
 
 
@@ -1683,6 +1683,17 @@ def _pool_cooling(item, now):
     ts = max(float(item.get("moved_at") or 0.0),
              _POOL_LAST_MOVE_TS.get(item["key"], 0.0))
     return ts > 0 and float(now) - ts < POOL_MOVE_COOLDOWN_SEC
+
+
+def _pool_offload_worthy(item, anti_swap):
+    """搬移最小收益判据（纯函数，逐实例共用）。
+
+    极小目录 RAM→RAM 搬运收益为负且制造文件系统开销；仅在 Swap 高压（anti_swap）
+    时强制分流。两个搬移入口（爆满分流 / 低利用合并）必须同时应用，禁止只改一个。
+    """
+    if anti_swap:
+        return True
+    return float(item.get("size_mib") or 0.0) + 1e-9 >= POOL_MIN_OFFLOAD_MIB
 
 
 def _move_cooling(item, now):
@@ -2590,7 +2601,7 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                 break
             if item["age"] < idle or _pool_cooling(item, now):
                 continue
-            if not anti_swap and item["size_mib"] < POOL_MIN_OFFLOAD_MIB:
+            if not _pool_offload_worthy(item, anti_swap):
                 continue  # 极小目录搬移收益为负，只在 Swap 高压时强制分流
             dk = pick_donor(item["size_mib"], {vk})
             if dk:
@@ -2615,6 +2626,9 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
             if item["key"] in moved_keys:
                 ok_all = False
                 break
+            if not _pool_offload_worthy(item, anti_swap):
+                # 极小目录收益为负：不搬。剩余项仍继续合并；整卷因该项残留而保留，属保守正确。
+                continue
             dk = pick_donor(item["size_mib"], {vk})
             if not dk or not move_one(item, vk, dk):
                 ok_all = False
