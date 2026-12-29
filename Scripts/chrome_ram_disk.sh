@@ -748,8 +748,16 @@ cache_size_mib() {
 
 # 输出给调用方：第 1 行缓存目录，第 2 行 --disk-cache-size 字节数
 emit_cache() {
-  local tier="$1" mib bytes
+  local tier="$1" mib bytes mounted avail
   mib="$(cache_size_mib "$tier")"
+  # 换卷被延迟时（如 Chrome 运行中），缓存上限必须按「当前实际挂载容量」收口，
+  # 禁止把 48MiB --disk-cache-size 派给 34MiB 卷，导致 Chrome CacheThread_BlockFile SIGBUS。
+  mounted="$(mounted_tier_mib)"
+  if [ "$mounted" -gt 0 ]; then
+    avail=$((mounted - PEAK_OTHER_MIB - $(free_target_mib)))
+    [ "$avail" -lt 0 ] && avail=0
+    [ "$mib" -gt "$avail" ] && mib="$avail"
+  fi
   [ "$mib" -le 0 ] && return 1
   bytes=$((mib * 1048576))
   printf '%s\n%s\n' "$MNT/Default" "$bytes"
@@ -1234,6 +1242,18 @@ default_chrome_running() {
   return 1
 }
 
+# Chrome 运行中严禁换卷：Chrome CacheThread_BlockFile 以 mmap 持有内存盘缓存文件，
+# 卸载/替换底层 hdiutil 卷会令映射页失效，触发 EXC_BAD_ACCESS/SIGBUS(KERN_MEMORY_ERROR)
+# 崩溃，并把下载中断为 USER_SHUTDOWN(41)、残留 .com.google.Chrome.* 临时文件。
+resize_allowed() {
+  ! default_chrome_running
+}
+
+# Chrome 默认空间缓存的最小安全卷容量：CHROME_CACHE_MIN_MIB + 安全余量
+chrome_min_tier_mib() {
+  ceil_tier $((CHROME_CACHE_MIN_MIB + $(free_target_mib)))
+}
+
 # 共享卷内文件 mtime 静默判定：不依赖任何程序退出，只看数据是否停止写入
 shared_mtime_idle() {
   local sec="${1:-120}" newest=0 now m f
@@ -1319,6 +1339,12 @@ ensure() {
       [ "$want" -lt "$shrink_floor" ] && want="$shrink_floor"
       [ "$want" -gt "$mounted" ] && want="$mounted"
     fi
+    # Chrome 缓存已软链到共享卷时，期望档位不得低于 CHROME_CACHE_MIN_MIB + 安全余量，
+    # 避免动态降档把卷压到 34MiB 令 Chrome 缓存写满 / mmap 失效。
+    if [ -d "$MNT/Default" ]; then
+      chrome_floor="$(chrome_min_tier_mib)"
+      [ "$want" -gt 0 ] && [ "$want" -lt "$chrome_floor" ] && want="$chrome_floor"
+    fi
     if [ "$mounted" -eq "$want" ]; then
       # 档位已达标：清零方向锚点与待办，但保留累计计数本身（下一轮若再次需要降档可续接）
       SHRINK_DIR=0
@@ -1377,6 +1403,15 @@ ensure() {
       return 0
     fi
     writeback flush
+    if ! resize_allowed; then
+      PENDING_RESIZE=1
+      write_state
+      log "Chrome 运行中，暂停 ${mounted}MiB -> ${want}MiB 换卷（防止缓存 mmap SIGBUS / 下载中断），待 Chrome 退出后执行"
+      mkdir -p "$MNT/Default" 2>/dev/null || true
+      ensure_profile_cache_links
+      emit_cache "$mounted"
+      return 0
+    fi
     if resize_ram "$mounted" "$want"; then
       LOW_STREAK=0
       SHRINK_DIR=0

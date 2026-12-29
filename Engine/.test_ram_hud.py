@@ -764,5 +764,80 @@ class TestChromeDuplicateMountGuard(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestChromeDownloadMmapGuard(unittest.TestCase):
+    """Chrome 下载中断根因回归：换卷触发 CacheThread_BlockFile SIGBUS 与缓存上限越界。
+
+    用例矩阵：
+      V01 resize_allowed 运行态逐实例（运行中 / 已退出）
+      V02 ensure 换卷门前 guard 契约（扩/缩均不得在 Chrome 运行时换卷）
+      V03 emit_cache 缓存上限按实际挂载容量收口（34/48/96MiB 逐实例）
+      V04 chrome_min_tier_mib 最小安全容量逐实例（峰值 0/26/64/200MiB）
+    """
+
+    SCRIPT = os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")
+
+    def _bash(self, body, env_extra=None):
+        tmp = tempfile.mkdtemp(prefix="wb_chrome_mmap_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env = os.environ.copy()
+        env["WB_RAM_HOME"] = os.path.join(tmp, "home")
+        env["WB_RAM_MNT"] = os.path.join(tmp, "mnt")
+        env["WB_RAM_STATE_FILE"] = os.path.join(tmp, "state")
+        env["WB_RAM_TEST_NO_CHROME"] = "1"
+        if env_extra:
+            env.update(env_extra)
+        code = 'SRC="$1"; set -- testonly; source "$SRC" "$@"; ' + body
+        r = subprocess.run(["bash", "-c", code, "_", self.SCRIPT],
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), env
+
+    def test_v01_resize_allowed_each_running_state(self):
+        for name, stub, want in (
+            ("chrome_running", "default_chrome_running() { return 0; }", "rc=1"),
+            ("chrome_exited", "default_chrome_running() { return 1; }", "rc=0"),
+        ):
+            with self.subTest(case=name):
+                out, _ = self._bash(stub + '; resize_allowed; echo "rc=$?"')
+                self.assertEqual(out.splitlines()[-1], want)
+
+    def test_v02_ensure_blocks_resize_when_chrome_running(self):
+        src = read("Scripts/chrome_ram_disk.sh")
+        ensure_body = src.split("ensure() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if ! resize_allowed; then", ensure_body)
+        guard = ensure_body.split("if ! resize_allowed; then", 1)[1].split("\n    fi", 1)[0]
+        self.assertIn("PENDING_RESIZE=1", guard)
+        self.assertIn("write_state", guard)
+        self.assertIn('emit_cache "$mounted"', guard)
+        self.assertIn("return 0", guard)
+        self.assertLess(guard.find('emit_cache "$mounted"'),
+                        ensure_body.find('if resize_ram "$mounted" "$want"'))
+
+    def test_v03_emit_cache_clamped_by_mounted_tier_each_case(self):
+        cases = [
+            ("34m_mount_48_tier", 34, 48, 0, 8, 26),
+            ("34m_mount_96_tier", 34, 96, 0, 8, 26),
+            ("48m_mount_96_tier", 48, 96, 0, 8, 40),
+            ("80m_mount_96_tier_other16", 80, 96, 16, 8, 56),
+        ]
+        for name, mounted, tier, other, reserve, want_mib in cases:
+            with self.subTest(case=name):
+                body = (
+                    'mounted_tier_mib() { echo %d; }\n'
+                    'free_target_mib() { echo %d; }\n'
+                    'PEAK_OTHER_MIB=%d\n'
+                    'emit_cache %d | tail -1\n' % (mounted, reserve, other, tier)
+                )
+                out, _ = self._bash(body)
+                self.assertEqual(int(out) // 1048576, want_mib, name)
+
+    def test_v04_chrome_min_tier_each_peak(self):
+        for peak, want in ((0, 56), (26, 56), (64, 56), (200, 58)):
+            with self.subTest(peak=peak):
+                out, _ = self._bash('read_state; chrome_min_tier_mib',
+                                    {"WB_RAM_PEAK_TOTAL_MIB": str(peak)})
+                self.assertEqual(int(out.splitlines()[-1]), want)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
