@@ -254,7 +254,10 @@ class VramfsDaemon(object):
             os.makedirs(self.mount_point, exist_ok=True)
             # 64KiB rsize/wsize 与显存块对齐（单块单 RPC，小图/日志延迟低）；
             # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动。
+            # hard + timeo=30(3s) + retrans=8：环回短时 RPC 排队/抖动由客户端静默重试恢复，
+            # 避免默认 60s 超时后弹「服务连接已中断」；服务端另有 TCP 保活与慢 RPC 日志。
             opts = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
+                    "hard,timeo=30,retrans=8,"
                     "noatime,nodiratime,actimeo=2,rsize=65536,wsize=65536"
                     % (self.mount_port, self.nfs_port))
             r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],

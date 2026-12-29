@@ -921,5 +921,24 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
             store.close()
 
 
+    def test_v29_nfs_keepalive_and_slow_rpc_diagnostics(self):
+        """V29：NFS 环回保活 + 慢 RPC/断链日志 + 客户端静默重试挂载参数，
+        防止瞬时排队触发 macOS「服务连接已中断」且服务端无证据。"""
+        import socket
+        v = self.v
+        a, b = socket.socketpair()
+        try:
+            v.TcpRpcServer._tune_keepalive(a)
+            self.assertNotEqual(a.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+        finally:
+            a.close()
+            b.close()
+        src = open(os.path.join(HERE, ".ram_vramfs.py"), encoding="utf-8").read()
+        self.assertIn("slow rpc", src)
+        self.assertIn("conn closed", src)
+        dsrc = open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8").read()
+        self.assertIn("hard,timeo=30,retrans=8", dsrc)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1260,8 +1260,25 @@ class TcpRpcServer(object):
                     iovs[0] = head[n:]
                     n = 0
 
+    @staticmethod
+    def _tune_keepalive(conn):
+        """环回 TCP 保活：静默断链 15s 内探出，避免客户端误报「服务连接已中断」。"""
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for lvl, name, val in (
+                (socket.IPPROTO_TCP, "TCP_KEEPIDLE", 15),
+                (socket.IPPROTO_TCP, "TCP_KEEPINTVL", 5),
+                (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3),
+            ):
+                opt = getattr(socket, name, None)
+                if opt is not None:
+                    conn.setsockopt(lvl, opt, val)
+        except OSError:
+            pass
+
     def _conn_loop(self, conn, tag, addr):
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._tune_keepalive(conn)
         for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
             try:
                 conn.setsockopt(socket.SOL_SOCKET, opt, self.SOCK_BUF)
@@ -1272,6 +1289,7 @@ class TcpRpcServer(object):
                 msg = self._recv_msg(conn)
                 if msg is None:
                     break
+                t0 = time.time()
                 try:
                     reply = handle_rpc(self.handler, msg)
                 except Exception as e:  # 兜底：任何处理异常都回 IO 错误，不能让连接悬空挂死客户端
@@ -1279,6 +1297,10 @@ class TcpRpcServer(object):
                     sys.stderr.flush()
                     xid = struct.unpack_from(">I", msg, 0)[0] if len(msg) >= 4 else 0
                     reply = build_rpc_reply(xid, p32(NFSERR_IO))
+                dt = time.time() - t0
+                if dt >= 2.0:
+                    sys.stderr.write("[vramfs] slow rpc %s %.2fs len=%d\n" % (tag, dt, len(msg)))
+                    sys.stderr.flush()
                 if reply is None:
                     break
                 if self.verbose:
@@ -1291,8 +1313,10 @@ class TcpRpcServer(object):
                     except Exception:
                         pass
                 self._send_reply(conn, reply)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as e:
+            # 记录断链原因（静默关闭会让 macOS NFS 客户端弹「服务连接已中断」却无服务端证据）
+            sys.stderr.write("[vramfs] conn closed %s %s: %r\n" % (tag, addr, e))
+            sys.stderr.flush()
         finally:
             try:
                 conn.close()
