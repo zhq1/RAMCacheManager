@@ -1937,16 +1937,18 @@ class TestSocialBehavior(unittest.TestCase):
                 self.assertGreaterEqual(item["target_mib"], 26)
 
     def test_c70_active_window_persists_across_daemon_restart(self):
-        """C70：活跃窗口落盘持久化，守护重启/退出空档不得把刚用过的身份缩回 1MiB。"""
+        """C70：活跃窗口落盘持久化，守护重启/退出短宽限保 12MiB（不长期预占 48MiB），超窗归零。"""
         m, r = self.m, self.root
         m.STATE = os.path.join(self.tmp.name, "social.state")
         m._ACTIVE_SEEN_AT.clear()
         m._ACTIVE_FLUSH_AT = 0
         with mock.patch.object(m, "identity_running", lambda rr: True):
-            self.assertGreaterEqual(m.active_floor_mib(r), 16)
+            self.assertGreaterEqual(m.active_floor_mib(r), 48)
         m._ACTIVE_SEEN_AT.clear()
         with mock.patch.object(m, "identity_running", lambda rr: False):
-            self.assertGreaterEqual(m.active_floor_mib(r), 16)
+            self.assertEqual(m.active_floor_mib(r), min(m.SOCIAL_EXIT_GRACE_FLOOR_MIB, int(r["mib"])))
+            m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
+            self.assertEqual(m.active_floor_mib(r), 0)
 
     def test_self_log_bounded_rotation_two_instances(self):
         """自身运行日志有界截断：两个阈值边界逐点覆盖，未超不动、超限保留尾部。"""
@@ -1999,8 +2001,33 @@ class TestSocialBehavior(unittest.TestCase):
             f_bavail = int(3.2 * 256)
             f_frsize = 4096
         m.mounted_stats = lambda mp: (cur, used)
-        with mock.patch("os.statvfs", lambda p: St()):
+        with mock.patch.object(m, "identity_running", lambda rr: True), mock.patch("os.statvfs", lambda p: St()):
             self.assertGreaterEqual(m.mounted_pressure_floor_mib(r), used + m.ACTIVE_HEADROOM_MIN_MIB)
+        # 空闲身份按紧贴余量，不预占突发缓冲
+        with mock.patch.object(m, "identity_running", lambda rr: False), mock.patch("os.statvfs", lambda p: St()):
+            self.assertLess(m.mounted_pressure_floor_mib(r), used + m.ACTIVE_HEADROOM_MIN_MIB)
+
+
+    def test_c72_dynamic_exit_grace_releases_idle_ram(self):
+        """C72：运行中 48MiB 突发保底；退出短宽限 12MiB；超窗归零并紧贴定容，释放真实物理内存。"""
+        m, r = self.m, self.root
+        m._ACTIVE_SEEN_AT.clear()
+        m.mounted = lambda mp: True
+        m.mounted_stats = lambda mp: (1, 1)
+        m.learned_quota = lambda rr: (0, "keep")
+        with mock.patch.object(m, "identity_running", lambda rr: True):
+            self.assertEqual(m.active_floor_mib(r), min(48, int(r["mib"])))
+            self.assertGreaterEqual(m.target_mib(r, used_mib=1), 48)
+        # 退出宽限期内只保 12MiB，不长期占 48MiB
+        m._ACTIVE_SEEN_AT.clear()
+        with mock.patch.object(m, "identity_running", lambda rr: False):
+            m._ACTIVE_SEEN_AT[r["key"]] = time.time() - 60
+            self.assertEqual(m.active_floor_mib(r), min(12, int(r["mib"])))
+            self.assertLessEqual(m.target_mib(r, used_mib=1), 12)
+            # 5min 后归零，目标 2MiB
+            m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
+            self.assertEqual(m.active_floor_mib(r), 0)
+            self.assertLessEqual(m.target_mib(r, used_mib=1), 2)
 
 
 class TestDemoteDanglingHeal(unittest.TestCase):

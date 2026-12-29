@@ -2293,5 +2293,38 @@ class PartitionTests(unittest.TestCase):
             self.m.free_mib = orig_free
 
 
+    def test_p88_reclaim_legacy_empty_mounted_partition_volume(self):
+        """P88：Partitions/ 下历史遗留空 ram 卷（非 __resize 命名）也必须回收，有数据则不动。"""
+        idx = self.m.load_index()
+        empty_dir = os.path.join(self.m.PART_ROOT, "legacy_shared")
+        busy_dir = os.path.join(self.m.PART_ROOT, "legacy_busy")
+        for p in (empty_dir, busy_dir):
+            os.makedirs(p, exist_ok=True)
+        with open(os.path.join(busy_dir, "keep.dat"), "wb") as f:
+            f.write(b"KEEP")
+        info = ("=" * 20).join([
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk94\t%s\n" % empty_dir,
+            "image-path : ram://131072\nblockcount : 131072\n/dev/disk95\t%s\n" % busy_dir,
+        ])
+        calls = []
+        orig_run = self.m.RUN
+
+        def fake_run(argv, timeout=30):
+            if argv == ["/usr/bin/hdiutil", "info"]:
+                return 0, info, ""
+            if argv[:2] == ["/usr/bin/hdiutil", "detach"]:
+                calls.append(argv[2])
+                return 0, "", ""
+            return orig_run(argv, timeout)
+
+        self.m.RUN = fake_run
+        try:
+            r = self.m.reclaim_orphan_ram_images(idx)
+            self.assertEqual(calls, ["/dev/disk94"])
+            self.assertEqual(r["freed_mib"], 64)
+        finally:
+            self.m.RUN = orig_run
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

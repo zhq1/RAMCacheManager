@@ -537,8 +537,11 @@ def reclaim_orphan_ram_images(idx=None, dry_run=False):
                 except ValueError:
                     pass
         if mount_point:
-            # 已挂载者仅允许清理不在索引中的空 __resize 临时副本
-            if "__resize" not in os.path.basename(mount_point) or mount_point in in_use_mounts:
+            # 已挂载者仅允许清理不在索引中的空 __resize 临时副本，或 Partitions/ 下历史遗留空卷
+            in_managed = os.path.realpath(mount_point).startswith(
+                os.path.realpath(PART_ROOT) + os.sep)
+            if (not ("__resize" in os.path.basename(mount_point) or in_managed)
+                    or mount_point in in_use_mounts):
                 continue
             try:
                 names = set(os.listdir(mount_point)) if os.path.isdir(mount_point) else set()

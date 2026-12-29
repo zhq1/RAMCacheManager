@@ -82,7 +82,9 @@ ACTIVE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_HEADROOM_MIN_MIB"
 # 运行中/最近活跃身份的容量下限：发图/缩略图/日志需临时写入空间，
 # 禁止把活跃身份卷缩到 1MiB 导致 "No space left on device"（微信发图失败根因）。
 SOCIAL_ACTIVE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_FLOOR_MIB", "48"))
-SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "7200"))
+# 退出后的短时重启宽限：只保 12MiB，5min 后归零，空闲卷缩回最小常驻/卸载释放真实物理内存
+SOCIAL_EXIT_GRACE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_EXIT_GRACE_FLOOR_MIB", "12"))
+SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "300"))
 _ACTIVE_SEEN_AT = {}
 _LAST_FALLBACK_LINKS = {}
 # 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
@@ -554,8 +556,12 @@ def active_floor_mib(r):
                 _ACTIVE_FLUSH_AT = now
             except OSError:
                 pass
-    floor = min(int(r["mib"]), SOCIAL_ACTIVE_FLOOR_MIB)
-    return floor if running or (now - _ACTIVE_SEEN_AT.get(key, 0) < SOCIAL_ACTIVE_RECENT_SEC) else 0
+    if running:
+        return min(int(r["mib"]), SOCIAL_ACTIVE_FLOOR_MIB)
+    # 退出短宽限只留最小重启缓冲，避免 48MiB 空卷长期预占物理内存
+    if now - _ACTIVE_SEEN_AT.get(key, 0) < SOCIAL_ACTIVE_RECENT_SEC:
+        return min(int(r["mib"]), SOCIAL_EXIT_GRACE_FLOOR_MIB)
+    return 0
 
 
 def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
@@ -565,7 +571,7 @@ def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
     避免扩容后立刻被下一波写入撑满；空闲身份仍按 5%+1MiB 紧贴缩容，不预占 RAM。
     """
     used = max(0, int(used_mib))
-    active = int(floor_mib) > 0
+    active = int(floor_mib) >= SOCIAL_ACTIVE_FLOOR_MIB
     pct = ACTIVE_HEADROOM_PCT if active else SIZE_HEADROOM_PCT
     min_h = ACTIVE_HEADROOM_MIN_MIB if active else SIZE_HEADROOM_MIN_MIB
     want = used + max(min_h, used * pct // 100)
@@ -595,7 +601,11 @@ def mounted_pressure_floor_mib(r):
         if avail / float(total) < 0.25:
             step = 2 if cur <= 16 else 4 if cur <= 64 else 8 if cur <= 256 else 16
             _, used = mounted_stats(r["mount"])
-            need = int(used + max(ACTIVE_HEADROOM_MIN_MIB, used * ACTIVE_HEADROOM_PCT // 100))
+            running = active_floor_mib(r) >= SOCIAL_ACTIVE_FLOOR_MIB
+            if running:
+                need = int(used + max(ACTIVE_HEADROOM_MIN_MIB, used * ACTIVE_HEADROOM_PCT // 100))
+            else:
+                need = int(used + max(SIZE_HEADROOM_MIN_MIB, used * SIZE_HEADROOM_PCT // 100))
             return min(int(r["mib"]), max(cur + step, need))
     except OSError:
         pass

@@ -2493,6 +2493,9 @@ func collectVolumes() -> [VolumeStat] {
             name = bundle.split(separator: ".").dropFirst(2).joined(separator: "-")
         } else if path.contains("RAMCacheManager/Partitions/") {
             name = (path as NSString).lastPathComponent
+        } else if path.contains("RAMCacheManager/WBVolatileLogs") {
+            // 易失日志卷同为 ram:// 预占真实物理内存，必须计入内存盘总量，避免面板少算
+            name = "易失日志卷"
         } else {
             continue
         }
