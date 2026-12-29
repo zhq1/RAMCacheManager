@@ -1799,20 +1799,20 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(item3["target_mib"], 2)
 
     def test_c63_active_floor_prevents_1mib_full_volume_on_image_send(self):
-        """C63：运行中/最近活跃身份保底 16MiB，禁止发图临时写入把 1MiB 卷撑满；空闲超窗可缩到 1MiB。"""
+        """C63：运行中/最近活跃身份保底 48MiB + 突发余量，禁止发图临时写入把卷撑满；空闲超窗可缩到 1MiB。"""
         m, r = self.m, self.root
         m._ACTIVE_SEEN_AT.clear()
         m.mounted = lambda mp: True
         m.mounted_stats = lambda mp: (1, 0)
         m.learned_quota = lambda rr: (0, "keep")
         with mock.patch.object(m, "identity_running", lambda rr: True):
-            self.assertEqual(m.active_floor_mib(r), min(16, int(r["mib"])))
-            self.assertGreaterEqual(m.target_mib(r), 16)
+            self.assertEqual(m.active_floor_mib(r), min(m.SOCIAL_ACTIVE_FLOOR_MIB, int(r["mib"])))
+            self.assertGreaterEqual(m.target_mib(r), min(48, int(r["mib"])))
             item = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
-            self.assertGreaterEqual(item["target_mib"], 16)
+            self.assertGreaterEqual(item["target_mib"], min(48, int(r["mib"])))
             m.learned_quota = lambda rr: (1, "shrink")
             item2 = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
-            self.assertGreaterEqual(item2["target_mib"], 16)
+            self.assertGreaterEqual(item2["target_mib"], min(48, int(r["mib"])))
         m._ACTIVE_SEEN_AT.clear()
         with mock.patch.object(m, "identity_running", lambda rr: False):
             m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
@@ -1975,6 +1975,32 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertTrue(r2["rotated"])
         left = open(m.LOG, "rb").read().decode("utf-8")
         self.assertEqual(left, "\n".join(lines[1:]) + "\n", left)
+
+
+    def test_c71_proactive_burst_headroom_on_active_volume(self):
+        """C71：活跃身份按突发余量主动定容（48MiB 保底 + 50%/8MiB 余量），
+        避免 16MiB 卷写入突发撑满导致应用崩溃、重启才扩容。"""
+        m, r = self.m, self.root
+        m._ACTIVE_SEEN_AT.clear()
+        m.mounted = lambda mp: True
+        m.learned_quota = lambda rr: (0, "keep")
+        # 活跃身份：used=11MiB -> 目标至少 48MiB（旧逻辑仅 12MiB）
+        m.mounted_stats = lambda mp: (16, 11)
+        with mock.patch.object(m, "identity_running", lambda rr: True):
+            item = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
+            self.assertGreaterEqual(item["target_mib"], 48)
+            self.assertGreaterEqual(m.right_size_mib(40, 256, floor_mib=48), 60)
+            # 空闲身份仍紧贴 5%+1MiB，不预占物理内存
+            self.assertEqual(m.right_size_mib(20, 192), 22)
+        # 高水位字节护栏：余量 20% 时已触发提前扩容（旧阈值 12%）
+        cur, used = 16, 13
+        class St:
+            f_blocks = 16 * 256
+            f_bavail = int(3.2 * 256)
+            f_frsize = 4096
+        m.mounted_stats = lambda mp: (cur, used)
+        with mock.patch("os.statvfs", lambda p: St()):
+            self.assertGreaterEqual(m.mounted_pressure_floor_mib(r), used + m.ACTIVE_HEADROOM_MIN_MIB)
 
 
 class TestDemoteDanglingHeal(unittest.TestCase):

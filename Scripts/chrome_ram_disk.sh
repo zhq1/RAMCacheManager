@@ -46,8 +46,17 @@ VOLATILE_MNT="${WB_RAM_VOLATILE_MNT:-$RAM_HOME/WBVolatileLogs}"
 VOLATILE_TIER_MIB="${WB_RAM_VOLATILE_TIER_MIB:-96}"
 export WB_RAM_VOLATILE_MNT="$VOLATILE_MNT"
 STATE="${WB_RAM_STATE_FILE:-$RAM_HOME/logs/chrome_ram_disk.state}"
-# 学习状态与容量状态同目录，测试隔离 WB_RAM_STATE_FILE 时自动隔离学习输入
-LEARN_STATE="${WB_RAM_LEARN_STATE:-$(dirname "$STATE")/ram_learn.state}"
+# 学习状态与容量状态同目录；历史版本学习状态落 $RAM_HOME/日志，state 落 $RAM_HOME/logs，
+# 目录分裂导致默认路径读不到学习状态（boost/配额/内存压力退避全部静默失效），
+# 这里按「显式环境变量 > state 同目录 > 日志 > logs」解析第一个可读文件。
+_learn_state_default() {
+  local c
+  for c in "$(dirname "$STATE")/ram_learn.state" "$RAM_HOME/日志/ram_learn.state" "$RAM_HOME/logs/ram_learn.state"; do
+    [ -r "$c" ] && { echo "$c"; return 0; }
+  done
+  echo "$(dirname "$STATE")/ram_learn.state"
+}
+LEARN_STATE="${WB_RAM_LEARN_STATE:-$(_learn_state_default)}"
 LOG="$RAM_HOME/logs/chrome_ram_disk.log"
 # 自身运行日志有界：超过 8MiB 按 UTF-8 行边界保留尾部 4MiB，避免长期单调增长
 LOG_MAX_BYTES="${WB_RAM_CHROME_LOG_MAX_BYTES:-8388608}"
@@ -66,6 +75,9 @@ LOW_STREAK_NEED="${WB_RAM_LOW_STREAK_NEED:-3}"
 # 降档方向一致性窗口：期望目标变动超过该幅度才视为「占用趋势反转」并清零累计，
 # 避免可用内存抖动让期望档位在相邻档位间来回翻转时，累计计数每轮归零而永不达标。
 SHRINK_DIR_MIB="${WB_RAM_SHRINK_DIR_MIB:-8}"
+# 降档防回弹窗口：缩容后该窗口内禁止把卷再扩回「不大于刚缩掉的旧容量」，
+# 避免「缩容释放内存 → 期望档位回升 → 再次扩容」的周期性整卷重建。
+SHRINK_BOUNCE_S="${WB_RAM_SHRINK_BOUNCE_S:-1800}"
 CLEAN_MAX_AGE_HOURS="${WB_RAM_CLEAN_MAX_AGE_HOURS:-24}"
 LEARN_BOOST_MIB=0
 LEARN_CAP_MIB=0
@@ -171,6 +183,8 @@ read_state() {
   SHRINK_DIR=0
   SHRINK_TARGET=0
   SHRINK_MOUNT=0
+  LAST_RESIZE_TS=0
+  LAST_SHRINK_FROM_MIB=0
   local day recorded v
   day="$(date '+%F')"
   if [ -r "$STATE" ]; then
@@ -185,6 +199,8 @@ read_state() {
     SHRINK_DIR="$(mib_or_zero "$(awk -F= '/^shrink_dir=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     SHRINK_TARGET="$(mib_or_zero "$(awk -F= '/^shrink_target_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     SHRINK_MOUNT="$(mib_or_zero "$(awk -F= '/^shrink_mount_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
+    LAST_RESIZE_TS="$(mib_or_zero "$(awk -F= '/^last_resize_ts=/{print $2; exit}' "$STATE" 2>/dev/null)")"
+    LAST_SHRINK_FROM_MIB="$(mib_or_zero "$(awk -F= '/^last_shrink_from_mib=/{print $2; exit}' "$STATE" 2>/dev/null)")"
     recorded="$(awk -F= '/^peak_date=/{print $2; exit}' "$STATE" 2>/dev/null)"
     # 跨日不把旧峰值永久固化：峰值回落到当天当前占用
     if [ "$recorded" != "$day" ]; then
@@ -198,14 +214,17 @@ read_state() {
   [ -n "${WB_RAM_SHRINK_DIR:-}" ] && SHRINK_DIR="$(mib_or_zero "$WB_RAM_SHRINK_DIR")"
   [ -n "${WB_RAM_SHRINK_TARGET_MIB:-}" ] && SHRINK_TARGET="$(mib_or_zero "$WB_RAM_SHRINK_TARGET_MIB")"
   [ -n "${WB_RAM_SHRINK_MOUNT_MIB:-}" ] && SHRINK_MOUNT="$(mib_or_zero "$WB_RAM_SHRINK_MOUNT_MIB")"
+  [ -n "${WB_RAM_LAST_RESIZE_TS:-}" ] && LAST_RESIZE_TS="$(mib_or_zero "$WB_RAM_LAST_RESIZE_TS")"
+  [ -n "${WB_RAM_LAST_SHRINK_FROM_MIB:-}" ] && LAST_SHRINK_FROM_MIB="$(mib_or_zero "$WB_RAM_LAST_SHRINK_FROM_MIB")"
   PEAK_MIB="$PEAK_TOTAL_MIB"
 }
 
 write_state() {
   mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
-  printf 'peak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nlow_streak=%s\npending_resize=%s\nshrink_dir=%s\nshrink_target_mib=%s\nshrink_mount_mib=%s\npeak_date=%s\nupdated=%s\n' \
+  printf 'peak_mib=%s\npeak_total_mib=%s\npeak_other_mib=%s\nlow_streak=%s\npending_resize=%s\nshrink_dir=%s\nshrink_target_mib=%s\nshrink_mount_mib=%s\nlast_resize_ts=%s\nlast_shrink_from_mib=%s\npeak_date=%s\nupdated=%s\n' \
     "$PEAK_TOTAL_MIB" "$PEAK_TOTAL_MIB" "$PEAK_OTHER_MIB" "$LOW_STREAK" "$PENDING_RESIZE" \
     "$SHRINK_DIR" "$SHRINK_TARGET" "$SHRINK_MOUNT" \
+    "${LAST_RESIZE_TS:-0}" "${LAST_SHRINK_FROM_MIB:-0}" \
     "$(date '+%F')" "$(date '+%F %T')" \
     > "$STATE" 2>/dev/null || true
 }
@@ -927,6 +946,12 @@ resize_ram() {
   remount_nobrowse "$dev" "$MNT" || true
   mkdir -p "$MNT/Default" 2>/dev/null || true
   PENDING_RESIZE=0
+  LAST_RESIZE_TS="$(date +%s)"
+  if [ "$new_tier" -lt "$old_tier" ]; then
+    LAST_SHRINK_FROM_MIB="$old_tier"
+  else
+    LAST_SHRINK_FROM_MIB=0
+  fi
   log "容量调整：${old_tier}MiB -> ${new_tier}MiB（整卷峰值 ${PEAK_TOTAL_MIB}MiB，余量目标 $(free_target_mib)MiB）"
   return 0
 }
@@ -1225,8 +1250,19 @@ shared_mtime_idle() {
   [ $((now - newest)) -ge "$sec" ]
 }
 
+# 降档防回弹：缩容后 SHRINK_BOUNCE_S 窗口内，拒绝把卷扩回「不大于刚缩掉的旧容量」；
+# 真实占用增长把 want 推到旧容量之上时放行，避免缩容释放的内存立刻被再次征用形成振荡。
+shrink_bounce_blocked() {
+  local want="$1" mounted="$2" now_ts
+  [ "$want" -gt "$mounted" ] || return 1
+  [ "${LAST_SHRINK_FROM_MIB:-0}" -gt 0 ] || return 1
+  [ "$want" -le "$LAST_SHRINK_FROM_MIB" ] || return 1
+  now_ts="$(date +%s)"
+  [ $((now_ts - ${LAST_RESIZE_TS:-0})) -lt "${SHRINK_BOUNCE_S:-1800}" ]
+}
+
 ensure() {
-  local avail phys want mounted shrink_floor allow_shrink
+  local avail phys want want_new mounted shrink_floor allow_shrink now_ts
   read_learn
   read_state
   sample_peak
@@ -1266,6 +1302,16 @@ ensure() {
     # 余量低于目标时清理过期可再生缓存（不碰项目数据）
     smart_clean "$avail" "$phys" "$mounted"
     current_usage_mib
+    # 清理（旧版残留/过期缓存/可变日志）后必须按最新占用与可用内存重算期望档位：
+    # 否则沿用清理前的高占用算出偏大 want，清理释放的容量反而触发扩容，
+    # 下一轮占用回落又开始降档计数，形成「扩→缩→扩」的周期性整卷重建。
+    avail="$(available_mib)"
+    want_new="$(desired_tier_mib "$avail" "$phys")"
+    [ "$want_new" -gt 0 ] && want="$want_new"
+    # 降档防回弹：缩容后的窗口期内，不允许把卷扩回不大于刚缩掉旧容量，抑制振荡
+    if shrink_bounce_blocked "$want" "$mounted"; then
+      want="$mounted"
+    fi
     # 收缩下限：不得低于当前实际占用 + 外部程序余量目标
     if [ "$want" -lt "$mounted" ]; then
       shrink_floor="$(ceil_tier $((CUR_TOTAL_MIB + $(free_target_mib))))"

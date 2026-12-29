@@ -868,5 +868,58 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
         self.assertEqual(len(self.vfs.post_fh(n)), 4 + 4 + 8)
 
 
+    def test_v28_stats_snapshot_safe_under_concurrent_mutations(self):
+        """V28 回归（显存盘断联根因）：stats_snapshot 遍历 vfs.nodes 时若与 NFS 建/删节点并发，
+        会抛 RuntimeError: dictionary changed size during iteration，服务进程崩溃 → 卷断联/缓存丢失。
+        修复后统计与 NFS 过程共用同一把 vfs.lock，压测下必须零异常。"""
+        import threading
+        import time as _time
+        v = self.v
+        store = v.HostStore(max_bytes=16 << 20)
+        vfs = v.Vfs(store)
+        h = v.NfsHandler(vfs)
+
+        class _Srv(object):
+            nfs_port = 0
+            mount_port = 0
+
+        try:
+            # ① 统计与 NFS 过程必须共用同一把锁
+            self.assertIs(h.lock, vfs.lock)
+            # ② 预置节点放大遍历窗口
+            for i in range(400):
+                vfs.nodes[100000 + i] = v.Node(100000 + i, "file", size=1)
+            stop = [False]
+            errs = []
+
+            def mutator():
+                k = 0
+                try:
+                    while not stop[0]:
+                        with h.lock:
+                            ino = 900000 + k
+                            vfs.nodes[ino] = v.Node(ino, "file", size=1)
+                        with h.lock:
+                            vfs.nodes.pop(ino, None)
+                        k += 1
+                except Exception as e:  # pragma: no cover
+                    errs.append(repr(e))
+
+            t = threading.Thread(target=mutator, daemon=True)
+            t.start()
+            prev = [_time.time(), 0, 0]
+            try:
+                for _ in range(200):
+                    snap = v.stats_snapshot(store, vfs, _Srv(), _time.time() - 1.0, prev)
+                    self.assertGreaterEqual(snap["files"], 400)
+                    self.assertIsInstance(snap["data_mib"], float)
+            finally:
+                stop[0] = True
+                t.join(timeout=5)
+            self.assertEqual(errs, [])
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

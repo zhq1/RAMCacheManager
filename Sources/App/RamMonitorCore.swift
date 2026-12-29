@@ -2398,7 +2398,15 @@ let SHARED_MOUNT: String = {
 }()
 let RAM_HOME_DIR = ProcessInfo.processInfo.environment["WB_RAM_HOME"]?.isEmpty == false
     ? ProcessInfo.processInfo.environment["WB_RAM_HOME"]! : (HOME_DIR + "/Library/Application Support/RAMCacheManager")
-let LEARN_STATE_PATH = RAM_HOME_DIR + "/logs/ram_learn.state"
+// .ram_learn.py 写 RAM_HOME/日志/ram_learn.state；兼容历史 logs/ 目录布局，避免永远读不到学习/退避状态
+let LEARN_STATE_PATH: String = {
+    let fm = FileManager.default
+    for sub in ["/日志/ram_learn.state", "/logs/ram_learn.state"] {
+        let p = RAM_HOME_DIR + sub
+        if fm.fileExists(atPath: p) { return p }
+    }
+    return RAM_HOME_DIR + "/日志/ram_learn.state"
+}()
 
 /// 解析可用 Python 3 解释器：WB_RAM_PYTHON > Homebrew/框架 > 系统 CLT Python（无 CLT 时跳过 /usr/bin/python3 占位）
 private let ramPythonCache: String = {

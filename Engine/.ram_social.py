@@ -75,10 +75,14 @@ SIZE_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_MIN_MIB", "1"))
 SIZE_STEP_MIB = int(os.environ.get("WB_SOCIAL_SIZE_STEP_MIB", "8"))
 SIZE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_PCT", "5"))
 SIZE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_SIZE_HEADROOM_MIN_MIB", "1"))
+# 活跃身份的突发写入余量：微信发图/公众号资源一次可写入数十 MiB，
+# 旧 5%+1MiB 余量导致 16MiB 卷写入突发直接撑满、应用崩溃、重启才获扩容机会。
+ACTIVE_HEADROOM_PCT = int(os.environ.get("WB_SOCIAL_ACTIVE_HEADROOM_PCT", "50"))
+ACTIVE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_HEADROOM_MIN_MIB", "8"))
 # 运行中/最近活跃身份的容量下限：发图/缩略图/日志需临时写入空间，
 # 禁止把活跃身份卷缩到 1MiB 导致 "No space left on device"（微信发图失败根因）。
-SOCIAL_ACTIVE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_FLOOR_MIB", "16"))
-SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "1800"))
+SOCIAL_ACTIVE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_FLOOR_MIB", "48"))
+SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "7200"))
 _ACTIVE_SEEN_AT = {}
 _LAST_FALLBACK_LINKS = {}
 # 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
@@ -121,7 +125,7 @@ CACHE_CLEAN_AGE_HOURS = int(os.environ.get("WB_SOCIAL_CACHE_AGE_HOURS", "24"))
 LOG_CLEAN_AGE_HOURS = int(os.environ.get("WB_SOCIAL_LOG_AGE_HOURS", "1"))
 CACHE_HIGH_WATER = 0.60
 CACHE_LOW_WATER = 0.40
-CACHE_CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CACHE_CLEAN_INTERVAL", "30"))
+CACHE_CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CACHE_CLEAN_INTERVAL", "10"))
 # 应用退出后自动迁移 interval
 AUTO_MIGRATE_INTERVAL = int(os.environ.get("WB_SOCIAL_AUTO_MIGRATE_INTERVAL", "60"))
 # 微信 app_data 目录（xlog/radium/web）在 data_root 之外，用 @appdata/ 前缀标记目标 rel
@@ -448,6 +452,8 @@ def identity_running(r):
 def identity_running_map(items=None):
     """一次进程快照批量判定全部身份，避免多次 pgrep 与状态漂移。"""
     items = items if items is not None else roots()
+    if _isolated_home() and _run is _RUN_ORIGINAL:
+        return {r["key"]: False for r in items}
     pm = _proc_map()
     if pm is None:
         return {r["key"]: app_running(r.get("app") or "") for r in items}
@@ -553,9 +559,16 @@ def active_floor_mib(r):
 
 
 def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
-    """实际占用 + 余量（5%，至少 1MiB）按自适应档位向上取整，夹在 [max(SIZE_MIN_MIB, floor_mib), ceiling]。"""
+    """实际占用 + 余量按自适应档位向上取整，夹在 [max(SIZE_MIN_MIB, floor_mib), ceiling]。
+
+    floor_mib>0 表示运行中/最近活跃身份：采用 ACTIVE_HEADROOM_PCT/MIN 突发余量，
+    避免扩容后立刻被下一波写入撑满；空闲身份仍按 5%+1MiB 紧贴缩容，不预占 RAM。
+    """
     used = max(0, int(used_mib))
-    want = used + max(SIZE_HEADROOM_MIN_MIB, used * SIZE_HEADROOM_PCT // 100)
+    active = int(floor_mib) > 0
+    pct = ACTIVE_HEADROOM_PCT if active else SIZE_HEADROOM_PCT
+    min_h = ACTIVE_HEADROOM_MIN_MIB if active else SIZE_HEADROOM_MIN_MIB
+    want = used + max(min_h, used * pct // 100)
     cap = max(1, SIZE_STEP_MIB)
     step = 1 if want <= 16 else 2 if want <= 64 else 4 if want <= 256 else 8 if want <= 1024 else 16
     step = min(cap, step)
@@ -565,8 +578,9 @@ def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
 
 def mounted_pressure_floor_mib(r):
     """字节级可用量护栏：修复整数 MiB 截断导致的「红条满、调度认为空、永不扩容」。
-    - 1MiB 卷元数据占 ~0.8MiB：可用 <512KiB 抬到 2MiB；
-    - 任意已挂载卷可用比例 <12%（UI 红色阈值）：至少扩一档，避免 95% 仍不扩。"""
+    - 1MiB 卷元数据占 ~0.8MiB：可用 <512KiB 抬到 2MiB 以上；
+    - 任意已挂载卷可用比例 <25%（远早于 UI 红色阈值）：一步留足 50% 突发余量，
+      避免应用已持有 fd/mmap 无法在线换卷时直接写满崩溃。"""
     if not mounted(r["mount"]):
         return 0
     try:
@@ -577,12 +591,11 @@ def mounted_pressure_floor_mib(r):
             return 0
         cur, _ = mounted_stats(r["mount"])
         if avail < 512 * 1024 and int(r["mib"]) > 1:
-            return min(int(r["mib"]), max(2, cur + 1))
-        if avail / float(total) < 0.12:
-            step = 1 if cur <= 16 else 2 if cur <= 64 else 4 if cur <= 256 else 8
+            return min(int(r["mib"]), max(4, cur + 4))
+        if avail / float(total) < 0.25:
+            step = 2 if cur <= 16 else 4 if cur <= 64 else 8 if cur <= 256 else 16
             _, used = mounted_stats(r["mount"])
-            # 一步留足 20% 余量（仍远低于 1:1 上限），避免持续写入卷扩一档立刻又满
-            need = int(used + max(2, used * 0.2))
+            need = int(used + max(ACTIVE_HEADROOM_MIN_MIB, used * ACTIVE_HEADROOM_PCT // 100))
             return min(int(r["mib"]), max(cur + step, need))
     except OSError:
         pass
@@ -809,7 +822,8 @@ def _restore_link_to_physical(r, rel, src, back, ram):
                 os.unlink(tmp)
         os.makedirs(tmp, exist_ok=True)
         if srcdata:
-            rc, _, _ = _run(["/usr/bin/rsync", "-a", srcdata.rstrip(os.sep) + "/", tmp + "/"])
+            # 显存卷为自定义用户态 NFS：大目录（40MiB+/1500 文件）rsync 扫描+传输会超过默认 20s 超时
+            rc, _, _ = _run(["/usr/bin/rsync", "-a", srcdata.rstrip(os.sep) + "/", tmp + "/"], timeout=120)
             if rc != 0:
                 shutil.rmtree(tmp, ignore_errors=True)
                 return False
@@ -1826,7 +1840,8 @@ def flush_root(r, force=False, smart=False, projects=None):
             continue
         if not force and changed < MIN_BYTES and elapsed < MAX_INTERVAL:
             continue
-        rc, _, err = _run(["/usr/bin/rsync", "-a", "--delete", ram + "/", back + "/"])
+        # 源为显存卷（用户态 NFS）时全量扫描 1500+ 文件可能超 20s，放宽超时避免半途失败
+        rc, _, err = _run(["/usr/bin/rsync", "-a", "--delete", ram + "/", back + "/"], timeout=120)
         if rc != 0:
             errors.append(rel)
             log("RSYNC_ERR %s/%s %s" % (r["key"], rel, err))
@@ -3183,8 +3198,22 @@ def daemon():
                 last_daily = today
             # 高频高水位保护：内存盘缓存/日志写满前按最旧删除（Chromium 网页缓存写速快）
             if time.time() - last_fast >= CACHE_CLEAN_INTERVAL:
-                clean_all_high_water()
+                cleaned = clean_all_high_water()
                 last_fast = time.time()
+                # 突发写入应急：任何已挂载卷余量 <25% 立即触发在线右调/清理，
+                # 不等 60s 常规 rebalance（应用已持有 fd 时越晚越无法在线换卷）。
+                urgent = bool(cleaned) or any(
+                    mounted(r["mount"]) and (lambda st: st.f_bavail * st.f_frsize < st.f_blocks * st.f_frsize * 0.25)(
+                        os.statvfs(r["mount"]))
+                    for r in rs if mounted(r["mount"]))
+                if urgent:
+                    lock = _apps.acquire_lock(STATE + ".lock")
+                    if lock:
+                        try:
+                            rebalance(apply=True, allow_running=True)
+                            last_rebalance = time.time()
+                        finally:
+                            _apps.release_lock(lock)
             # 应用退出后自动迁移：把未纳管的 cache/log 并入对应内存盘（运行中绝不改 symlink）
             if time.time() - last_migrate >= AUTO_MIGRATE_INTERVAL:
                 keys = pending_migrate_keys()
@@ -3207,7 +3236,7 @@ def daemon():
                 apply_learned_quotas()
                 last_quota = time.time()
             # 运行中安全窗口右调：仅 0 活跃 fd/mmap 时在线换卷，释放运行中预占的富余容量
-            if time.time() - last_rebalance >= 120:
+            if time.time() - last_rebalance >= 60:
                 lock = _apps.acquire_lock(STATE + ".lock")
                 if lock:
                     try:

@@ -512,20 +512,24 @@ class PartitionTests(unittest.TestCase):
             os.environ["WB_RAM_PARTITIONS_FAKE"] = "1"
 
     def test_p32_p33_auto_scale_grow_and_shrink(self):
-        """P32/P33：剩余小于 1MiB 护栏按自适应步长扩容，低负载按真实占用紧贴缩容。"""
+        """P32/P33：主动水位（25% / ≤8MiB）提前 1.5x 扩容，扩容冷却后低负载按真实占用紧贴缩容。"""
         self._make_vol("qq", 128)
         orig_free = self.m.free_mib
         self.m.free_mib = lambda mnt: 0.5
         try:
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 128, "to": 132}])
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 132)
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 128, "to": 192}])
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 192)
+            # 扩容冷却期内低占用不缩容，防止刚扩即缩振荡
+            self.m.free_mib = lambda mnt: 182.0
+            self.assertEqual(self.m.auto_scale_volumes()["events"], [])
         finally:
             self.m.free_mib = orig_free
-        self.m.free_mib = lambda mnt: 122.0  # used=10/132=7.6% < 40%
+        self.m._GROWN_AT.clear()  # 模拟 30min 冷却结束
+        self.m.free_mib = lambda mnt: 182.0  # used=10/192=5.2% < 40%
         try:
             r2 = self.m.auto_scale_volumes()
-            self.assertEqual(r2["events"], [{"key": "qq", "action": "shrink", "from": 132, "to": 11}])
+            self.assertEqual(r2["events"], [{"key": "qq", "action": "shrink", "from": 192, "to": 11}])
             self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 11)
             self.assertTrue(self.m.is_mounted(self.m.mount_path("qq")))
         finally:
@@ -1147,14 +1151,14 @@ class PartitionTests(unittest.TestCase):
         try:
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
-            self.assertEqual(calls, [("qq", 66)])
+            self.assertEqual(calls, [("qq", 96)])
             self.m._RESIZE_FAIL_AT.clear()
             self.m.resize_volume = lambda key, size, idx=None: (
                 calls.append((key, size)) or orig_resize(key, size, idx))
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 66}])
-            self.assertEqual(calls[-1], ("qq", 66))
-            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 66)
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 96}])
+            self.assertEqual(calls[-1], ("qq", 96))
+            self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 96)
         finally:
             self.m.free_mib = orig_free
             self.m.resize_volume = orig_resize
@@ -1201,8 +1205,8 @@ class PartitionTests(unittest.TestCase):
         self.m._swap_pressure = lambda: (2400.0, False)
         try:
             r = self.m.auto_scale_volumes()
-            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 66}])
-            self.assertEqual(calls, [("qq", 66)])
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 96}])
+            self.assertEqual(calls, [("qq", 96)])
             self.m._swap_pressure = lambda: (100.0, True)
             self.assertEqual(self.m.auto_scale_volumes()["events"], [])
         finally:
@@ -2272,6 +2276,21 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(m._micro_offload_worthy(item, anti), want, (item, anti, want))
         m.MICRO_MIN_OFFLOAD_MIB = 0.0
         self.assertTrue(m._micro_offload_worthy({"size": 0.0}, False))
+
+
+    def test_p87_proactive_grow_before_full_and_shrink_cooldown(self):
+        """P87：剩余 9%（6/64MiB）即提前扩容，而非等到 <1MiB 应用已持 fd 时；扩后冷却不缩容。"""
+        self._make_vol("qq", 64)
+        orig_free = self.m.free_mib
+        self.m._GROWN_AT.clear()
+        self.m.free_mib = lambda mnt: 6.0 if mnt == self.m.mount_path("qq") else orig_free(mnt)
+        try:
+            r = self.m.auto_scale_volumes()
+            self.assertEqual(r["events"], [{"key": "qq", "action": "grow", "from": 64, "to": 96}])
+            self.m.free_mib = lambda mnt: 86.0  # used=10/96 低载，但处于扩容冷却期
+            self.assertEqual(self.m.auto_scale_volumes()["events"], [])
+        finally:
+            self.m.free_mib = orig_free
 
 
 if __name__ == "__main__":

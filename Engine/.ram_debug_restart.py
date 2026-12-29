@@ -134,7 +134,13 @@ def sample(kind=""):
                           "target_exists": os.path.isdir(os.path.realpath(p)) if os.path.islink(p) else os.path.isdir(p)})
     rt = _json(os.path.join(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"),
                             ".wb_runtime", "ram_io_kernel.json"), {})
-    ph = _json(os.path.join(RAM_HOME, "logs", "ram_io_phys_kernel_persist.json"), {})
+    # .ram_io 的持久化快照写 RAM_HOME/日志；兼容历史 logs/ 布局，避免读到空文件丢指标
+    ph = {}
+    for _sub in ("日志", "logs"):
+        _p = os.path.join(RAM_HOME, _sub, "ram_io_phys_kernel_persist.json")
+        if os.path.exists(_p):
+            ph = _json(_p, {})
+            break
     return {"ts": time.time(), "iso": time.strftime("%F %T"), "day": today_str(),
             "kind": kind, "boot": _boot(), "app_pids": _app_pids(),
             "ram_disk": kv, "links": links,

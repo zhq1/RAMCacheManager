@@ -33,8 +33,17 @@ DEFAULT_PROFILE = os.path.join(DEFAULT_USER_DATA, "Default")
 PROFILE_CACHE_SUBS = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache")
 # macOS 上 Chrome 真正的 HTTP 磁盘缓存与代码缓存目录（不在 Application Support 下）
 DEFAULT_HTTP_CACHE = os.path.join(HOME, "Library/Caches/Google/Chrome/Default")
+def _state_file_in(name):
+    """状态文件可能在 日志/ 或 logs/（历史目录分裂）：优先已存在的，其次 日志/。"""
+    for sub in ("日志", "logs"):
+        p = os.path.join(RAM_HOME, sub, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(RAM_HOME, "日志", name)
+
+
 STATE_FILE = os.environ.get(
-    "WB_RAM_STATE_FILE", os.path.join(RAM_HOME, "日志", "chrome_ram_disk.state"))
+    "WB_RAM_STATE_FILE", _state_file_in("chrome_ram_disk.state"))
 RAM_RESERVE_MIB = 1
 # 与 chrome_ram_disk.sh 同口径：外部程序安全余量 = max(8MiB, 有效峰值 5%)
 FREE_RESERVE_MIB = int(os.environ.get("WB_RAM_FREE_RESERVE_MIB", "8"))
@@ -290,7 +299,10 @@ def apps_status():
 
 def learn_status():
     """只读学习/退避指标；state 缺失或损坏返回零值，不触发采集。"""
+    # 学习状态固定由 .ram_learn.py 写 RAM_HOME/日志；state 同目录只是兼容旧布局
     path = os.path.join(os.path.dirname(STATE_FILE), "ram_learn.state")
+    if not os.path.exists(path):
+        path = _state_file_in("ram_learn.state")
     out = {"ram_backoff_level": "NORMAL", "ram_budget_mib": 0,
            "ram_total_volumes_mib": 0, "learn_boost_mib": 0,
            "learn_demoted_files": 0, "learn_evicted_files": 0,

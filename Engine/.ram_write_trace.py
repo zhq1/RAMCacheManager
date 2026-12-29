@@ -28,8 +28,16 @@ RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Applicat
 MNT = os.environ.get("WB_RAM_TRACE_MNT", "/Volumes/RAMcache")
 RUNTIME = os.path.join(MNT, ".wb_runtime")
 LOG = os.path.join(RUNTIME, "write_trace.log")
-BACKING = os.environ.get("WB_RAM_TRACE_BACKING",
-                         os.path.join(RAM_HOME, "logs", "ram_backing_io.json"))
+def _ram_state_path(name):
+    """状态文件兼容 日志/ 与 logs/ 两种目录布局：取已存在的，否则回落 日志/（.ram_io 写入位置）。"""
+    for sub in ("日志", "logs"):
+        p = os.path.join(RAM_HOME, sub, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(RAM_HOME, "日志", name)
+
+
+BACKING = os.environ.get("WB_RAM_TRACE_BACKING", _ram_state_path("ram_backing_io.json"))
 PROFILE = os.environ.get("WB_RAM_TRACE_PROFILE",
                          os.path.expanduser("~/Library/Application Support/Google/Chrome/Default"))
 SKIP_ROOT = {"Cache", "Code Cache", "GPUCache"}

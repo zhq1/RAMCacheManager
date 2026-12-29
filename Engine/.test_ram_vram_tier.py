@@ -881,5 +881,99 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertEqual(calls, [], "目录非空（数据在）信任旧体积，不得补测")
 
 
+    def test_t30_wechat_direct_vram_cache_hot_only_ttl_and_guard(self):
+        """T30：微信小程序/公众号下载包与 codecache 直放显存（仅活跃账号、无 backing、
+        含 SQLite 证据拒绝、冷账号留盘、VRAM 丢失自愈、TTL 清理、幂等）。"""
+        m, t = self.social, self.tier
+        # 隔离宿主微信进程：测试 HOME 为临时目录，宿主真实进程不代表被测身份运行中
+        orig_running = m.identity_running_map
+        self.addCleanup(setattr, m, "identity_running_map", orig_running)
+        m.identity_running_map = lambda roots: {}
+        appdata = os.path.join(self.home, "Library/Containers/com.tencent.xinWeChat.inst",
+                               "Data/Documents/app_data")
+        hot = os.path.join(appdata, "radium/users/u_hot")
+        bad = os.path.join(appdata, "radium/users/u_bad")
+        cold = os.path.join(appdata, "radium/users/u_cold")
+
+        def w(base, rel, data, age=0):
+            p = os.path.join(base, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            if age:
+                os.utime(p, (time.time() - age, time.time() - age))
+
+        html = b"<!DOCTYPE html><html><body>" + b"x" * 2000 + b"</body></html>"
+        w(hot, "xworker/mpxworker/local/tmpl/4/a.html", html)
+        w(hot, "xworker/liteapp/local/packages/p/main/1/dist/liteapp.pem",
+          b"-----BEGIN CERTIFICATE-----x")
+        w(hot, "xworker/liteapp/local/packages/p/main/1/dist/index.js", b"function a(){}")
+        w(hot, "xworker/wgliteapp/local/tmpl/a.html", html)
+        w(hot, "applet/codecache/26333/blob-V0FX", b"V8" * 100)
+        # 应留物理盘
+        w(hot, "xworker/mpxworker/resources/a.png", b"\x89PNG\r\n\x1a\n" + b"0" * 100)
+        w(hot, "applet/publicLib/1697/publicLib.wxapkg", b"W" * 2048)
+        w(hot, "applet/data/8/applet.db", b"SQLite format 3\x00" + b"0" * 100)
+        # 伪装成缓存的 SQLite：分类器必须拒绝整目录
+        w(bad, "xworker/wgliteapp/local/fake.pdf", b"SQLite format 3\x00" + b"0" * 200)
+        w(bad, "xworker/wgliteapp/local/a.html", html)
+        # 冷账号（5 天未写）：留物理盘
+        w(cold, "xworker/mpxworker/local/a.html", html, age=5 * 86400)
+
+        # 运行中身份不改链
+        run_now = m.identity_running_map(m.roots())
+        self.assertNotIn("wechat-inst", [e["rel"] for e in t._social_direct_entries(
+            m, {"wechat-inst": True}, time.time()) if e["rkey"] == "wechat-inst"])
+
+        rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        vroot = t.social_vram_root()
+        for rel in ("xworker/mpxworker/local", "xworker/liteapp/local",
+                    "xworker/wgliteapp/local", "applet/codecache"):
+            src = os.path.join(hot, rel)
+            self.assertTrue(os.path.islink(src), "应迁入显存: " + rel)
+            self.assertTrue(os.readlink(src).startswith(os.path.join(vroot, "wechat-inst", "_direct")),
+                            os.readlink(src))
+            self.assertTrue(os.path.isdir(src), "断链: " + rel)
+        self.assertTrue(os.path.isfile(os.path.join(
+            os.path.realpath(os.path.join(hot, "xworker/liteapp/local")), "packages/p/main/1/dist/liteapp.pem")))
+        for rel in ("xworker/mpxworker/resources", "applet/publicLib", "applet/data"):
+            self.assertFalse(os.path.islink(os.path.join(hot, rel)), "只读/数据库不得纳管: " + rel)
+        self.assertFalse(os.path.islink(os.path.join(bad, "xworker/wgliteapp/local")),
+                         "含 SQLite 证据必须拒绝")
+        self.assertFalse(os.path.islink(os.path.join(cold, "xworker/mpxworker/local")),
+                         "冷账号静态包留盘")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "内存盘社交数据", "wechat-inst",
+                                                     "xworker")), "直放显存不得写 SSD backing")
+        smap = json.load(open(t.social_map_path(), encoding="utf-8"))
+        drec = [v for v in smap.values() if v.get("direct")]
+        self.assertGreaterEqual(len(drec), 4)
+        demand = json.load(open(t.social_demand_path(), encoding="utf-8"))
+        self.assertGreater(demand["demand_mib"], 0.0)
+
+        # 幂等：第二次不重复搬迁
+        rep2 = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep2["errors"], [])
+        self.assertNotIn("disk->vram(direct)", [a[1] for a in rep2["actions"]])
+
+        # TTL 清理：48h 前旧文件删除，新文件保留
+        mtarget = os.path.realpath(os.path.join(hot, "xworker/mpxworker/local"))
+        old_f = os.path.join(mtarget, "tmpl/4/a.html")
+        os.utime(old_f, (time.time() - 72 * 3600, time.time() - 72 * 3600))
+        cl = t.cleanup_direct_caches(smap, time.time(), min_interval=0)
+        self.assertGreaterEqual(cl["deleted"], 1)
+        self.assertFalse(os.path.exists(old_f))
+        self.assertTrue(os.path.isdir(mtarget))
+
+        # VRAM 服务重启/数据丢失：直放目录重建为空，不悬空
+        src = os.path.join(hot, "xworker/wgliteapp/local")
+        tgt = os.path.realpath(src)
+        shutil.rmtree(tgt, ignore_errors=True)
+        rep3 = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep3["errors"], [])
+        self.assertTrue(os.path.islink(src))
+        self.assertTrue(os.path.isdir(src), "VRAM 丢失后必须重建可写目录")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

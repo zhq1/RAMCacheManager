@@ -790,7 +790,10 @@ def apply_sattr(vfs, n, attrs):
 class NfsHandler(object):
     def __init__(self, vfs):
         self.vfs = vfs
-        self.lock = threading.RLock()   # Vfs 目录树/文件元数据不是线程安全的，NFS 过程串行执行
+        # 复用 Vfs 的同一把可重入锁：NFS 过程与统计快照必须互斥，
+        # 否则 stats_snapshot 遍历 vfs.nodes 时并发建/删节点会抛
+        # RuntimeError: dictionary changed size during iteration，直接崩掉整个显存服务（卷断联）
+        self.lock = vfs.lock
 
     def handle(self, prog, vers, proc, args):
         if prog == PROG_MOUNT:
@@ -1567,9 +1570,23 @@ def stats_snapshot(store, vfs, srv, started, prev, daily=None):
     write_bps = max(0.0, (wb - prev[2]) / dt)
     prev[0], prev[1], prev[2] = now, rb, wb
     nd = daily_update(daily, now, rb, wb)
+    # 与 NFS 处理共用 vfs.lock：在锁内取节点快照，锁外再求和，
+    # 避免遍历 vfs.nodes 时被并发 create/remove 改变大小而 RuntimeError 崩服务
+    lk = getattr(vfs, "lock", None)
+    try:
+        if lk is not None:
+            lk.acquire()
+        try:
+            nodes = list(vfs.nodes.values())
+        finally:
+            if lk is not None:
+                lk.release()
+    except (AttributeError, TypeError, ValueError):
+        nodes = []
+    files = len(nodes)
     try:
         data_bytes = sum(max(0, int(getattr(n, "size", 0) or 0))
-                         for n in vfs.nodes.values() if getattr(n, "kind", "") == "file")
+                         for n in nodes if getattr(n, "kind", "") == "file")
     except (AttributeError, TypeError, ValueError):
         data_bytes = 0
     info = store.info
@@ -1589,7 +1606,7 @@ def stats_snapshot(store, vfs, srv, started, prev, daily=None):
         "day": nd["day"],
         "today_read_bytes": nd["read"], "today_write_bytes": nd["write"],
         "data_bytes": data_bytes, "data_mib": round(data_bytes / 1048576.0, 3),
-        "files": len(vfs.nodes),
+        "files": files,
         "uptime_s": round(now - started, 1),
         "updated": now,
         "ports": {"nfs": srv.nfs_port, "mount": srv.mount_port},

@@ -15,6 +15,11 @@
     <integer>21600</integer>
     <key>RunAtLoad</key>
     <false/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>WB_RAM_GIT_PROXY</key>
+        <string>socks5h://127.0.0.1:12348</string>
+    </dict>
     <key>StandardOutPath</key>
     <string>__HOME__/Library/Application Support/RAMCacheManager/logs/autoupdate.log</string>
     <key>StandardErrorPath</key>

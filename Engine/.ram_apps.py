@@ -2353,7 +2353,11 @@ def partition_tick():
     healed = pm.heal_missing_volumes(idx)
     pm.ensure_target_dirs(idx)
     sync = pm.reconcile_links(idx)
+    # ensure_shared_volume 返回 registered=True 表示「当前已登记」而非「本轮新登记」；
+    # 仅当此前未登记（新挂载/新发现）才算事件，否则共享卷挂载期间每轮 tick 都误判有事发生而刷日志。
+    had_shared = "shared" in (idx.get("volumes") or {})
     sh = pm.ensure_shared_volume(idx)
+    shared_new = bool(sh.get("registered")) and not had_shared
     orphans = pm.reclaim_orphan_ram_images(idx)
     micro = pm.micro_pool_tick(idx)
     pool = pm.pool_rebalance(idx)
@@ -2391,7 +2395,7 @@ def partition_tick():
             released.append(key)
     micro_active = (micro.get("pooled") or micro.get("moved") or micro.get("released")
                     or micro.get("created"))
-    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or sh.get("registered") or orphans.get("ejected") or pool.get("moved") or pool.get("released") or micro_active:
+    if released or res.get("returned") or scale.get("events") or bal.get("borrowed") or healed.get("healed") or reclaimed or sync.get("fixed") or sync.get("added") or shared_new or orphans.get("ejected") or pool.get("moved") or pool.get("released") or micro_active:
         log("PARTITION_TICK returned=%s released=%s scaled=%s borrowed=%s healed=%s reclaimed=%s synced=%s orphans=%s pool=%s micro=%s"
             % (",".join(res.get("returned") or []), ",".join(released),
                json.dumps(scale.get("events") or [], ensure_ascii=False),

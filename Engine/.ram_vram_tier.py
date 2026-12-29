@@ -1199,6 +1199,151 @@ def _target_has_data(path, limit=64):
     return False
 
 
+def _classifier_mod():
+    """内容签名+路径语义分类器（懒加载，源码 mtime 变更自动重载）。"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_data_classify.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return None
+    global _CLASSIFIER_CACHE
+    key = ("cls", p, mt)
+    hit = _CLASSIFIER_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        spec = importlib.util.spec_from_file_location("wb_data_classify", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:
+        return None
+    _CLASSIFIER_CACHE = {key: mod}
+    return mod
+
+
+_CLASSIFIER_CACHE = {}
+
+
+DIRECT_DIR = "_direct"
+DIRECT_ACTIVE_SEC = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_ACTIVE_H", "72")) * 3600.0
+DIRECT_TTL_HOURS = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_TTL_H", "48"))
+
+
+def _social_direct_entries(m, run, now):
+    """微信小程序/公众号下载包缓存 + applet codecache：直达显存（不经 .wx_ramdisk）。
+
+    只收「近 72h 有写入」的活跃目录（冷账号的静态包留物理盘，不占显存）；
+    放置前用分类器逐文件采样确认不含 SQLite/登录态等 PERSIST 证据。
+    """
+    c = _classifier_mod()
+    if c is None:
+        return []
+    out = []
+    for r in m.roots():
+        if r.get("kind") != "wechat":
+            continue
+        rkey = r["key"]
+        if run.get(rkey):
+            continue  # 应用运行中不改链，退出后下轮自动迁入
+        for d in c.wechat_vram_direct_dirs(r.get("data_root"), r.get("annex")):
+            src = d["path"]
+            try:
+                newest = 0.0
+                seen = 0
+                for dp, dns, fns in os.walk(src, followlinks=False):
+                    for fn in fns:
+                        try:
+                            mt = os.lstat(os.path.join(dp, fn)).st_mtime
+                        except OSError:
+                            continue
+                        seen += 1
+                        if mt > newest:
+                            newest = mt
+                # 悬空软链（VRAM 服务重建/卷丢失）必须继续入选以便自愈；空目录/冷目录不入选
+                if seen == 0:
+                    if not os.path.islink(src):
+                        continue
+                elif now - newest > DIRECT_ACTIVE_SEC:
+                    continue
+            except OSError:
+                continue
+            ok, rep = c.is_regenerable_cache_dir(src, now=now, max_files=200)
+            if not ok:
+                continue
+            rel = "direct/" + d["uid"] + "/" + d["rel"]
+            out.append({"key": social_key(rkey, rel), "category": "社交缓存直放显存",
+                        "path": src, "auto": True, "social": True, "direct": True,
+                        "rkey": rkey, "rel": rel, "kind": "vramcache",
+                        "linked": os.path.islink(src), "running": False, "root": r})
+    return out
+
+
+def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
+    """显存直放缓存 TTL 清理（默认 48h）：显存易失且有限，旧版本包/字节码按 mtime 淘汰。"""
+    if not isinstance(smap, dict):
+        return {"deleted": 0, "freed_mib": 0.0}
+    marker = os.path.join(ram_home(), "logs", "vram_direct_clean.ts")
+    if not dry_run:
+        try:
+            with open(marker, "r", encoding="utf-8") as f:
+                if now - float(f.read().strip() or 0) < min_interval:
+                    return {"deleted": 0, "freed_mib": 0.0, "throttled": True}
+        except (OSError, ValueError):
+            pass
+    cutoff = now - DIRECT_TTL_HOURS * 3600.0
+    deleted = 0
+    freed = 0
+    for src, rec in list(smap.items()):
+        if not isinstance(rec, dict) or not rec.get("direct"):
+            continue
+        target = rec.get("target") or ""
+        if not target or os.path.islink(target) or not os.path.isdir(target):
+            continue
+        files = []
+        total = 0
+        for dp, dns, fns in os.walk(target, followlinks=False):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    continue
+                total += st.st_size
+                if st.st_mtime <= cutoff:
+                    files.append((st.st_size, fp))
+        if files:
+            for sz, fp in files:
+                if dry_run:
+                    deleted += 1
+                    freed += sz
+                    continue
+                try:
+                    os.unlink(fp)
+                    deleted += 1
+                    freed += sz
+                    total -= sz
+                except OSError:
+                    pass
+            if not dry_run:
+                for dp, dns, fns in os.walk(target, topdown=False, followlinks=False):
+                    for d in dns:
+                        dpth = os.path.join(dp, d)
+                        try:
+                            if not os.listdir(dpth):
+                                os.rmdir(dpth)
+                        except OSError:
+                            pass
+                rec["size_mib"] = round(max(0, total) / 1048576.0, 2)
+    if not dry_run:
+        try:
+            _atomic_write(marker, now)
+        except Exception:
+            pass
+    return {"deleted": deleted, "freed_mib": round(freed / 1048576.0, 2)}
+
+
 def _is_social_vram_link(src, rel, vroot=None):
     vroot = (vroot or social_vram_root()).rstrip("/")
     try:
@@ -1285,6 +1430,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     m = _tier_social_mod_cached()
     run = m.identity_running_map(m.roots())
     cands = social_candidate_entries(m, run)
+    try:
+        cands = list(cands) + _social_direct_entries(m, run, now)
+    except Exception as e:
+        errors.append(("social_direct", repr(e)))
     smap = _load_json(social_map_path(), {})
     if not isinstance(smap, dict):
         smap = {}
@@ -1302,6 +1451,87 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
+        if ent.get("direct"):
+            target = os.path.abspath(os.path.join(vroot, rkey, DIRECT_DIR, key))
+            rec = smap.get(src)
+            if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(target):
+                size = float(rec.get("size_mib") or 0.0) if isinstance(rec, dict) else 0.0
+                if not dry_run and not os.path.isdir(target):
+                    # 显存服务重建/卸载：目标易失 → 重建空目录（应用按需重下），不可用时退回空真实目录
+                    try:
+                        if active:
+                            os.makedirs(target, exist_ok=True)
+                            actions.append((key, "vram_rebuild_empty", "ok"))
+                        else:
+                            os.unlink(src)
+                            os.makedirs(src, exist_ok=True)
+                            smap.pop(src, None)
+                            actions.append((key, "vram->disk_empty", "ok"))
+                    except OSError as e:
+                        errors.append((key, "显存直放自愈失败: %r" % (e,)))
+                elif isinstance(rec, dict):
+                    rec["size_mib"] = round(size, 2)
+                smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
+                             "size_mib": round(size, 2), "direct": True}
+                placed += 1
+                continue
+            if not os.path.isdir(src) or os.path.islink(src):
+                continue
+            if isinstance(rec, dict) and rec.get("target") == target and os.path.isdir(target) \
+                    and _target_has_data(target) and float(rec.get("size_mib") or 0.0) > 0.0:
+                size = float(rec.get("size_mib") or 0.0)
+            else:
+                size = _dir_size(src, limit=4 << 30) / 1048576.0
+            if not active:
+                continue
+            pending += size
+            if cap > 0 and size > cap:
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": round(size, 2),
+                                "reason": "体积超过显存卷上限 %.0f MiB" % cap})
+                continue
+            if size > left and placed > 0:
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": round(size, 2),
+                                "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
+                continue
+            if dry_run:
+                actions.append((key, "disk->vram(direct)", "plan"))
+                continue
+            if not _social_copy_to(target, src):
+                errors.append((key, "复制到显存失败"))
+                continue
+            bak = src + ".wb_direct_bak"
+            tmp = src + ".wb_direct_tmp"
+            try:
+                _remove_tree(bak)
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+                os.rename(src, bak)
+                os.symlink(target, tmp)
+                os.replace(tmp, src)
+                shutil.rmtree(bak, ignore_errors=True)
+            except OSError as e:
+                if os.path.lexists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                if not os.path.lexists(src) and os.path.isdir(bak):
+                    try:
+                        os.rename(bak, src)
+                    except OSError:
+                        pass
+                _remove_tree(target)
+                errors.append((key, "改链失败: %r" % (e,)))
+                continue
+            size = _dir_size(target, limit=4 << 30) / 1048576.0 if size <= 0 else size
+            smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
+                         "size_mib": round(size, 2), "direct": True}
+            placed += 1
+            left = max(0.0, left - size)
+            actions.append((key, "disk->vram(direct)", "ok"))
+            continue
         target = os.path.abspath(os.path.join(vroot, rkey, rel))
         # O2 体积缓存：已登记 smap 且目标目录存在且目录非空且登记体积>0 → 信任登记体积。
         # 显存易失由 backing 恢复保障（目标消失→回退重测/恢复），不掩盖数据丢失。
@@ -1401,6 +1631,13 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     # （如 40MiB 聊天图片）永远等不到需求驱动扩容，形成死锁。
     demand = max(used, used + pending)
     if not dry_run:
+        try:
+            cl = cleanup_direct_caches(smap, now)
+            if cl.get("deleted"):
+                actions.append(("direct_cache_ttl", "cleanup", "deleted=%d freed=%.1fMiB" % (
+                    cl["deleted"], cl.get("freed_mib", 0.0))))
+        except Exception as e:
+            errors.append(("direct_cleanup", repr(e)))
         _atomic_write(social_map_path(), smap)
         _atomic_write(social_demand_path(),
                       {"demand_mib": round(demand, 1), "ts": now,

@@ -28,6 +28,12 @@ TIER_STEP_MIB = 8
 MIN_VOL_MIB = 1
 MAX_VOL_MIB = 16384
 FREE_RESERVE_MIB = 1
+# 主动扩容水位：不能等free<1MiB（97%满、应用已持有mmap fd无法在线换卷）才扩，
+# 剩余低于「25%且至多8MiB」即提前右调；扩容后 30min 内禁止缩容，避免扩缩振荡。
+AUTO_GROW_FREE_RATIO = float(os.environ.get("WB_RAM_AUTO_GROW_FREE_RATIO", "0.25"))
+AUTO_GROW_MIN_FREE_MIB = float(os.environ.get("WB_RAM_AUTO_GROW_MIN_FREE_MIB", "8"))
+SHRINK_AFTER_GROW_S = float(os.environ.get("WB_RAM_SHRINK_AFTER_GROW_S", "1800"))
+_GROWN_AT = {}
 # 自动切换策略：仅可再生缓存/日志目录纳入专有卷；登录态/聊天库/凭据永不在 TARGETS 内
 APP_POLICIES = {
     "QQ": {"vol_key": "qq", "size_mib": 64},
@@ -2683,18 +2689,24 @@ def auto_scale_volumes(idx=None, swap_mib=None):
         size = int(rec["size_mib"])
         free = free_mib(rec["mount"])
         used = max(0.0, size - free)
-        if free < FREE_RESERVE_MIB and size < MAX_VOL_MIB:
+        grow_floor = max(FREE_RESERVE_MIB, min(size * AUTO_GROW_FREE_RATIO, AUTO_GROW_MIN_FREE_MIB))
+        if free < grow_floor and size < MAX_VOL_MIB:
             if anti_swap:
                 continue  # 系统 Swap 高压：不再扩张内存盘，交给 pool_rebalance 分流/回收
-            nxt = min(MAX_VOL_MIB, size + adaptive_step_mib(size))
+            nxt = min(MAX_VOL_MIB, max(size + adaptive_step_mib(size), int(size * 1.5)))
+            ok_grow, _ = _growth_gate(nxt - size)
+            if not ok_grow:
+                continue  # 物理内存压力：不记失败冷却，内存恢复后可立即右调
             r = resize_volume(key, nxt, idx)
             if r.get("ok"):
                 _RESIZE_FAIL_AT.pop(key, None)
+                _GROWN_AT[key] = now
                 events.append({"key": key, "action": "grow", "from": size, "to": nxt})
             else:
                 _RESIZE_FAIL_AT[key] = now
             continue
-        if size >= MIN_VOL_MIB * 2 and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO:
+        if (size >= MIN_VOL_MIB * 2 and now - _GROWN_AT.get(key, 0) >= SHRINK_AFTER_GROW_S
+                and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO):
             headroom = max(FREE_RESERVE_MIB, SHRINK_HEADROOM_MIB)
             target = max(MIN_VOL_MIB, adaptive_tier_mib(used + headroom))
             if target < size:
