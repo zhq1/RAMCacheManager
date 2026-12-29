@@ -54,8 +54,10 @@ CHUNK_BYTES = int(os.environ.get("WB_VRAM_CHUNK_BYTES", str(1 << 16)))
 # HostStore 仅用于无 GPU 环境的 NFSv3 协议层验证，保持 1MiB 块基线
 HOST_CHUNK_BYTES = int(os.environ.get("WB_VRAM_HOST_CHUNK_BYTES", str(1 << 20)))
 DEFAULT_MAX_MIB = int(os.environ.get("WB_VRAM_MAX_MIB", "256"))
-# 独显可用比例：默认 50%（2048 MiB 设备 → 1024 MiB 上限），预留一半给系统/界面/其它程序，避免显存超卖被驱动回落到主机内存
-VRAM_USABLE_RATIO = float(os.environ.get("WB_VRAM_USABLE_RATIO", "0.5"))
+# 独显可用比例：默认 72%（2048 MiB 设备 → 1474 MiB 上限）。
+# 实测本机桌面由核显承担、独显按需切换，83 项社交直放仅占 ~474 MiB（整卡 23%），
+# 预留 ~574 MiB 给渲染/其它程序即可，避免显存超卖被驱动回落到主机内存；可用环境变量覆盖。
+VRAM_USABLE_RATIO = float(os.environ.get("WB_VRAM_USABLE_RATIO", "0.72"))
 # 核显/共享内存设备（走系统 RAM，不走独显显存）：一律不使用
 INTEGRATED_NAME_HINTS = ("intel", "iris", "uhd", "hd graphics", "apple", "mali", "adreno", "videocore")
 
@@ -605,12 +607,14 @@ class Vfs(object):
             return None
         return self.nodes.get((d.children or {}).get(name))
 
-    def create(self, d, name, kind, mode=0o644):
+    def create(self, d, name, kind, mode=0o644, uid=0, gid=0):
         if name in (b".", b"..") or b"/" in name or b"\0" in name:
             raise ValueError("bad name")
         if name in (d.children or {}):
             raise FileExistsError(name)
         n = Node(self._ino(), kind, mode, parent=d.ino)
+        n.uid = int(uid)
+        n.gid = int(gid)
         if kind == "dir":
             n.children = {}
             n.mode = 0o755
@@ -794,8 +798,13 @@ class NfsHandler(object):
         # 否则 stats_snapshot 遍历 vfs.nodes 时并发建/删节点会抛
         # RuntimeError: dictionary changed size during iteration，直接崩掉整个显存服务（卷断联）
         self.lock = vfs.lock
+        # 每个 TCP 连接一个线程，但共享同一 handler：用 thread-local 传递本次 RPC
+        # 的 AUTH_UNIX 身份，供 CREATE/MKDIR/SYMLINK 归属新建节点，避免跨连接串号。
+        self._tls = threading.local()
 
-    def handle(self, prog, vers, proc, args):
+    def handle(self, prog, vers, proc, args, cred=None):
+        if cred is not None:
+            self._tls.cred = cred
         if prog == PROG_MOUNT:
             if vers != 3:
                 return None, "PROG_MISMATCH"
@@ -806,6 +815,13 @@ class NfsHandler(object):
             with self.lock:
                 return self.nfs(proc, args), None
         return None, "PROG_UNAVAIL"
+
+    def _cred_ids(self):
+        """当前 RPC 调用者的 AUTH_UNIX 身份；缺省 (0, 0)。"""
+        c = getattr(self._tls, "cred", None)
+        if not isinstance(c, dict):
+            return 0, 0
+        return int(c.get("uid") or 0), int(c.get("gid") or 0)
 
     # MOUNT v3
     def mount(self, proc, args):
@@ -935,7 +951,9 @@ class NfsHandler(object):
                         return p32(NFSERR_ISDIR) + v.wcc(d)
                 else:
                     try:
-                        n = v.create(d, name, "file", attrs.get("mode", 0o644))
+                        cu, cg = self._cred_ids()
+                        n = v.create(d, name, "file", attrs.get("mode", 0o644),
+                                     uid=attrs.get("uid", cu), gid=attrs.get("gid", cg))
                     except FileExistsError:
                         return p32(NFSERR_EXIST) + v.wcc(d)
                     except ValueError:
@@ -952,7 +970,9 @@ class NfsHandler(object):
                 if not d or d.kind != "dir":
                     return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
-                    n = v.create(d, name, "dir", attrs.get("mode", 0o755))
+                    cu, cg = self._cred_ids()
+                    n = v.create(d, name, "dir", attrs.get("mode", 0o755),
+                                 uid=attrs.get("uid", cu), gid=attrs.get("gid", cg))
                 except FileExistsError:
                     return p32(NFSERR_EXIST) + v.wcc(d)
                 except ValueError:
@@ -967,7 +987,8 @@ class NfsHandler(object):
                 if not d or d.kind != "dir":
                     return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
-                    n = v.create(d, name, "symlink", 0o777)
+                    cu, cg = self._cred_ids()
+                    n = v.create(d, name, "symlink", 0o777, uid=cu, gid=cg)
                 except FileExistsError:
                     return p32(NFSERR_EXIST) + v.wcc(d)
                 n.target = target
@@ -1119,15 +1140,26 @@ def parse_rpc_call(data):
         raise ValueError("not rpc call v2")
     off = 24
     # credentials: flavor u32 + opaque body<> (padded) + verifier 同构
-    _flav, off = u32(data, off)
+    cred = {"uid": 0, "gid": 0}
+    flav, off = u32(data, off)
     ln, off = u32(data, off)
+    if flav == 1 and ln >= 16:
+        # AUTH_UNIX: stamp(u32) + machinename<>(u32+str+pad4) + uid(u32) + gid(u32) + gids<>
+        try:
+            mlen, p = u32(data, off + 4)
+            p += mlen + pad4(mlen)
+            cu, p = u32(data, p)
+            cg, _ = u32(data, p)
+            cred = {"uid": int(cu), "gid": int(cg)}
+        except (ValueError, IndexError, struct.error):
+            pass
     off += ln + pad4(ln)
     _flav2, off = u32(data, off)
     ln2, off = u32(data, off)
     off += ln2 + pad4(ln2)
     # bytearray/memoryview 请求直接给 memoryview 参数视图，避免整包切片拷贝（WRITE 1MiB）
     args = data[off:] if isinstance(data, bytes) else memoryview(data)[off:]
-    return xid, prog, vers, proc, args
+    return xid, prog, vers, proc, args, cred
 
 
 def build_rpc_reply_parts(xid, body, accept_stat=0, mismatch=None):
@@ -1147,9 +1179,11 @@ def build_rpc_reply(xid, body, accept_stat=0, mismatch=None):
 
 def handle_rpc(handler, data):
     try:
-        xid, prog, vers, proc, args = parse_rpc_call(data)
+        xid, prog, vers, proc, args, cred = parse_rpc_call(data)
     except ValueError:
         return None
+    if hasattr(handler, "_tls"):
+        handler._tls.cred = cred
     body, err = handler.handle(prog, vers, proc, args)
     if err == "PROG_UNAVAIL":
         return build_rpc_reply_parts(xid, b"", accept_stat=1)

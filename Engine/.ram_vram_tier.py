@@ -53,7 +53,9 @@ VRAM_FIT_MIN = 0.6             # 显存适宜度下限
 REALTIME_RATIO_MAX = 0.10      # 实时性字节占比阈值
 DISCOVER_TTL = 600.0           # 自动发现缓存 TTL
 DISCOVER_MIN_MIB = 1.0         # 自动发现最小目录体积
-DISCOVER_MAX_ITEMS = 32
+DISCOVER_MAX_ITEMS = 96        # 容纳超大构建产物拆分出的冷编译单元
+BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，避免整体超显存上限被跳过
+BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
 LEARN_KEEP_SEC = 7 * 86400.0
 REPO_BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep + "build"
 
@@ -642,6 +644,54 @@ def discover(now=None, force=False):
         items.append({"key": auto_key(ap), "category": cat, "path": ap,
                       "size_mib": round(size / 1048576.0, 2), "auto": True})
 
+    split_min = int(_env_float("WB_VRAM_TIER_BUILD_SPLIT_MIB", BUILD_UNIT_SPLIT_MIB) * 1048576)
+    unit_min = int(16 * 1048576)
+    unit_max = int(_env_float("WB_VRAM_TIER_BUILD_UNIT_MAX_MIB", BUILD_UNIT_MAX_MIB) * 1048576)
+
+    def _add_build_units(root, root_size):
+        """超大构建产物（如 Rust target >512MiB）按冷编译单元下钻拆分纳管。
+
+        原逻辑命中 target 即剪枝，2GiB 构建目录因超过显存上限 100% 留物理盘；
+        下钻到 incremental/<session>、build/<crate>/<hash>/out 等叶子单元后，
+        每个单元 < 显存上限，可在冷却后逐个迁往显存，编译期哈希命中且零 SSD 写。
+        """
+        if root_size < split_min:
+            return
+        cands = []
+        stack = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if depth >= 5:
+                continue
+            try:
+                ents = list(os.scandir(cur))
+            except OSError:
+                continue
+            for e in ents:
+                try:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                p2 = os.path.abspath(e.path)
+                low2 = p2.replace("\\", "/").lower()
+                if not any(tok in low2 for tok in ("/debug/", "/release/")):
+                    stack.append((p2, depth + 1))
+                    continue
+                sz2 = _dir_size(p2, limit=unit_max + 1)
+                if unit_min <= sz2 <= unit_max:
+                    cands.append((p2, sz2))
+                stack.append((p2, depth + 1))
+        # 祖先优先：父单元已入选则跳过后代，避免同一批编译产物重复计量与重复搬迁
+        cands.sort(key=lambda x: (x[0].count("/"), len(x[0])))
+        accepted = []
+        for p2, sz2 in cands:
+            pref = p2.rstrip("/") + "/"
+            if any(pref.startswith(a.rstrip("/") + "/") for a in accepted):
+                continue
+            accepted.append(p2)
+            _add(p2, "自动发现·冷构建单元", min_b=unit_min)
+
     # 1) ~/.cache 与 ~/Library/Caches 下的开发/工具缓存（+ ~/Library/Caches 通用应用缓存 ≥8MiB）
     for root in (os.path.join(home, ".cache"), os.path.join(home, "Library", "Caches")):
         try:
@@ -709,8 +759,11 @@ def discover(now=None, force=False):
                         _add(nc, "自动发现·构建缓存")
                     continue
                 if name in BUILD_DIR_NAMES:
+                    before = len(items)
                     _add(p, "自动发现·构建产物")
-                    continue  # 命中构建目录即剪枝
+                    if len(items) > before:
+                        _add_build_units(p, float(items[-1].get("size_mib") or 0) * 1048576.0)
+                    continue  # 命中构建目录即剪枝（子项由 _add_build_units 显式下钻）
                 stack.append((p, depth + 1))
     items.sort(key=lambda it: -float(it.get("size_mib") or 0))
     if len(items) > DISCOVER_MAX_ITEMS:

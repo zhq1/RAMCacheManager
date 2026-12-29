@@ -940,5 +940,56 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
         self.assertIn("hard,timeo=30,retrans=8", dsrc)
 
 
+    def test_v30_auth_unix_ownership_allows_client_delete(self):
+        """V30：NFS 新建节点继承 AUTH_UNIX 调用者 uid/gid，普通用户可删除自己写入的缓存。
+
+        此前节点恒为 root:wheel 0644，客户端能写不能删（Operation not permitted），
+        导致显存盘 TTL 清理与缓存重建长期失效、显存只增不减。
+        """
+        v = self.v
+        cred = {"uid": 501, "gid": 20}
+        root_fh = self.vfs.fh(self.vfs.nodes[1])
+
+        def sattr_none():
+            return b"\0" * (7 * 4)
+
+        def rpc(proc, args):
+            mach = b"localhost"
+            body = struct.pack(">II", 1, len(mach)) + mach + b"\0" * ((-len(mach)) % 4)
+            body += struct.pack(">III", cred["uid"], cred["gid"], 0)
+            auth = struct.pack(">II", 1, len(body)) + body + b"\0" * ((-len(body)) % 4)
+            ver = struct.pack(">II", 0, 0)
+            pkt = struct.pack(">6I", 77, 0, 2, v.PROG_NFS, 3, proc) + auth + ver + args
+            return v.handle_rpc(self.h, pkt)
+
+        # CREATE file with how=0 + sattr3(all absent)
+        args = v.pstr(root_fh) + v.pstr(b"cache.png") + v.p32(0) + sattr_none()
+        parts = rpc(8, args)
+        self.assertIsNotNone(parts)
+        reply = b"".join(bytes(p) for p in parts)
+        st, o = v.u32(reply, 20)  # RPC reply header 20 bytes
+        self.assertEqual(st, 0)
+        n = self.vfs.lookup_child(self.vfs.nodes[1], b"cache.png")
+        self.assertIsNotNone(n)
+        self.assertEqual((n.uid, n.gid), (501, 20))
+        self.assertEqual(n.mode, 0o644)
+        # 客户端 REMOVE 应成功（owner 与调用者一致）
+        rm = v.pstr(root_fh) + v.pstr(b"cache.png")
+        parts = rpc(12, rm)
+        reply = b"".join(bytes(p) for p in parts)
+        st, _ = v.u32(reply, 20)
+        self.assertEqual(st, 0)
+        self.assertIsNone(self.vfs.lookup_child(self.vfs.nodes[1], b"cache.png"))
+        # MKDIR 同样继承身份
+        margs = v.pstr(root_fh) + v.pstr(b"dir") + sattr_none()
+        reply = b"".join(bytes(p) for p in rpc(9, margs))
+        st, _ = v.u32(reply, 20)
+        self.assertEqual(st, 0)
+        d = self.vfs.lookup_child(self.vfs.nodes[1], b"dir")
+        self.assertEqual((d.uid, d.gid), (501, 20))
+        # 默认独显比例应留出足够渲染余量（2048 MiB -> 1474 MiB）
+        self.assertAlmostEqual(v.VRAM_USABLE_RATIO, 0.72, places=3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

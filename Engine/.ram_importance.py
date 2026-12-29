@@ -62,6 +62,7 @@ REGENERABLE_DIRS = frozenset((
     "component_crx_cache", "wmpfcache", "cachedata", "cachedir", "cache_dir",
     "precache", "predownload", "mmxpt", "filecache", "mediacheckcache",
     "differentialfiledownloadcache", "optimizationhints", "shadercache",
+    "grshadercache", "gpupersistentcache", "browsermetrics",
     "graphitecache", "service worker", "blob storage",
 ))
 # 命中即判可再生（即使目录名不在上表，例如 xworker/mpxworker/local、versions/*.zip）

@@ -602,6 +602,49 @@ class VramTierTests(unittest.TestCase):
         finally:
             m.REPO_BUILD_ROOT = old_root
 
+    def test_t20b_split_oversized_build_dir_into_cold_units(self):
+        """T20b：超过显存上限的超大构建产物按冷编译单元下钻发现，避免整体留物理盘。"""
+        m = self.m
+        fake = os.path.join(self.root, "fake20b")
+        target = os.path.join(fake, "BigProj", "target")
+        sess = os.path.join(target, "debug", "incremental", "core-abc", "s-hpfy")
+        out = os.path.join(target, "debug", "build", "wb-core", "hash1", "out")
+        for p in (sess, out):
+            os.makedirs(p, exist_ok=True)
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_SCAN_HOME"] = fake
+        os.environ["WB_VRAM_TIER_DISCOVERED"] = os.path.join(self.state, "vram_tier_discovered20b.json")
+        orig_size = m._dir_size
+        orig_root = m.REPO_BUILD_ROOT
+        m.REPO_BUILD_ROOT = os.path.join(self.state, "own_build")
+
+        def fake_size(path, limit=1 << 34):
+            ap = os.path.abspath(path)
+            if ap == os.path.abspath(target):
+                return 2200 * 1048576
+            if ap == os.path.abspath(os.path.dirname(sess)):
+                return 700 * 1048576
+            if ap == os.path.abspath(sess):
+                return 515 * 1048576
+            if ap == os.path.abspath(out):
+                return 360 * 1048576
+            return 0
+
+        m._dir_size = fake_size
+        try:
+            disc = m.discover(force=True)
+            paths = {it["path"]: it["category"] for it in disc["items"]}
+            self.assertIn(os.path.abspath(target), paths)
+            self.assertEqual(paths[os.path.abspath(target)], "自动发现·构建产物")
+            self.assertEqual(paths.get(os.path.abspath(sess)), "自动发现·冷构建单元")
+            self.assertEqual(paths.get(os.path.abspath(out)), "自动发现·冷构建单元")
+            self.assertLessEqual(next(it["size_mib"] for it in disc["items"]
+                                      if it["path"] == os.path.abspath(sess)), m.BUILD_UNIT_MAX_MIB)
+        finally:
+            m._dir_size = orig_size
+            m.REPO_BUILD_ROOT = orig_root
+
 
 class VramSocialTierTests(unittest.TestCase):
     """T21–T24：QQ/微信缓存图片、朋友圈广告图、不重要日志入显存逐实例覆盖。"""
