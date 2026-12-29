@@ -526,16 +526,20 @@ class TestRamUiContracts(RamUiTestBase):
         row_up = s.index('Image(systemName: "arrow.up.circle.fill")')
         row_down = s.index('Image(systemName: "arrow.down.circle.fill")')
         self.assertLess(row_up, row_down, "ReadWriteRow 内读取(↑)必须在写入(↓)之前")
-        io_start = s.index("private func ioCard")
+        io_start = s.index("private func ioPhysDiskRow")
         io_end = s.index("private func volumesCard")
         io = s[io_start:io_end]
         pairs = [("总真实磁盘", "readTint: cGreen", "writeTint: cPurple"),
                  ("此内存盘", "readTint: cLightBlue", "writeTint: cOrange"),
-                 ("内存盘⇄盘", "readTint: cGreen", "writeTint: cPurple")]
+                 ("内存盘⇄盘", "readTint: cGreen", "writeTint: cPurple"),
+                 ("系统磁盘读写(逻辑)", "readTint: cGreen", "writeTint: cPurple")]
         for label, r, w in pairs:
             li = io.index('label: "' + label + '"')
-            ri = io.index(r, li)
-            wi = io.index(w, ri)
+            # 单实例片段：截到下一个 ReadWriteRow/label 前，避免同名 tint 跨行误匹配
+            nxt = io.find('label: "', li + 10)
+            blk = io[li:nxt if nxt > 0 else len(io)]
+            ri = blk.index(r)
+            wi = blk.index(w)
             self.assertLess(ri, wi, (label, r, w))
         # 紧凑展示：存储卷两列网格、更小内边距、单张读写卡片
         self.assertIn("LazyVGrid(columns: [GridItem(.flexible(), spacing: 8)", s)
@@ -7086,14 +7090,14 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn("let cVram = Color(red: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0)", core)
         self.assertIn("let cVramNS = NSColor(srgbRed: 143.0 / 255.0, green: 223.0 / 255.0, blue: 255.0 / 255.0, alpha: 1)", core)
         # 读写卡「显存盘」行：读/写/标签全部 cVram，不再用紫色；提示文案与箭头颜色描述同步
-        io = core[core.index("private func ioCard"):core.index("private func volumesCard")]
-        blk = io[io.index('label: "显存盘"'):io.index('label: "内存盘⇄盘"')]
+        io = core[core.index("private func ioVramRow"):core.index("private func ioBackingRow")]
+        blk = io[io.index('label: "显存盘"'):]
         for needle in ("readTint: cVram", "writeTint: cVram", "labelTint: cVram", "从显存盘读取（↑ 青蓝 #8fdfff", "往显存盘写入（↓ 青蓝 #8fdfff"):
             self.assertIn(needle, blk, needle)
         self.assertNotIn("cPurple", blk, "显存盘读写行不得再出现紫色")
         self.assertNotIn("cLightBlue", blk)
         self.assertNotIn("cOrange", blk)
-        self.assertIn("显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff", io)
+        self.assertIn("显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff", core)
         for needle in ('case "vram": return cVram',
                        'value: v.tierVramSummary, tint: cVram, id: "schedChipVram"',
                        'tint: cVram, progress: vramRatio, id: "heroTileVram"'):
@@ -7195,6 +7199,83 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn("正在更新显存卷守护…", seg)
         self.assertIn(".disabled(vol.installing)", head_re)
         self.assertIn("等待管理员授权并重启守护…", seg)
+
+    def test_u187_all_readwrite_cards_use_today_only(self):
+        """U187：读写卡全部读写量为当日口径；显存盘无当日统计时禁止回退显示开机累计。"""
+        core = read(SRC)
+        # I3 显存盘：无当日统计显示"今日 —"，不得出现"累计 "回退分支
+        self.assertIn('let vramTotalR = vv.todayHasStats ? "今日 " + fmtMiB(vv.todayReadMiB) : "今日 —"', core)
+        self.assertIn('let vramTotalW = vv.todayHasStats ? "今日 " + fmtMiB(vv.todayWriteMiB) : "今日 —"', core)
+        self.assertNotIn(': "累计 " + fmtMiB(vv.readBytes', core)
+        self.assertNotIn(': "累计 " + fmtMiB(vv.writeBytes', core)
+        self.assertIn('绝不回退显示开机累计值', core)
+        # I1/I2/I4 均为"今日 "前缀（逐实例核对，不抽样）；每行独立 helper 构造
+        core_seg = core[core.index('private func ioPhysDiskRow'):core.index('private func ioCard')]
+        io_seg = core[core.index('private func ioCard'):]
+        io_seg = io_seg[:io_seg.index('private func volumesCard')]
+        for helper in ("ioPhysDiskRow(m)", "ioLogicDiskRow(m)", "ioRamDiskRow(m, avgR: ramAvgR, avgW: ramAvgW)"):
+            self.assertIn(helper, io_seg, helper)
+        for needle in ('label: "总真实磁盘"', 'label: "此内存盘"',
+                       'label: "系统磁盘读写(逻辑)"'):
+            i = core_seg.index(needle)
+            block = core_seg[i:i + 420]
+            self.assertTrue('"今日 " + fmtMiB' in block or '"不可用"' in block,
+                            (needle, block[:180]))
+        # 显存盘行与内存盘⇄盘行各自独立 helper 构造，逐实例验证今日口径
+        vram_seg = core[core.index('private func ioVramRow'):core.index('private func ioBackingRow')]
+        self.assertIn('label: "显存盘"', vram_seg)
+        self.assertIn('read: mounted ? totalR : stateText', vram_seg)
+        self.assertIn('write: mounted ? totalW : stateText', vram_seg)
+        back_seg = core[core.index('private func ioBackingRow'):core.index('private func ioProcLiveSection')]
+        i = back_seg.index('label: "内存盘⇄盘"')
+        block = back_seg[i:i + 320]
+        self.assertIn('"今日 " + fmtMiB', block)
+        # ioCard 只做组装，逐个 helper 调用存在
+        for h in ('ioPhysDiskRow(m)', 'ioLogicDiskRow(m)', 'ioRamDiskRow(m, avgR: ramAvgR, avgW: ramAvgW)',
+                  'ioVramRow(mounted:', 'ioBackingRow(m)', 'ioProcLiveSection(m)'):
+            self.assertIn(h, io_seg, h)
+
+    def test_u188_logic_readwrite_row_wired_end_to_end(self):
+        """U188：系统逻辑磁盘读写行端到端接线：Engine 字段 → Swift Metrics → loadIO → UI。"""
+        ui = read(HELPER)
+        core = read(SRC)
+        # Engine：io_summary 输出逻辑当日口径，来源 proc_io.summary，失败保持 0 不回退物理值
+        for needle in ('"logic_today_read_mib": 0.0, "logic_today_write_mib": 0.0,',
+                       'out["logic_today_read_mib"] = round(float(ps.get("total_read_mib", 0.0) or 0.0), 2)',
+                       'out["logic_today_write_mib"] = round(float(ps.get("total_write_mib", 0.0) or 0.0), 2)',
+                       'ps = _proc_io_summary()'):
+            self.assertIn(needle, ui, needle)
+        # Swift：Metrics 字段 + loadIO 解析 + 死区比较 + UI 展示
+        for needle in ('var logicReadTodayMiB: Double = 0', 'var logicWriteTodayMiB: Double = 0',
+                       'var logicOK: Bool = false',
+                       'let logicR = (obj["logic_today_read_mib"] as? NSNumber)?.doubleValue',
+                       'let logicW = (obj["logic_today_write_mib"] as? NSNumber)?.doubleValue',
+                       'old.logicOK != logicOk', 'm.logicOK = logicOk',
+                       'label: "系统磁盘读写(逻辑)"',
+                       'm.logicReadTodayMiB)', 'm.logicWriteTodayMiB)'):
+            self.assertIn(needle, core, needle)
+        # 口径隔离：逻辑行不得复用 phys_ 字段，UI 不得把物理值当逻辑值展示
+        self.assertNotIn('logic_today_read_mib"] = float(ps.get("phys', ui)
+        self.assertNotIn('read: m.diskOK ? "今日 " + fmtMiB(m.diskReadTodayMiB) : "不可用",\n                    readSub: "进程逻辑口径"', core)
+
+    def test_u189_io_summary_logic_fields_are_today_and_nonnegative(self):
+        """U189：io_summary 逻辑字段为当日 rusage 累计、非负且与 proc_io.summary 同值。"""
+        spec = importlib.util.spec_from_file_location("wb_ui_io_logic", HELPER)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out = mod.io_summary()
+        for k in ("logic_today_read_mib", "logic_today_write_mib"):
+            self.assertIn(k, out, k)
+            self.assertIsInstance(out[k], (int, float), (k, out[k]))
+            self.assertGreaterEqual(out[k], 0, (k, out[k]))
+        proc = mod._proc_io_summary()
+        if proc.get("ok"):
+            self.assertEqual(out["logic_today_read_mib"],
+                             round(float(proc["total_read_mib"]), 2))
+            self.assertEqual(out["logic_today_write_mib"],
+                             round(float(proc["total_write_mib"]), 2))
+        # 逻辑与物理是两个独立口径：字段存在但不得强行相等（ CleanUp 与物理盘天然不同）
+        self.assertIn("phys_today_write_mib", out)
 
 
 if __name__ == "__main__":

@@ -1123,6 +1123,10 @@ def io_summary():
         "backing_to_disk_rate_mibps": 0.0, "backing_from_disk_rate_mibps": 0.0,
         "phys_today_read_mib": 0.0, "phys_today_write_mib": 0.0,
         "phys_read_rate_mibps": 0.0, "phys_write_rate_mibps": 0.0,
+        # 进程逻辑磁盘读写（rusage 级，与 CleanUp/活动监视器同源口径；当日累计）。
+        # 与 phys_* 物理块设备口径不同：逻辑量含页缓存重复写/内存盘写/写放大，
+        # 二者并列展示，禁止互相代替或当作同一指标。
+        "logic_today_read_mib": 0.0, "logic_today_write_mib": 0.0,
     }
     if not io:
         return out
@@ -1173,6 +1177,15 @@ def io_summary():
         br = io.backing_rate() if hasattr(io, "backing_rate") else {}
         out["backing_to_disk_rate_mibps"] = float(br.get("to_disk_mibps", 0.0) or 0.0)
         out["backing_from_disk_rate_mibps"] = float(br.get("from_disk_mibps", 0.0) or 0.0)
+    except Exception:
+        pass
+    # 进程逻辑口径：从同一次 proc_io.summary() 取当日总量，不额外起子进程。
+    # 失败时保持 0 并由 UI 显示"不可用"，不得回退用物理盘值冒充逻辑量。
+    try:
+        ps = _proc_io_summary()
+        if ps and ps.get("ok"):
+            out["logic_today_read_mib"] = round(float(ps.get("total_read_mib", 0.0) or 0.0), 2)
+            out["logic_today_write_mib"] = round(float(ps.get("total_write_mib", 0.0) or 0.0), 2)
     except Exception:
         pass
     return out
