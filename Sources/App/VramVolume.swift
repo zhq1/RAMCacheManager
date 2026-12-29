@@ -328,7 +328,13 @@ final class VramVolumeModel: ObservableObject {
                         return s
                     }
                     let t = lines.joined(separator: "；")
-                    self?.message = "安装未完成：\(t.isEmpty ? "已取消或授权失败" : String(t.prefix(120)))"
+                    if outText.contains("Brokered program policy check") || outText.contains("policy check unavailable") {
+                        // App 由受限会话启动时 AppleScript 授权代理不可用：给出可直接执行的终端命令，
+                        // 不再把重复 policy 报错截断后当作安装失败原因展示。
+                        self?.message = "授权代理不可用：请在终端执行 sudo launchctl kickstart -k system/local.wb.ram-vramfs 加载最新守护"
+                    } else {
+                        self?.message = "安装未完成：\(t.isEmpty ? "已取消或授权失败" : String(t.prefix(120)))"
+                    }
                 }
                 self?.lastSignature = ""
                 self?.refresh()

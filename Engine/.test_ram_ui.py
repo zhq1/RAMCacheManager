@@ -7346,6 +7346,13 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn('path.contains("RAMCacheManager/Partitions/")', body)
 
 
+    def test_u194_brokered_policy_error_gives_terminal_fallback(self):
+        """U194：AppleScript 授权代理不可用时给出可直接执行的 sudo kickstart 命令，不显示重复 policy 报错。"""
+        src = read(os.path.join(SOURCES, "App", "VramVolume.swift"))
+        self.assertIn('outText.contains("Brokered program policy check")', src)
+        self.assertIn("sudo launchctl kickstart -k system/local.wb.ram-vramfs", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
