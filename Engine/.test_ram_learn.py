@@ -873,5 +873,30 @@ class TestQuotaLearning(unittest.TestCase):
         self.assertIn("history", st)
         self.assertEqual(st["quota_shared_action"], "warming")
 
+    def test_q06_self_log_bounded_rotation_utf8_line_boundary(self):
+        """学习日志与 apps/social 同类有界截断：未超/超限/UTF-8 行边界逐点覆盖。"""
+        m = load_mod()
+        m.LOG = os.path.join(tempfile.mkdtemp(prefix="wb-learn-log-"), "self.log")
+        m.SELF_LOG_MAX_BYTES = 100
+        m.SELF_LOG_KEEP_BYTES = 40
+        with open(m.LOG, "wb") as f:
+            f.write(b"OLD" * 10)
+        self.assertFalse(m.rotate_self_log()["rotated"])
+        self.assertEqual(os.path.getsize(m.LOG), 30)
+        with open(m.LOG, "wb") as f:
+            f.write(b"0123456789" * 10)
+        r = m.rotate_self_log()
+        self.assertTrue(r["rotated"])
+        self.assertEqual(r["kept_bytes"], 40)
+        self.assertEqual(open(m.LOG, "rb").read(), b"0123456789" * 4)
+        m.SELF_LOG_MAX_BYTES = 200
+        m.SELF_LOG_KEEP_BYTES = 179
+        lines = ["第一行中文日志内容" * 3, "第二行中文日志内容" * 3, "第三行中文日志内容" * 3]
+        with open(m.LOG, "wb") as f:
+            f.write(("\n".join(lines) + "\n").encode("utf-8"))
+        r2 = m.rotate_self_log()
+        self.assertTrue(r2["rotated"])
+        self.assertEqual(open(m.LOG, "rb").read().decode("utf-8"), "\n".join(lines[1:]) + "\n")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

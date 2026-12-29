@@ -387,6 +387,10 @@ def rotate_self_log():
             else:
                 f.seek(max(0, os.path.getsize(LOG) - keep))
                 tail = f.read()
+        # 对齐到完整行首，避免从 UTF-8 多字节字符中间截断产生半个字符
+        nl = tail.find(b"\n")
+        if nl >= 0:
+            tail = tail[nl + 1:]
         tmp = LOG + ".wb_rotate.%d" % os.getpid()
         with open(tmp, "wb") as f:
             f.write(tail)

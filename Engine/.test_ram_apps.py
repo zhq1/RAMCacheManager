@@ -719,6 +719,17 @@ class TestPartitionSwitchCooldown(unittest.TestCase):
         self.assertEqual(r["kept_bytes"], 40)
         self.assertEqual(open(m.LOG, "rb").read(), b"0123456789" * 4)
 
+        # UTF-8 多行边界：截断不得落在中文字符中间，且保留完整尾部行
+        m.SELF_LOG_MAX_BYTES = 200
+        m.SELF_LOG_KEEP_BYTES = 179
+        lines = ["第一行中文日志内容" * 3, "第二行中文日志内容" * 3, "第三行中文日志内容" * 3]
+        with open(m.LOG, "wb") as f:
+            f.write(("\n".join(lines) + "\n").encode("utf-8"))
+        r2 = m.rotate_self_log()
+        self.assertTrue(r2["rotated"])
+        left = open(m.LOG, "rb").read().decode("utf-8")
+        self.assertEqual(left, "\n".join(lines[1:]) + "\n", left)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

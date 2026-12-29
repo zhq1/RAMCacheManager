@@ -48,6 +48,9 @@ SNAP = os.environ.get("WB_RAM_LEARN_SNAP",
                       os.path.join(RAM_HOME, "日志", "ram_learn.snap.json"))
 LOG = os.environ.get("WB_RAM_LEARN_LOG",
                      os.path.join(RAM_HOME, "日志", "ram_learn.log"))
+# 自身运行日志上限（落物理盘，仅保留完整尾部行，避免长期单调增长）
+SELF_LOG_MAX_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
+SELF_LOG_KEEP_BYTES = int(os.environ.get("WB_RAM_SELF_LOG_KEEP_BYTES", str(4 * 1024 * 1024)))
 DISK_ROOT = os.environ.get("WB_RAM_LEARN_DISK_ROOT",
                            os.path.join(RAM_HOME, "内存盘下沉"))
 WINDOW_SEC = int(os.environ.get("WB_RAM_LEARN_WINDOW", "60"))
@@ -152,9 +155,34 @@ PROTECTED_SUBSTR = (
 )
 
 
+def rotate_self_log():
+    """自身运行日志有界截断：超过上限保留尾部完整行，原子替换，失败不影响主流程。"""
+    try:
+        if not os.path.isfile(LOG) or os.path.getsize(LOG) < SELF_LOG_MAX_BYTES:
+            return {"rotated": False}
+        keep = max(0, int(SELF_LOG_KEEP_BYTES))
+        with open(LOG, "rb") as f:
+            if keep <= 0:
+                tail = b""
+            else:
+                f.seek(max(0, os.path.getsize(LOG) - keep))
+                tail = f.read()
+        nl = tail.find(b"\n")
+        if nl >= 0:
+            tail = tail[nl + 1:]
+        tmp = LOG + ".wb_rotate.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, LOG)
+        return {"rotated": True, "kept_bytes": len(tail)}
+    except OSError:
+        return {"rotated": False}
+
+
 def log(msg):
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        rotate_self_log()
         with open(LOG, "a", encoding="utf-8") as f:
             f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
     except OSError:
