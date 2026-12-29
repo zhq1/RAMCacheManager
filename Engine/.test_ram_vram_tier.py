@@ -975,5 +975,37 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(src), "VRAM 丢失后必须重建可写目录")
 
 
+    def test_t31_wechat_service_article_images_to_vram(self):
+        """T31：服务号文章图片（HttpResource 纯图片）直放显存；本地化文本目录留盘。"""
+        m, t = self.social, self.tier
+        orig_running = m.identity_running_map
+        self.addCleanup(setattr, m, "identity_running_map", orig_running)
+        m.identity_running_map = lambda roots: {}
+        doc = os.path.join(self.home, "Library/Containers/com.tencent.xinWeChat.inst",
+                           "Data/Documents/xwechat_files")
+        img = os.path.join(doc, "wxid_a1", "cache/2026-12/HttpResource")
+        txt = os.path.join(doc, "wxid_a1", "cache/2026-11/HttpResource")
+        os.makedirs(img, exist_ok=True)
+        os.makedirs(txt, exist_ok=True)
+        for i in range(10):
+            with open(os.path.join(img, "%032x" % (i + 1)), "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0" + b"IMG" * 40)
+        with open(os.path.join(txt, "zh.txt"), "wb") as f:
+            f.write(b"localized text")
+
+        rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        self.assertTrue(os.path.islink(img), "服务号图片应直放显存")
+        self.assertTrue(os.path.isdir(img))
+        self.assertIn("_direct", os.readlink(img))
+        self.assertFalse(os.path.islink(txt), "本地化目录不得纳管")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "内存盘社交数据",
+                                                     "wechat-inst", "cache")),
+                         "不得落 SSD backing")
+        smap = json.load(open(t.social_map_path(), encoding="utf-8"))
+        self.assertTrue(any(v.get("direct") and "HttpResource" in v.get("rel", "")
+                            for v in smap.values() if isinstance(v, dict)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

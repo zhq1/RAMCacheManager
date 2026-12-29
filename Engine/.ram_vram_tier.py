@@ -1245,7 +1245,13 @@ def _social_direct_entries(m, run, now):
         rkey = r["key"]
         if run.get(rkey):
             continue  # 应用运行中不改链，退出后下轮自动迁入
-        for d in c.wechat_vram_direct_dirs(r.get("data_root"), r.get("annex")):
+        dirs = list(c.wechat_vram_direct_dirs(r.get("data_root"), r.get("annex")))
+        try:
+            # 服务号文章图片（HttpResource 纯图片目录）同样直放显存，避免浏览服务号狂写 SSD
+            dirs += c.wechat_http_image_dirs(r.get("data_root"))
+        except Exception:
+            pass
+        for d in dirs:
             src = d["path"]
             try:
                 newest = 0.0

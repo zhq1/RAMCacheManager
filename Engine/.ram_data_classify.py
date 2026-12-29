@@ -289,6 +289,74 @@ def wechat_vram_direct_dirs(data_root, annex=None):
     return out
 
 
+def is_http_image_resource_dir(path, max_files=200, min_image_ratio=0.95, min_files=8):
+    """判定微信 cache/<YYYY-MM>/HttpResource 是否为纯图片下载缓存（服务号文章图片）。
+
+    旧规则把 HttpResource 整体当本地化资源排除在内存/显存盘之外；实测近 20min
+    新增 477 个文件为 463 JPEG + 14 PNG（32 位哈希命名），属于服务号文章图片，
+    浏览即重写 SSD。仅当采样 ≥95% 为图片魔数且无 SQLite/MMKV/plist/文本本地化
+    文件时才允许迁往显存盘；含本地化文本/状态文件的目录一律留物理盘。
+    """
+    total = 0
+    images = 0
+    for dp, dns, fns in os.walk(path, followlinks=False):
+        dns[:] = [d for d in dns if d not in (".TemporaryItems", ".Trashes")]
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            try:
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    continue
+                ck = sniff_file(fp, limit=32)
+            except OSError:
+                continue
+            total += 1
+            if ck in ("image", "riff"):
+                images += 1
+            elif ck in ("sqlite", "mmkv", "plist", "text", "json", "html", "xml",
+                        "gzip", "zstd", "zip", "wasm", "binary", "unknown"):
+                return False, "non-image:" + ck
+            if total >= max_files:
+                break
+        if total >= max_files:
+            break
+    if total < min_files or images / float(total) < min_image_ratio:
+        return False, "image_ratio=%.2f/%d" % (images / max(1, total), total)
+    return True, "image:%d/%d" % (images, total)
+
+
+def wechat_http_image_dirs(data_root):
+    """枚举微信各账号 cache/<YYYY-MM>/HttpResource 中确认为纯图片下载的目录。"""
+    out = []
+    if not os.path.isdir(data_root or ""):
+        return out
+    try:
+        accts = sorted(os.listdir(data_root))
+    except OSError:
+        return out
+    for acct in accts:
+        if not acct.startswith("wxid_"):
+            continue
+        cdir = os.path.join(data_root, acct, "cache")
+        if not os.path.isdir(cdir):
+            continue
+        try:
+            months = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for month in months:
+            p = os.path.join(cdir, month, "HttpResource")
+            if os.path.islink(p):
+                # 已迁移目录：保留入选以便悬空自愈/容量校验
+                out.append({"uid": acct, "rel": "cache/" + month + "/HttpResource", "path": p})
+                continue
+            if not os.path.isdir(p):
+                continue
+            ok, _ = is_http_image_resource_dir(p)
+            if ok:
+                out.append({"uid": acct, "rel": "cache/" + month + "/HttpResource", "path": p})
+    return out
+
+
 def _plan_wechat():
     rows = []
     try:

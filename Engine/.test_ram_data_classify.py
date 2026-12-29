@@ -128,5 +128,34 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(m.wechat_vram_direct_dirs("/nonexistent", {}), [])
 
 
+    def test_k05_http_resource_image_only_acceptance(self):
+        """K05：HttpResource 仅纯图片目录（服务号文章图片）直放显存；含本地化文本/DB 拒绝。"""
+        m = self.m
+        data = os.path.join(self.root, "xwechat_files")
+        acct = os.path.join(data, "wxid_test1")
+        img = os.path.join(acct, "cache/2026-12/HttpResource")
+        text = os.path.join(acct, "cache/2026-11/HttpResource")
+        os.makedirs(img, exist_ok=True)
+        os.makedirs(text, exist_ok=True)
+        for i in range(10):
+            with open(os.path.join(img, "%032x" % (i + 1)), "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0" + b"IMG" * 20)
+        for name, body in (("zh.txt", b"\xe4\xb8\xad\xe6\x96\x87"),
+                           ("en.txt", b"localization text")):
+            with open(os.path.join(text, name), "wb") as f:
+                f.write(body)
+        ok, why = m.is_http_image_resource_dir(img)
+        self.assertTrue(ok, why)
+        ok2, _ = m.is_http_image_resource_dir(text)
+        self.assertFalse(ok2)
+        got = m.wechat_http_image_dirs(data)
+        self.assertEqual([(d["uid"], d["rel"]) for d in got],
+                         [("wxid_test1", "cache/2026-12/HttpResource")])
+        with open(os.path.join(img, "state.db"), "wb") as f:
+            f.write(b"SQLite format 3\x00" + b"0" * 64)
+        ok3, _ = m.is_http_image_resource_dir(img)
+        self.assertFalse(ok3, "混入数据库必须拒绝整目录")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
