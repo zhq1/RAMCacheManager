@@ -49,6 +49,9 @@ STATE="${WB_RAM_STATE_FILE:-$RAM_HOME/logs/chrome_ram_disk.state}"
 # 学习状态与容量状态同目录，测试隔离 WB_RAM_STATE_FILE 时自动隔离学习输入
 LEARN_STATE="${WB_RAM_LEARN_STATE:-$(dirname "$STATE")/ram_learn.state}"
 LOG="$RAM_HOME/logs/chrome_ram_disk.log"
+# 自身运行日志有界：超过 8MiB 按 UTF-8 行边界保留尾部 4MiB，避免长期单调增长
+LOG_MAX_BYTES="${WB_RAM_CHROME_LOG_MAX_BYTES:-8388608}"
+LOG_KEEP_BYTES="${WB_RAM_CHROME_LOG_KEEP_BYTES:-4194304}"
 DEFAULT_DIR="$HOME/Library/Application Support/Google/Chrome"
 TIER_STEP_MIB="${WB_RAM_TIER_STEP_MIB:-8}"   # 自适应档位的最大步长上限
 TIER_MIN_MIB="${WB_RAM_TIER_MIN_MIB:-1}"
@@ -112,6 +115,26 @@ PY
 log() {
   mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
   printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null || true
+  local sz
+  sz="$(/usr/bin/stat -f%z "$LOG" 2>/dev/null || echo 0)"
+  if [ "${sz:-0}" -ge "$LOG_MAX_BYTES" ]; then
+    python3 -B -c '
+import os, sys
+p, keep = sys.argv[1], max(0, int(sys.argv[2]))
+with open(p, "rb") as f:
+    f.seek(0, os.SEEK_END)
+    end = f.tell()
+    f.seek(max(0, end - keep))
+    tail = f.read()
+nl = tail.find(b"\n")
+if nl >= 0:
+    tail = tail[nl + 1:]
+tmp = p + ".wb_rotate.%d" % os.getpid()
+with open(tmp, "wb") as f:
+    f.write(tail)
+os.replace(tmp, p)
+' "$LOG" "$LOG_KEEP_BYTES" 2>/dev/null || true
+  fi
 }
 
 mib_or_zero() {

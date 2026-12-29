@@ -1977,5 +1977,54 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(left, "\n".join(lines[1:]) + "\n", left)
 
 
+class TestDemoteDanglingHeal(unittest.TestCase):
+    """下沉软链自愈：仅清 .wb_disk_cache 断链，有效链与非托管链不动。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_mod("wb_ram_social_demote_test")
+
+    def test_s73_heal_demote_dangling_links_selective(self):
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-demote-heal-")
+        try:
+            ram = os.path.join(tmp, "mp")
+            disk = os.path.join(tmp, ".wb_disk_cache")
+            os.makedirs(os.path.join(ram, "Pic", "2026-12", "Thumb"))
+            os.makedirs(os.path.join(disk, "Pic", "2026-12", "Thumb"))
+            thumb_ram = os.path.join(ram, "Pic", "2026-12", "Thumb")
+            thumb_disk = os.path.join(disk, "Pic", "2026-12", "Thumb")
+            with open(os.path.join(thumb_disk, "ok.jpg"), "wb") as f:
+                f.write(b"JPG")
+            os.symlink(os.path.join(thumb_disk, "ok.jpg"), os.path.join(thumb_ram, "ok.jpg"))
+            os.symlink(os.path.join(thumb_disk, "gone.jpg"), os.path.join(thumb_ram, "gone.jpg"))
+            os.symlink(os.path.join(tmp, "other_missing.jpg"), os.path.join(thumb_ram, "other.jpg"))
+            with open(os.path.join(thumb_ram, "plain.jpg"), "wb") as f:
+                f.write(b"RAW")
+            r = {"key": "qq", "mount": ram}
+            with mock.patch.object(m, "mounted", return_value=True):
+                fixed = m.heal_demote_dangling_links(r)
+            self.assertEqual(fixed, 1)
+            self.assertFalse(os.path.lexists(os.path.join(thumb_ram, "gone.jpg")))
+            self.assertTrue(os.path.islink(os.path.join(thumb_ram, "ok.jpg")))
+            self.assertTrue(os.path.islink(os.path.join(thumb_ram, "other.jpg")))
+            self.assertTrue(os.path.isfile(os.path.join(thumb_ram, "plain.jpg")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_s74_heal_demote_dangling_links_unmounted_noop(self):
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-demote-unmounted-")
+        try:
+            mp = os.path.join(tmp, "mp")
+            os.makedirs(mp)
+            os.symlink(os.path.join(tmp, ".wb_disk_cache", "gone.jpg"), os.path.join(mp, "gone.jpg"))
+            with mock.patch.object(m, "mounted", return_value=False):
+                self.assertEqual(m.heal_demote_dangling_links({"key": "qq", "mount": mp}), 0)
+            self.assertTrue(os.path.islink(os.path.join(mp, "gone.jpg")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

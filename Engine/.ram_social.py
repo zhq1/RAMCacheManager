@@ -917,6 +917,36 @@ def heal_dangling_links(r):
     return fixed
 
 
+def heal_demote_dangling_links(r):
+    """清理容器内内存盘中由 .ram_learn.py demote_file 留下的悬空下沉软链。
+
+    仅删除指向 .wb_disk_cache 且目标已不存在的断链（QQ 聊天图片加载失败根因之一）：
+    有效下沉链、非 .wb_disk_cache 软链、未挂载卷一律不动；不跟随目录软链。
+    """
+    mp = r["mount"]
+    if not mounted(mp):
+        return 0
+    fixed = 0
+    for dp, dirs, files in os.walk(mp, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dp, d))]
+        for name in files:
+            p = os.path.join(dp, name)
+            if not os.path.islink(p):
+                continue
+            try:
+                target = os.readlink(p)
+            except OSError:
+                continue
+            if ".wb_disk_cache" not in target or os.path.exists(p):
+                continue
+            try:
+                os.unlink(p)
+                fixed += 1
+            except OSError:
+                pass
+    return fixed
+
+
 def _restore_fallback_links(r):
     """按卸载期间记录的回退清单精确恢复托管软链，避免嵌套链因不跟随 symlink 扫描而丢失。"""
     mp = r["mount"]
@@ -3117,6 +3147,9 @@ def daemon():
                     n = heal_dangling_links(r)
                     if n:
                         log("HEAL_DANGLING %s %d" % (r["key"], n))
+                    nd = heal_demote_dangling_links(r)
+                    if nd:
+                        log("HEAL_DEMOTE_DANGLING %s %d" % (r["key"], nd))
                     if not exact_run.get(r["key"]):
                         n4 = restore_disabled_targets(r)
                         if n4:
