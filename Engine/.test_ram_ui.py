@@ -7334,6 +7334,18 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertTrue(any("Text(" in ln for ln in hits), hits)
 
 
+    def test_u193_collect_volumes_includes_volatile_logs_ram_disk(self):
+        """U193：collectVolumes 必须计入 WBVolatileLogs ram:// 卷，面板内存盘总量与物理内存占用不漏算。"""
+        app = read_app()
+        start = app.index("func collectVolumes()")
+        end = app.index("/// 真实虚拟内存与物理内存采样", start)
+        body = app[start:end]
+        self.assertIn('path.contains("RAMCacheManager/WBVolatileLogs")', body)
+        self.assertIn('name = "易失日志卷"', body)
+        self.assertIn('path.hasSuffix("/.wx_ramdisk")', body)
+        self.assertIn('path.contains("RAMCacheManager/Partitions/")', body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
