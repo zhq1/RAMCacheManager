@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var panel: WidgetPanel?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
+    private var otherAppActivateObserver: Any?
     private var desktopWidgetPinned = false
     private var statusPeekVisible = false
     private var timer: Timer?
@@ -48,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupMenuBar()
         setupMainWindow()
         installOutsideClickMonitors()
+        installOtherAppActivateObserver()
         startTimers()
         DaemonSupervisor.shared.start()
         NotificationCenter.default.addObserver(
@@ -111,9 +113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.setFrameAutosaveName("RAMCacheManagerMainWindowV6")
         w.title = "RAMCacheManager"
         w.appearance = NSAppearance(named: .darkAqua)
-        // 主窗口默认置顶：桌面控件处于 floating 层，主窗口若不提层会被其遮住。
-        // 设略高于 floating 的层级，保证主窗口始终遮住桌面控件。
-        w.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        // 主窗口默认普通层：其它软件窗口可正常盖住本软件，不再永久置顶干扰其它应用。
+        // 仅在用户点击/唤起本软件内容时才临时提升（见 raiseOwnWindowsForInteraction）。
+        w.level = .normal
         // 透明内容区：多彩/液态玻璃背景与「全局不透明度」可透出桌面（标题栏仍由系统绘制）
         w.isOpaque = false
         w.backgroundColor = .clear
@@ -175,30 +177,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setStatusPeekVisible(!statusPeekVisible)
     }
 
-    /// CleanUp 式交互：点击状态栏图标展示桌面控件，点击图标与面板之外任意位置自动隐藏
+    /// CleanUp 式交互：点击状态栏图标展示桌面控件，点击图标与面板之外任意位置自动隐藏。
+    /// 同时承担窗口层级仲裁：点到本软件内容才置顶，点到其它软件立即置底。
     private func installOutsideClickMonitors() {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         let handle: (NSEvent) -> Void = { [weak self] _ in
-            guard let self = self, self.statusPeekVisible else { return }
+            guard let self = self else { return }
             let pt = NSEvent.mouseLocation
-            let panelFrame = self.panel?.frame
-            var statusRect: NSRect?
-            if let button = self.statusItem?.button, let win = button.window {
-                statusRect = win.convertToScreen(button.convert(button.bounds, to: nil))
-            }
-            guard shouldHideDesktopWidget(clickPoint: pt, panelFrame: panelFrame,
-                                          statusRect: statusRect) else { return }
-            // 只关闭临时悬浮 peek；常驻 pinned 与 peek 相互独立，点外不得关闭常驻卡片
-            let next = nextWidgetVisibilityAfterOutsideClick(
-                pinned: self.desktopWidgetPinned, peek: self.statusPeekVisible)
-            self.desktopWidgetPinned = next.pinned
-            if next.peek != self.statusPeekVisible { self.setStatusPeekVisible(next.peek) }
+            self.handleOutsideInteraction(clickPoint: pt)
         }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle)
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
             handle(event)
             return event
         }
+    }
+
+    /// 其它应用被激活（含 Cmd+Tab / 点击其它窗口 / Dock 切换）时立即置底，不依赖本应用失活通知。
+    private func installOtherAppActivateObserver() {
+        otherAppActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            self.lowerOwnWindowsForOtherApp()
+        }
+    }
+
+    /// 外部点击仲裁：先按点击点决定层级，再处理 peek 自动隐藏。逐点覆盖，不抽样。
+    private func handleOutsideInteraction(clickPoint pt: NSPoint) {
+        let mainFrame = window?.frame
+        let panelFrame = panel?.frame
+        var statusRect: NSRect?
+        if let button = statusItem?.button, let win = button.window {
+            statusRect = win.convertToScreen(button.convert(button.bounds, to: nil))
+        }
+        if shouldLowerOwnWindowsForOutsideClick(clickPoint: pt, mainFrame: mainFrame,
+                                                panelFrame: panelFrame, statusRect: statusRect) {
+            lowerOwnWindowsForOtherApp()
+            guard statusPeekVisible else { return }
+        } else {
+            // 点在自身窗口/状态栏：仅本软件内容被交互，才允许提升到浮动层
+            raiseOwnWindowsForInteraction()
+            guard statusPeekVisible else { return }
+        }
+        guard shouldHideDesktopWidget(clickPoint: pt, panelFrame: panelFrame,
+                                      statusRect: statusRect) else { return }
+        // 只关闭临时悬浮 peek；常驻 pinned 与 peek 相互独立，点外不得关闭常驻卡片
+        let next = nextWidgetVisibilityAfterOutsideClick(
+            pinned: desktopWidgetPinned, peek: statusPeekVisible)
+        desktopWidgetPinned = next.pinned
+        if next.peek != statusPeekVisible { setStatusPeekVisible(next.peek) }
+    }
+
+    /// 其它软件获得焦点/被点击：主窗口回落普通层，桌面控件回落桌面层。
+    private func lowerOwnWindowsForOtherApp() {
+        if let w = window, w.level != .normal { w.level = .normal }
+        panel?.lowerToDesktopLayer()
+    }
+
+    /// 用户点击本软件内容：主窗口临时升至浮动上层，桌面控件按既有点击置顶逻辑处理。
+    private func raiseOwnWindowsForInteraction() {
+        guard ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false) else { return }
+        if let w = window, w.level != Self.raisedWindowLevel { w.level = Self.raisedWindowLevel }
+    }
+
+    static var raisedWindowLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
     }
 
     func setDesktopWidgetPinned(_ visible: Bool) {
@@ -425,6 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if window == nil || !(window?.isVisible ?? false) {
             setupMainWindow()
         }
+        if let w = window, w.level != Self.raisedWindowLevel { w.level = Self.raisedWindowLevel }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -444,6 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+        if let o = otherAppActivateObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); otherAppActivateObserver = nil }
         timer?.invalidate()
         runtimeIOTimer?.invalidate()
         ioTimer?.invalidate()

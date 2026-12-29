@@ -5698,7 +5698,7 @@ class TestWidgetTopAndCopyAudit(RamUiTestBase):
                        "var isDesktopWidgetVisible: Bool { desktopWidgetPinned || statusPeekVisible }",
                        "func setDesktopWidgetPinned(_ visible: Bool)",
                        "func setStatusPeekVisible(_ visible: Bool)",
-                       "guard let self = self, self.statusPeekVisible else { return }",
+                       "guard statusPeekVisible else { return }",
                        "NotificationCenter.default.post(name: .wbDesktopWidgetVisibilityChanged, object: desktopWidgetPinned)",
                        "NotificationCenter.default.post(name: .wbDesktopWidgetVisibilityChanged"):
             self.assertIn(needle, app, needle)
@@ -7276,6 +7276,62 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
                              round(float(proc["total_write_mib"]), 2))
         # 逻辑与物理是两个独立口径：字段存在但不得强行相等（ CleanUp 与物理盘天然不同）
         self.assertIn("phys_today_write_mib", out)
+
+
+    def test_u190_window_level_click_to_raise_other_app_to_lower_decision_matrix(self):
+        """U190：窗口层级决策矩阵 2x2 + 外部点击判据逐点，禁止只测首个。"""
+        core = read(SRC)
+        app = read(os.path.join(SOURCES, "App", "AppDelegate.swift"))
+        # 判据函数与决策函数存在，且自检覆盖组合数逐项列全
+        for needle in ("func shouldLowerOwnWindowsForOutsideClick(",
+                       "func ownWindowLevelRaised(",
+                       "ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false)",
+                       "ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: false)",
+                       "ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: true)",
+                       "ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: true)",
+                       "SELFTEST_FAIL_PANEL level_decision",
+                       "SELFTEST_FAIL_PANEL outside_lower"):
+            self.assertIn(needle, core, needle)
+        # 外部点击判据 5 个逐点：主窗口内/面板内/状态栏内/空白处/屏幕外
+        seg = core[core.index("    // 外部交互判据逐点"):core.index("    // 层级决策逐组合")]
+        self.assertEqual(seg.count("shouldLowerOwnWindowsForOutsideClick("), 5, seg)
+        self.assertEqual(seg.count("NSPoint(x:"), 5, seg)
+
+    def test_u191_main_window_no_longer_permanently_floating(self):
+        """U191：主窗口默认普通层；其它应用激活/外部点击置底；本软件内容点击置顶。"""
+        app = read(os.path.join(SOURCES, "App", "AppDelegate.swift"))
+        # 旧永久置顶实现必须移除
+        self.assertNotIn("NSWindow.Level.floating.rawValue + 1)\n", app.split("setupMainWindow()")[0][-200:])
+        setup = app[app.index("    private func setupMainWindow()"):app.index("    func windowWillClose")]
+        self.assertIn("w.level = .normal", setup)
+        self.assertNotIn("w.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)", setup)
+        # 三级联：workspace 激活监听 / 置底 helper / 置顶 helper / 清理 observer
+        for needle in ("private var otherAppActivateObserver: Any?",
+                       "installOtherAppActivateObserver()",
+                       "NSWorkspace.didActivateApplicationNotification",
+                       "NSWorkspace.applicationUserInfoKey",
+                       "app.processIdentifier != ProcessInfo.processInfo.processIdentifier",
+                       "private func lowerOwnWindowsForOtherApp()",
+                       "if let w = window, w.level != .normal { w.level = .normal }",
+                       "panel?.lowerToDesktopLayer()",
+                       "private func raiseOwnWindowsForInteraction()",
+                       "guard ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false) else { return }",
+                       "if let w = window, w.level != Self.raisedWindowLevel { w.level = Self.raisedWindowLevel }",
+                       "NSWorkspace.shared.notificationCenter.removeObserver(o)",
+                       "handleOutsideInteraction(clickPoint: pt)"):
+            self.assertIn(needle, app, needle)
+        # 手动唤起主窗口也走同一提升口径，不绕过层级仲裁
+        show = app[app.index("    @objc private func showWindow()"):app.index("    @objc private func toggleDesktopWidget()")]
+        self.assertIn("Self.raisedWindowLevel", show)
+
+    def test_u192_window_layer_copy_declares_other_app_auto_lower(self):
+        """U192：设置页文案逐处声明新层级语义，两处实例都覆盖。"""
+        view = read(os.path.join(SOURCES, "Views", "ContentView.swift"))
+        hits = [ln for ln in view.splitlines()
+                if ("其它软件窗口被激活/拖到前方" in ln or "其它软件被激活/拖到前方" in ln)]
+        self.assertGreaterEqual(len(hits), 2, hits)
+        self.assertTrue(any(".help(" in ln for ln in hits), hits)
+        self.assertTrue(any("Text(" in ln for ln in hits), hits)
 
 
 if __name__ == "__main__":
