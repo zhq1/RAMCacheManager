@@ -252,13 +252,14 @@ class VramfsDaemon(object):
             return True
         try:
             os.makedirs(self.mount_point, exist_ok=True)
-            # 64KiB rsize/wsize 与显存块对齐（单块单 RPC，小图/日志延迟低）；
+            # 256KiB rsize/wsize：服务端全局锁串行化下，单 740MiB 批量迁移从 11658 次
+            # 64KiB RPC 降到约 3000 次，显著压缩排队时长；VramStore 按 64KiB 块写入无尺寸假设。
             # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动。
-            # hard + timeo=30(3s) + retrans=8：环回短时 RPC 排队/抖动由客户端静默重试恢复，
-            # 避免默认 60s 超时后弹「服务连接已中断」；服务端另有 TCP 保活与慢 RPC 日志。
+            # hard + timeo=100(10s) + retrans=5：实测慢 RPC 达 2–7s，原 timeo=30(3s)
+            # 会触发 macOS「服务器连接已中断」弹窗；10s 静默重试窗口覆盖批量迁移尖峰。
             opts = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
-                    "hard,timeo=30,retrans=8,"
-                    "noatime,nodiratime,actimeo=2,rsize=65536,wsize=65536"
+                    "hard,timeo=100,retrans=5,"
+                    "noatime,nodiratime,actimeo=2,rsize=262144,wsize=262144"
                     % (self.mount_port, self.nfs_port))
             r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
                                capture_output=True, text=True, timeout=25)

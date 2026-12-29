@@ -719,7 +719,7 @@ class VramfsTests(unittest.TestCase):
         dm = load("wb_vramfs_daemon_v23", ".ram_vramfs_daemon.py")
         src = open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8").read()
         self.assertIn("noatime,nodiratime,actimeo=2", src)
-        self.assertIn("rsize=65536,wsize=65536", src)
+        self.assertIn("rsize=262144,wsize=262144", src)
         self.assertEqual(hasattr(dm.VramfsDaemon, "read_demand"), True)
 
     # --- V24 配额变更迟滞：杜绝 96/128/160 秒级来回抖动 ---
@@ -937,7 +937,8 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
         self.assertIn("slow rpc", src)
         self.assertIn("conn closed", src)
         dsrc = open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8").read()
-        self.assertIn("hard,timeo=30,retrans=8", dsrc)
+        self.assertIn("hard,timeo=100,retrans=5", dsrc)
+        self.assertIn("rsize=262144,wsize=262144", dsrc)
 
 
     def test_v30_auth_unix_ownership_allows_client_delete(self):

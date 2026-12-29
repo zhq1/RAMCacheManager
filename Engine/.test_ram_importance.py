@@ -428,6 +428,61 @@ class ImportanceTests(unittest.TestCase):
             {"/src/chat": {"direct": True, "target": chat}}, self.now,
             dry_run=True, min_interval=0)["deleted"], 0)
 
+    # ---------- G19：悬空显存直放软链自愈（Chrome 下载挂起回归） ----------
+    def test_g19_repair_dangling_vram_links(self):
+        t = self.tier
+        vgen = os.path.join(self.vram, "_social", t.GENERAL_DIR) + os.sep
+        app = os.path.join(self.home, "Library/Application Support/Google/Chrome")
+        # 1) 有回滚备份：恢复原目录内容
+        with_bak = os.path.join(app, "Safe Browsing")
+        os.makedirs(with_bak + ".wb_direct_bak", exist_ok=True)
+        self._mk(with_bak + ".wb_direct_bak", "sb.dat", b"safe-browsing-db")
+        os.symlink(os.path.join(vgen, "deadbeef"), with_bak)
+        # 2) 无回滚备份：重建真实空目录，消除 ENOENT
+        no_bak = os.path.join(app, "Crashpad")
+        os.symlink(os.path.join(vgen, "cafebabe"), no_bak)
+        # 3) 健康软链不得被改动
+        healthy = os.path.join(app, "Cache")
+        target = os.path.join(vgen, "live")
+        os.makedirs(target, exist_ok=True)
+        os.symlink(target, healthy)
+        rep = t.repair_dangling_vram_links(home=self.home, now=self.now,
+                                           dry_run=True, force=True)
+        self.assertEqual(len(rep), 2)
+        self.assertTrue(os.path.islink(with_bak))
+        rep = t.repair_dangling_vram_links(home=self.home, now=self.now, force=True)
+        self.assertEqual(len(rep), 2, "恰好修复 2 条悬空软链: %r" % (rep,))
+        self.assertTrue(os.path.isdir(with_bak))
+        self.assertFalse(os.path.islink(with_bak))
+        self.assertEqual(open(os.path.join(with_bak, "sb.dat"), "rb").read(), b"safe-browsing-db")
+        self.assertTrue(os.path.isdir(no_bak) and not os.path.islink(no_bak))
+        self.assertTrue(os.path.islink(healthy) and os.readlink(healthy) == target)
+        self.assertEqual(t.repair_dangling_vram_links(home=self.home, now=self.now, force=True), [])
+
+    # ---------- G20：浏览器安全/崩溃基础设施禁止直放显存 ----------
+    def test_g20_critical_browser_dirs_never_general_direct(self):
+        m = self.social
+        t = self.tier
+        orig_roots = m.roots
+        orig_running = m.identity_running_map
+        self.addCleanup(setattr, m, "roots", orig_roots)
+        self.addCleanup(setattr, m, "identity_running_map", orig_running)
+        m.roots = lambda: []
+        m.identity_running_map = lambda roots: {}
+        chrome = os.path.join(self.home, "Library/Application Support/Google/Chrome")
+        for name in ("Safe Browsing", "Crashpad", "CertificateRevocation",
+                     "ShaderCache", "OptimizationHints"):
+            d = os.path.join(chrome, name)
+            self._mk(d, "a.jpg", JPG)
+            self._mk(d, "b.png", PNG)
+            self._mk(d, "c.dat", b"x" * 700000)
+            rep = self.imp.score_directory(d, now=self.now)
+            self.assertEqual(rep["tier"], self.imp.CACHE, name)
+            self.assertLessEqual(rep["importance"], 35, name)
+        entries = t._general_direct_entries(m, {}, self.now)
+        self.assertEqual(entries, [], "安全/崩溃目录禁止直放显存: %r" %
+                         [e["path"] for e in entries])
+
     # ---------- G16：保护证据逐实例一票否决 ----------
     def test_g16_persist_veto_per_instance(self):
         cases = (

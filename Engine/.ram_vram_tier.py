@@ -58,6 +58,17 @@ BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，�
 BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
 LEARN_KEEP_SEC = 7 * 86400.0
 REPO_BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep + "build"
+# 浏览器安全/崩溃上报/证书校验基础设施：体积小、必须留盘，禁止改链到易失显存，
+# 否则悬空软链会令下载安全校验与崩溃上报挂起（Chrome 下载永久停留在「下载中」）。
+CRITICAL_APP_DIRS = frozenset((
+    "safe browsing", "crashpad", "certificaterevocation", "shadercache",
+    "optimizationhints", "filetypepolicies", "pkimetadata", "crowd deny",
+    "safetytips", "sslerrorassistant", "firstpartysets", "meipreload",
+    "actor safetylists", "amount extraction heuristic regexes",
+    "privacy sandbox attestations preloaded", "origintrials",
+))
+DANGLING_REPAIR_TTL_SEC = 300.0
+_LAST_DANGLING_REPAIR = [0.0]
 
 SENSITIVE_TOKENS = (
     "cookie", "preference", "keychain", "login", "account", "token", "secret",
@@ -1450,6 +1461,8 @@ def _general_direct_entries(m, run, now, seen_src=None):
         base_low = os.path.basename(src).lower()
         if base_low in ("cache", "caches", "temp", "tmp"):
             continue
+        if base_low in CRITICAL_APP_DIRS:
+            continue
         chat_segs = ("message", "bubble", "thumb", "imagetemp", "emoticon",
                      "sns", "weappicon", "head_image", "msg", "attach")
         if any("/" + seg + "/" in low + "/" for seg in chat_segs):
@@ -1735,6 +1748,56 @@ def social_candidate_entries(m=None, running_map=None, allow_running_cache=True)
     return out
 
 
+def repair_dangling_vram_links(home=None, now=None, dry_run=False, force=False):
+    """自愈指向显存 `_importance` 但目标已丢失的悬空软链（不依赖 smap 记录）。
+
+    显存服务重启/配额回缩后，未登记在 social_vram_map 的旧软链会悬空；
+    浏览器安全校验、崩溃上报等目录一旦悬空会让下载永久停留在「下载中」。
+    存在 `.wb_direct_bak` 时无损回滚，否则重建空真实目录。
+    """
+    now = time.time() if now is None else now
+    if not force and now - _LAST_DANGLING_REPAIR[0] < DANGLING_REPAIR_TTL_SEC:
+        return []
+    _LAST_DANGLING_REPAIR[0] = now
+    home = os.path.abspath(os.path.expanduser(home or os.environ.get("WB_SOCIAL_HOME") or "~"))
+    vgen = os.path.join(social_vram_root(), GENERAL_DIR) + os.sep
+    roots = (os.path.join(home, "Library", "Application Support"),
+             os.path.join(home, "Library", "Containers"))
+    repaired = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for parent, dirs, files in os.walk(root, followlinks=False):
+            if parent[len(root):].count(os.sep) > 3:
+                dirs[:] = []
+                continue
+            for name in list(dirs) + list(files):
+                p = os.path.join(parent, name)
+                if not os.path.islink(p) or os.path.exists(p):
+                    continue
+                try:
+                    tgt = os.readlink(p)
+                except OSError:
+                    continue
+                if not tgt.startswith(vgen):
+                    continue
+                if dry_run:
+                    repaired.append((p, "dry_run"))
+                    continue
+                bak = p + ".wb_direct_bak"
+                try:
+                    os.unlink(p)
+                    if os.path.isdir(bak):
+                        os.rename(bak, p)
+                        repaired.append((p, "restore_bak"))
+                    else:
+                        os.makedirs(p, exist_ok=True)
+                        repaired.append((p, "recreate_empty"))
+                except OSError as e:
+                    repaired.append((p, "error:%r" % (e,)))
+    return repaired
+
+
 def social_enforce(now=None, dry_run=False, active=None, actions=None,
                    errors=None, skipped=None):
     """把 QQ/微信可重建 cache/log 与冷图片迁至显存卷，减少 .wx_ramdisk 对真实 RAM 的预占。
@@ -1755,6 +1818,12 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             or os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1"):
         return {"candidates": 0, "placed": 0, "demand_mib": 0.0,
                 "actions": actions, "errors": errors, "skipped": skipped}
+    try:
+        repairs = repair_dangling_vram_links(now=now)
+        if repairs:
+            actions.append(("dangling_vram_link", "repaired", len(repairs)))
+    except Exception as e:
+        errors.append(("dangling_vram_link", repr(e)))
     if active is None:
         active, _ = vram_active(now)
     m = _tier_social_mod_cached()
