@@ -139,6 +139,7 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
                 dns[:] = []
                 continue
             dns[:] = [d for d in dns if d not in SKIP_NAMES
+                      and (not d.startswith(".") or d in BUILD_DIR_NAMES)
                       and not d.endswith(BASENAME_SUFFIX)
                       and not d.endswith(".wb_direct_bak")
                       and not d.endswith(".wb_tier_bak")]

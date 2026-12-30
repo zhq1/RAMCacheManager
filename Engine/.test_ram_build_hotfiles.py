@@ -186,10 +186,13 @@ class BuildHotfilesTests(unittest.TestCase):
     def test_h10_discover_unknown_project_names(self):
         """H10：未知项目名/多构建目录凭结构发现，不写死路径或软件名。"""
         other = os.path.join(self.home, "AnyOtherTool", "out", "obj", "build")
+        hidden = os.path.join(self.home, ".hidden_ext", "dist")
         os.makedirs(other)
+        os.makedirs(hidden)
         dirs = self.m.discover_build_dirs(home=self.home)
         self.assertIn(self.build, dirs)
         self.assertIn(other, dirs)
+        self.assertNotIn(hidden, dirs)
 
 
 if __name__ == "__main__":
