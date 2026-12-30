@@ -47,7 +47,11 @@ LOG_FRESH_SEC = 120.0          # 日志文件最近修改在此窗口内视为�
 HOT_HOLD_SEC = 180.0           # 观测到写入后维持「热」的迟滞窗口
 AUTO_COOLDOWN_SEC = 300.0      # 自动发现目录最近修改在此窗口内不迁移（可能正在构建）
 RAM_SHARE = 0.15               # 内存盘回退层最多占用物理可用内存的比例
-RAM_RESERVE_MIB = 16.0         # 内存盘保留余量
+RAM_RESERVE_MIB = 16.0         # 单卷保留余量上限（按卷比例计算，避免小卷逐卷扣 16MiB 浪费）
+VOLUME_RESERVE_RATIO = 0.12    # 单卷保留比例，与上限共同取小
+RAM_PRESSURE_FLOOR_MIB = 4.0   # 内存盘总净余量低于此值才判压力
+ORPHAN_TTL_SEC = 180.0         # 显存孤儿/临时目录未被引用且超过此时长才回收
+DANGLING_SCAN_DEPTH = 9        # 覆盖微信 xwechat_files/wxid_*/cache/YYYY-MM/Sns 深路径
 MEM_LOW_MIB = 400.0            # 物理可用内存低于此值视为紧张
 VRAM_FIT_MIN = 0.6             # 显存适宜度下限
 REALTIME_RATIO_MAX = 0.10      # 实时性字节占比阈值
@@ -391,8 +395,17 @@ def _fs_avail_mib(path):
         return 0.0
 
 
+def _volume_reserve_mib(avail):
+    """单卷保留余量：按卷容量比例 12% 且不超过 RAM_RESERVE_MIB。
+
+    小卷（1~8MiB）原先每卷固定扣 16MiB 使全部可用空间作废；按卷比例保留
+    后既给每卷留出安全写余量，又不浪费纳管卷的真实空闲空间。
+    """
+    return min(RAM_RESERVE_MIB, max(0.0, float(avail)) * VOLUME_RESERVE_RATIO)
+
+
 def ram_budget_mib(now=None):
-    """内存盘回退层可用预算：min(物理可用内存×15%, 内存盘可写余量-16MiB)。"""
+    """内存盘回退层可用预算：min(物理可用内存×15%, 各卷按容量比例保留后可写余量)。"""
     override = os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB")
     if override not in (None, ""):
         try:
@@ -404,7 +417,7 @@ def ram_budget_mib(now=None):
         return 0.0
     share = _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE)
     mem_budget = max(0.0, mem_avail_mib(now) * share)
-    fs_budget = sum(max(0.0, avail - RAM_RESERVE_MIB) for _, avail in vols)
+    fs_budget = sum(max(0.0, avail - _volume_reserve_mib(avail)) for _, avail in vols)
     return min(mem_budget, fs_budget)
 
 
@@ -415,7 +428,8 @@ def ram_pressure(now=None):
     if mem_avail_mib(now) < MEM_LOW_MIB:
         return True
     vols = _ram_volumes()
-    return bool(vols) and sum(max(0.0, avail - RAM_RESERVE_MIB) for _, avail in vols) <= 0.0
+    return bool(vols) and sum(max(0.0, avail - _volume_reserve_mib(avail))
+                              for _, avail in vols) < RAM_PRESSURE_FLOOR_MIB
 
 
 def is_sensitive(path):
@@ -957,7 +971,7 @@ def _target_for(key, tier, size_mib=0.0):
     if need > 0:
         vols.sort(key=lambda x: -x[1])
     for vp, avail in vols:
-        if avail - RAM_RESERVE_MIB >= need:
+        if avail - _volume_reserve_mib(avail) >= need:
             return os.path.join(vp, RAM_DIR, key)
     return os.path.join(ram_mnt(), RAM_DIR, key)
 
@@ -1878,11 +1892,82 @@ def social_candidate_entries(m=None, running_map=None, allow_running_cache=True)
     return out
 
 
+def reclaim_vram_orphans(now=None, dry_run=False, ttl_sec=ORPHAN_TTL_SEC):
+    """回收显存 `_tier` 下的 `.tier_tmp` 残留与状态已回退的孤儿目录。
+
+    `_migrate_real_to` / `_shift_tier` 异常中断会留下 `.tier_tmp`；
+    条目回退物理盘或超上限被跳过时旧显存目标可能未回收。二者合计可达数百 MiB，
+    直接挤占社交缓存与冷构建空间，迫使其落回物理盘。
+    仅删除「无任何软链引用 + 无活跃状态登记 + 超过 TTL」的目录，分批清理避免系统删除闸门。
+    返回 [(name, reason, size_mib), ...]。
+    """
+    now = time.time() if now is None else now
+    troot = os.path.realpath(os.path.join(vram_mnt(), VRAM_DIR))
+    if not os.path.isdir(troot):
+        return []
+    entries = (_load_state().get("entries") or {})
+    protected = set()
+    # 受管软链当前 realpath 必须保留
+    for key, e in entries.items():
+        if not isinstance(e, dict):
+            continue
+        src = e.get("path") or ""
+        if src and os.path.islink(src):
+            try:
+                rp = os.path.realpath(src)
+            except OSError:
+                continue
+            if rp.startswith(troot + os.sep):
+                protected.add(rp)
+    # 社交直放映射若指向 _tier 也不得删除
+    smap = _load_json(social_map_path(), {})
+    if isinstance(smap, dict):
+        for rec in smap.values():
+            tgt = rec.get("target") if isinstance(rec, dict) else ""
+            if isinstance(tgt, str) and os.path.realpath(tgt).startswith(troot + os.sep):
+                protected.add(os.path.realpath(tgt))
+    out = []
+    try:
+        names = sorted(os.listdir(troot))
+    except OSError:
+        return []
+    for name in names:
+        p = os.path.join(troot, name)
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        rp = os.path.realpath(p)
+        if rp in protected:
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        age = now - float(st.st_mtime)
+        if age < ttl_sec:
+            continue
+        is_tmp = name.endswith(".tier_tmp")
+        rec = entries.get(name) if not is_tmp else None
+        if not is_tmp and not (isinstance(rec, dict) and rec.get("tier") in ("disk", "ram")):
+            continue  # 未登记目录不盲删：避免状态缺失时误删活跃显存数据
+        reason = "orphan_tmp" if is_tmp else ("state_%s" % rec.get("tier"))
+        size_mib = _dir_size(p) / 1048576.0
+        if dry_run:
+            out.append((name, reason + "_dry_run", round(size_mib, 3)))
+            continue
+        _remove_tree(p, rounds=25)
+        if not os.path.lexists(p):
+            out.append((name, reason, round(size_mib, 3)))
+        else:
+            out.append((name, reason + "_retry_later", 0.0))
+    return out
+
+
 def repair_dangling_vram_links(home=None, now=None, dry_run=False, force=False):
-    """自愈指向显存 `_importance` 但目标已丢失的悬空软链（不依赖 smap 记录）。
+    """自愈指向显存 `_importance` / `_social` 但目标已丢失的悬空软链（不依赖 smap 记录）。
 
     显存服务重启/配额回缩后，未登记在 social_vram_map 的旧软链会悬空；
-    浏览器安全校验、崩溃上报等目录一旦悬空会让下载永久停留在「下载中」。
+    浏览器安全校验、崩溃上报等目录一旦悬空会让下载永久停留在「下载中」，
+    微信朋友圈 `cache/YYYY-MM/Sns` 深路径悬空会令图片加载失败。
     存在 `.wb_direct_bak` 时无损回滚，否则重建空真实目录。
     """
     now = time.time() if now is None else now
@@ -1890,15 +1975,18 @@ def repair_dangling_vram_links(home=None, now=None, dry_run=False, force=False):
         return []
     _LAST_DANGLING_REPAIR[0] = now
     home = os.path.abspath(os.path.expanduser(home or os.environ.get("WB_SOCIAL_HOME") or "~"))
-    vgen = os.path.join(social_vram_root(), GENERAL_DIR) + os.sep
+    vroot = os.path.abspath(social_vram_root())
+    vgen = os.path.join(vroot, GENERAL_DIR) + os.sep
+    vsoc = vroot + os.sep
     roots = (os.path.join(home, "Library", "Application Support"),
              os.path.join(home, "Library", "Containers"))
+    smap = _load_json(social_map_path(), {})
     repaired = []
     for root in roots:
         if not os.path.isdir(root):
             continue
         for parent, dirs, files in os.walk(root, followlinks=False):
-            if parent[len(root):].count(os.sep) > 3:
+            if parent[len(root):].count(os.sep) > DANGLING_SCAN_DEPTH:
                 dirs[:] = []
                 continue
             for name in list(dirs) + list(files):
@@ -1909,12 +1997,19 @@ def repair_dangling_vram_links(home=None, now=None, dry_run=False, force=False):
                     tgt = os.readlink(p)
                 except OSError:
                     continue
-                if not tgt.startswith(vgen):
+                if not os.path.isabs(tgt):
+                    tgt = os.path.normpath(os.path.join(parent, tgt))
+                if not (tgt.startswith(vgen) or tgt.startswith(vsoc)):
                     continue
                 if dry_run:
                     repaired.append((p, "dry_run"))
                     continue
+                rec = smap.get(p) if isinstance(smap, dict) else None
                 bak = p + ".wb_direct_bak"
+                if not os.path.isdir(bak) and isinstance(rec, dict):
+                    cand = rec.get("bak")
+                    if isinstance(cand, str) and cand and os.path.isdir(cand):
+                        bak = cand
                 try:
                     os.unlink(p)
                     if os.path.isdir(bak):
@@ -2209,6 +2304,14 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     errors = []
     skipped = []
     learn = _load_learn()
+
+    # 0) 先回收显存孤儿/临时残留，让后续社交与冷构建使用真实可用空间
+    try:
+        for name, why, mib in reclaim_vram_orphans(now=now, dry_run=dry_run):
+            actions.append(("vram_orphan", name, "%s:%.1fMiB" % (why, mib)))
+        _STATUS_CACHE["ts"] = 0.0
+    except Exception as e:
+        errors.append(("vram_orphan", repr(e)))
 
     # 预算：显存可写余量、内存盘回退预算（物理内存 15% ∩ 内存盘余量）
     vram_left = vram_free_mib()

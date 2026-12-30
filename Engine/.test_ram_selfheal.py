@@ -140,6 +140,20 @@ class TestH03DanglingTargets(SelfHealTestBase):
         r = SH.heal_dangling_targets(idx)
         self.assertEqual(r["blocked"][0]["error"], "dest 与 backing 均不可用")
 
+    def test_s11_unrecoverable_log_recreates_empty_file(self):
+        """S11：.log 悬空软链且 dest/backing 均不可用 → 建空真实文件，不建成目录。"""
+        dest = os.path.join(self.tmp, "offline", "qq_qq_log", "updater.log")
+        src = os.path.join(self.tmp, "borrow", "qq_qq_log", "updater.log")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(dest, src)
+        idx = {"volumes": {}, "targets": {"updater.log": {
+            "name": "updater.log", "src": src, "dest": dest}}}
+        r = SH.heal_dangling_targets(idx)
+        self.assertEqual(r["fixed"][0]["action"], "recreate_empty_log")
+        self.assertEqual(r["blocked"], [])
+        self.assertTrue(os.path.isfile(src))
+        self.assertFalse(os.path.islink(src))
+
 
 class TestH04PendingLinks(SelfHealTestBase):
     def _setup(self, pend, log_text=""):

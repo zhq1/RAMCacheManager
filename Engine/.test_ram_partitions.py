@@ -736,6 +736,30 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(len([x for x in self.m.discover_identities(home=home)
                               if x["id"].startswith("wxid_")]), 6)
 
+    def test_p49_p53_renamed_clone_containers_discovered(self):
+        """P49-P53：重命名多开容器凭真实数据布局识别，不依赖 com.tencent.* 名称。"""
+        import glob
+        home = os.path.join(self.tmp, "renamed_home")
+        os.makedirs(home)
+        for i in range(3):
+            os.makedirs(os.path.join(home, "Library/Containers",
+                                     "CustomWeChatClone%d/Data/Documents/xwechat_files/wxid_renamed_%d" % (i, i)))
+        os.makedirs(os.path.join(home, "Library/Containers/CustomQQAlt/Data/Library/Application Support/QQ/nt_qq_alt"))
+        ids = self.m.discover_identities(home=home)
+        self.assertEqual(len([x for x in ids if str(x["id"]).startswith("wxid_renamed_")]), 3)
+        self.assertTrue(any(x["id"] == "nt_qq_alt" for x in ids))
+        # 兜底规则同样不绑死 bundle 名
+        fb = []
+        for app, kind, display, patterns, mode in self.m.APP_DISCOVERY_RULES:
+            if mode == "chrome_profiles":
+                continue
+            for pat in patterns:
+                for p in sorted(glob.glob(os.path.join(home, pat))):
+                    if os.path.isdir(p):
+                        fb.append((kind, os.path.basename(p)))
+        self.assertEqual(len([x for x in fb if x[0] == "wechat" and x[1].startswith("wxid_renamed_")]), 3)
+        self.assertIn(("qq", "nt_qq_alt"), fb)
+
     def test_p26_ui_partitions_data(self):
         """P26：UI 独立卷数据契约（卷/目标/应用策略/借用）。"""
         t = self._backing_target("qq_caches", "UI")

@@ -1608,10 +1608,10 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
                          [os.path.realpath(v) for v in self.vols])
 
     def test_q1_b_ram_budget_sums_all_volumes(self):
-        """Q1-b：ram_budget_mib 汇总所有卷余量（每卷扣 16MiB 保留）。"""
+        """Q1-b：ram_budget_mib 汇总所有卷余量（每卷按容量比例保留，上限 16MiB）。"""
         # 三个卷各 1073741824 bytes (1024MiB) 临时文件系统，实际占用由 fill 决定
         avail = [a for _, a in self.t._ram_volumes()]
-        expect = sum(max(0.0, a - self.t.RAM_RESERVE_MIB) for a in avail)
+        expect = sum(max(0.0, a - self.t._volume_reserve_mib(a)) for a in avail)
         self.assertGreater(expect, 100.0)
         with mock.patch.object(self.t, "mem_avail_mib", return_value=1000000.0):
             self.assertAlmostEqual(self.t.ram_budget_mib(), expect, delta=1.0)
@@ -1637,10 +1637,12 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
             self.assertEqual(self.t._managed_root(link), "ram")
 
     def test_q1_e_ram_pressure_per_volume(self):
-        """Q1-e：多卷总余量不足才判压力。"""
+        """Q1-e：多卷按容量比例保留后，总净余量低于 4MiB 才判压力（小卷空闲不误判）。"""
         with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 20.0), (self.vols[1], 90.0)]):
             self.assertFalse(self.t.ram_pressure())
         with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 5.0), (self.vols[1], 8.0)]):
+            self.assertFalse(self.t.ram_pressure())
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 0.5), (self.vols[1], 0.8)]):
             self.assertTrue(self.t.ram_pressure())
 
     def test_q2_a_discover_excludes_backup_dirs(self):
@@ -1685,6 +1687,185 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
         self.assertEqual(d["since_boot_write_mib"], 984.0)
         self.assertEqual(d["since_boot_read_mib"], 10.0)
         self.assertEqual(d["today_write_mib"], 50303.0)
+
+
+class O40ResourceOptimizationTests(unittest.TestCase):
+    """O40：显存孤儿回收、按卷比例保留、深路径社交死链自愈（逐实例覆盖）。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_o40_", dir="/tmp")
+        self.home = os.path.join(self.root, "home")
+        self.vram = os.path.join(self.root, "vram")
+        self.ram = os.path.join(self.root, "ram")
+        self.state = os.path.join(self.root, "state")
+        for d in (self.home, self.vram, self.ram, self.state):
+            os.makedirs(d, exist_ok=True)
+        os.environ["WB_RAM_HOME"] = self.state
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_RAM_MNT"] = self.ram
+        os.environ["WB_VRAM_TIER_TEST_MOUNT"] = "1"
+        os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "1"
+        os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
+        os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
+        self.t = load("wb_o40_tier", ".ram_vram_tier.py")
+
+    def tearDown(self):
+        for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_TEST_MOUNT",
+                  "WB_VRAM_TIER_ONLY_CUSTOM", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
+                  "WB_SOCIAL_HOME", "WB_VRAM_TIER_RAM_VOLUMES"):
+            os.environ.pop(k, None)
+        self.t._LAST_DANGLING_REPAIR[0] = 0.0
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _set_state(self, entries):
+        with open(os.environ["WB_VRAM_TIER_STATE"], "w", encoding="utf-8") as f:
+            json.dump({"entries": entries}, f)
+
+    def _mk(self, path, age_sec=0.0):
+        os.makedirs(path, exist_ok=True)
+        p = os.path.join(path, "blob.bin")
+        with open(p, "wb") as f:
+            f.write(b"X" * 4096)
+        if age_sec:
+            ts = time.time() - age_sec
+            os.utime(path, (ts, ts))
+            os.utime(p, (ts, ts))
+
+    # --- O2：单卷保留逐实例 ---
+    def test_o40_01_volume_reserve_per_instance(self):
+        """O40-01：1/8/96/256MiB 卷逐实例按 12% 保留且不超过 16MiB。"""
+        cases = ((1.0, 0.12), (8.0, 0.96), (96.0, 11.52), (256.0, 16.0))
+        for avail, expect in cases:
+            with self.subTest(avail=avail):
+                self.assertAlmostEqual(self.t._volume_reserve_mib(avail), expect, places=2)
+
+    def test_o40_02_budget_uses_small_volume_space(self):
+        """O40-02：多小卷空闲时预算不再被逐卷 16MiB 固定扣减吞掉。"""
+        vols = [("/v1", 1.0), ("/v2", 8.0), ("/v3", 96.0), ("/v4", 200.0)]
+        with mock.patch.object(self.t, "_ram_volumes", return_value=vols), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=100000.0):
+            got = self.t.ram_budget_mib()
+        expect = sum(a - self.t._volume_reserve_mib(a) for _, a in vols)
+        self.assertAlmostEqual(got, expect, places=2)
+        self.assertGreater(got, sum(max(0.0, a - 16.0) for _, a in vols))
+
+    def test_o40_03_target_for_accepts_small_volume(self):
+        """O40-03：_target_for 大卷优先，且允许小卷承接小于其净余量的目标。"""
+        v1 = os.path.join(self.root, "tiny")
+        v2 = os.path.join(self.root, "big")
+        os.makedirs(v1, exist_ok=True)
+        os.makedirs(v2, exist_ok=True)
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(v1, 8.0), (v2, 96.0)]):
+            self.assertEqual(self.t._target_for("k", "ram", 6.0),
+                             os.path.join(v2, self.t.RAM_DIR, "k"))
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(v1, 8.0)]):
+            self.assertEqual(self.t._target_for("k", "ram", 6.0),
+                             os.path.join(v1, self.t.RAM_DIR, "k"))
+            self.assertEqual(self.t._target_for("too_big", "ram", 7.5),
+                             os.path.join(self.t.ram_mnt(), self.t.RAM_DIR, "too_big"))
+
+    # --- O1：显存孤儿逐实例 ---
+    def test_o40_04_reclaim_expired_tmp(self):
+        """O40-04：过期 .tier_tmp 无引用 → 回收并报告体积。"""
+        troot = os.path.join(self.vram, self.t.VRAM_DIR)
+        p = os.path.join(troot, "dead_key.tier_tmp")
+        self._mk(p, age_sec=600.0)
+        self._set_state({})
+        out = self.t.reclaim_vram_orphans()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][0], "dead_key.tier_tmp")
+        self.assertEqual(out[0][1], "orphan_tmp")
+        self.assertFalse(os.path.lexists(p))
+
+    def test_o40_05_reclaim_state_disk_residue(self):
+        """O40-05：状态已回退 disk 的显存残留 → 回收。"""
+        troot = os.path.join(self.vram, self.t.VRAM_DIR)
+        p = os.path.join(troot, "old_key")
+        self._mk(p, age_sec=600.0)
+        self._set_state({"old_key": {"tier": "disk", "status": "kept_disk", "path": ""}})
+        out = self.t.reclaim_vram_orphans()
+        self.assertEqual(out[0][1], "state_disk")
+        self.assertFalse(os.path.lexists(p))
+
+    def test_o40_06_reclaim_protects_active_link_and_vram_state(self):
+        """O40-06：活跃软链引用、tier=vram 状态与未登记目录逐实例保护。"""
+        troot = os.path.join(self.vram, self.t.VRAM_DIR)
+        linked = os.path.join(troot, "linked_key")
+        active = os.path.join(troot, "active_key")
+        unknown = os.path.join(troot, "unknown_key")
+        for p in (linked, active, unknown):
+            self._mk(p, age_sec=600.0)
+        src = os.path.join(self.root, "managed_src")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(linked, src)
+        self._set_state({
+            "active_key": {"tier": "vram", "status": "ok", "path": ""},
+            "linked_key": {"tier": "disk", "status": "kept_disk", "path": src},
+        })
+        out = self.t.reclaim_vram_orphans()
+        self.assertEqual(out, [])
+        self.assertTrue(os.path.isdir(linked))
+        self.assertTrue(os.path.isdir(active))
+        self.assertTrue(os.path.isdir(unknown))
+
+    def test_o40_07_reclaim_protects_fresh_and_dry_run(self):
+        """O40-07：未过 TTL 与 dry_run 逐实例不删除。"""
+        troot = os.path.join(self.vram, self.t.VRAM_DIR)
+        fresh = os.path.join(troot, "fresh.tier_tmp")
+        old = os.path.join(troot, "old.tier_tmp")
+        self._mk(fresh, age_sec=0.0)
+        self._mk(old, age_sec=600.0)
+        self._set_state({})
+        out = self.t.reclaim_vram_orphans(dry_run=True)
+        self.assertEqual([x[0] for x in out], ["old.tier_tmp"])
+        self.assertTrue(os.path.isdir(old))
+        self.assertTrue(os.path.isdir(fresh))
+
+    # --- O3：深路径社交死链逐实例 ---
+    def _deep_link(self, name, target, bak=False):
+        rel = os.path.join("com.tencent.xinWeChat.tang", "Data", "Documents",
+                           "xwechat_files", "wxid_test", "cache", "2013-12", name)
+        src = os.path.join(self.home, "Library", "Containers", rel)
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(target, src)
+        if bak:
+            self._mk(src + ".wb_direct_bak")
+        return src
+
+    def test_o40_08_repair_deep_social_link_with_bak(self):
+        """O40-08：深路径 _social Sns 死链 + bak → 无损回滚。"""
+        os.environ["WB_SOCIAL_HOME"] = self.home
+        target = os.path.join(self.vram, self.t.SOCIAL_DIR, "wechat-tang", "Sns")
+        src = self._deep_link("Sns", target, bak=True)
+        self.t._LAST_DANGLING_REPAIR[0] = 0.0
+        rep = self.t.repair_dangling_vram_links(force=True)
+        self.assertIn((src, "restore_bak"), rep)
+        self.assertTrue(os.path.isdir(src))
+        self.assertTrue(os.path.isfile(os.path.join(src, "blob.bin")))
+
+    def test_o40_09_repair_deep_social_link_without_bak(self):
+        """O40-09：深路径 _social Sns 死链无 bak → 重建空真实目录，0 悬空。"""
+        os.environ["WB_SOCIAL_HOME"] = self.home
+        target = os.path.join(self.vram, self.t.SOCIAL_DIR, "wechat-tang", "Sns2")
+        src = self._deep_link("Sns2", target, bak=False)
+        self.t._LAST_DANGLING_REPAIR[0] = 0.0
+        rep = self.t.repair_dangling_vram_links(force=True)
+        self.assertIn((src, "recreate_empty"), rep)
+        self.assertTrue(os.path.isdir(src))
+        self.assertFalse(os.path.islink(src))
+
+    def test_o40_10_repair_importance_link_and_skip_foreign(self):
+        """O40-10：_importance 链照常修复，非本系统显存目标绝不接管。"""
+        os.environ["WB_SOCIAL_HOME"] = self.home
+        imp = os.path.join(self.vram, self.t.SOCIAL_DIR, self.t.GENERAL_DIR, "imp_key")
+        foreign = os.path.join(self.root, "foreign_vram", "other")
+        a = self._deep_link("Imp", imp, bak=False)
+        b = self._deep_link("Other", foreign, bak=False)
+        self.t._LAST_DANGLING_REPAIR[0] = 0.0
+        rep = self.t.repair_dangling_vram_links(force=True)
+        self.assertIn((a, "recreate_empty"), rep)
+        self.assertNotIn(b, [x[0] for x in rep])
+        self.assertTrue(os.path.islink(b))
 
 
 if __name__ == "__main__":

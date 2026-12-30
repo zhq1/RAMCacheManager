@@ -1458,18 +1458,19 @@ def app_status(targets=None, idx=None, running=None):
 _APP_TARGETS_CACHE = (0.0, [])
 
 
-# 通用路径发现规则：每个软件独立声明「可能安装位置 + 多实例目录」，0/1/N 个自动枚举
+# 通用路径发现规则（引擎降级兜底）：按数据布局而非 bundle/软件名枚举 0/1/N 个实例。
+# 任意重命名的多开容器只要具备真实数据目录结构（xwechat_files/wxid_*、QQ/nt_qq_*）即被识别。
 APP_DISCOVERY_RULES = (
     ("WeChat", "wechat", "微信",
-     ("Library/Containers/com.tencent.xinWeChat*/Data/Documents/xwechat_files/wxid_*",
+     ("Library/Containers/*/Data/Documents/xwechat_files/wxid_*",
       "Documents/xwechat_files/wxid_*"), "dir"),
     ("QQ", "qq", "QQ",
-     ("Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_*",), "dir"),
+     ("Library/Containers/*/Data/Library/Application Support/QQ/nt_qq_*",), "dir"),
     ("Chrome", "chrome", "Chrome", (), "chrome_profiles"),
     ("Safari", "safari", "Safari",
      ("Library/Containers/com.apple.Safari/Data/Library/Caches",), "dir"),
     ("WorkBuddy", "workbuddy", "WorkBuddy",
-     ("Library/Caches/com.tencent.workbuddy.mac*",), "dir"),
+     ("Library/Caches/*workbuddy*",), "dir"),
     ("CleanUp", "cleanup", "CleanUp",
      ("Library/Application Support/CleanUp*",), "dir"),
     ("Dev", "dev", "开发缓存",

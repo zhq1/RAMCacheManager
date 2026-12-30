@@ -199,6 +199,17 @@ def heal_dangling_targets(idx=None):
                     fixed.append({"h": "H03", "key": key, "action": "restore_backing", "dest": back})
                 except OSError as ex:
                     blocked.append({"h": "H03", "key": key, "error": str(ex)[:120]})
+            elif str(e.get("name") or "").lower().endswith(".log"):
+                # 日志文件软链（如 QQ updater.log）：dest/backing 均不可用时建空真实文件，
+                # 避免把日志路径误建成目录导致应用写入失败，且消除每轮自愈阻塞。
+                try:
+                    os.unlink(src)
+                    os.makedirs(os.path.dirname(src), exist_ok=True)
+                    with open(src, "ab"):
+                        pass
+                    fixed.append({"h": "H03", "key": key, "action": "recreate_empty_log", "dest": src})
+                except OSError as ex:
+                    blocked.append({"h": "H03", "key": key, "error": str(ex)[:120]})
             else:
                 blocked.append({"h": "H03", "key": key, "error": "dest 与 backing 均不可用"})
         elif os.path.islink(src) and os.path.exists(src) and not os.path.exists(dest):
