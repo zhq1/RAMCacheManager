@@ -1016,20 +1016,23 @@ class PartitionTests(unittest.TestCase):
         """P64：resize 卸载旧卷失败时旧卷数据与软链保持完整（先复制后切换）。"""
         t = self._backing_target("qq_caches", "SAFE")
         self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
-        orig_detach = self.m.detach_volume
-        self.m.detach_volume = lambda key, idx=None, force=False: (
-            {"ok": False, "error": "Resource busy"} if key == "qq" and force
-            else orig_detach(key, idx, force))
+        qq_mnt = self.m.mount_path("qq")
+        orig_run = self.m.RUN
+        def busy_umount(argv, timeout=30):
+            if argv[:2] == ["/sbin/umount", qq_mnt]:
+                return 1, "", "Resource busy"
+            return orig_run(argv, timeout)
+        self.m.RUN = busy_umount
         try:
             r = self.m.resize_volume("qq", 128)
             self.assertFalse(r["ok"])
             self.assertIn("busy", r["error"])
-            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+            self.assertEqual(self._tree(os.path.join(qq_mnt, "qq_caches")),
                              {"a.txt": "SAFE"})
-            self.assertEqual(os.readlink(t["src"]), os.path.join(self.m.mount_path("qq"), "qq_caches"))
+            self.assertEqual(os.readlink(t["src"]), os.path.join(qq_mnt, "qq_caches"))
             self.assertEqual(self.m.load_index()["volumes"]["qq"]["size_mib"], 2)
         finally:
-            self.m.detach_volume = orig_detach
+            self.m.RUN = orig_run
 
     def test_p67_resize_cleans_stale_tmp_dir(self):
         """P67：残留 __resize 临时副本目录不阻塞后续扩容。"""
@@ -1071,18 +1074,21 @@ class PartitionTests(unittest.TestCase):
         """P68：resize 卸载旧卷失败时同步清理临时副本目录，避免永久阻塞扩容。"""
         t = self._backing_target("qq_caches", "SAFE")
         self.assertTrue(self.m.switch_app_volume("QQ", [t])["ok"])
-        orig_detach = self.m.detach_volume
-        self.m.detach_volume = lambda key, idx=None, force=False: (
-            {"ok": False, "error": "Resource busy"} if key == "qq" and force
-            else orig_detach(key, idx, force))
+        qq_mnt = self.m.mount_path("qq")
+        orig_run = self.m.RUN
+        def busy_umount(argv, timeout=30):
+            if argv[:2] == ["/sbin/umount", qq_mnt]:
+                return 1, "", "Resource busy"
+            return orig_run(argv, timeout)
+        self.m.RUN = busy_umount
         try:
             r = self.m.resize_volume("qq", 128)
             self.assertFalse(r["ok"])
             self.assertFalse(os.path.exists(self.m.mount_path("qq__resize")))
-            self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")),
+            self.assertEqual(self._tree(os.path.join(qq_mnt, "qq_caches")),
                              {"a.txt": "SAFE"})
         finally:
-            self.m.detach_volume = orig_detach
+            self.m.RUN = orig_run
 
     def test_p69_resize_cleans_leaked_mounted_tmp_volume(self):
         """P69：扩容失败遗留的已挂载 __resize 临时卷可被安全回收并继续扩容。"""
@@ -1163,6 +1169,49 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(idx["volumes"]["qq"]["dev"], old_dev)
         self.assertEqual(idx["volumes"]["qq"]["status"], "active")
         self.assertEqual(self._tree(os.path.join(self.m.mount_path("qq"), "qq_caches")), {"a.txt": "SAFE"})
+
+    def test_p84_resize_reserved_hot_io_allowed_and_releases_old_device(self):
+        """P84：保留卷 hot_io 允许 RAM→RAM 换卷缩容；旧设备释放、索引/挂载点保持。"""
+        v = self._make_vol("hot_io", 256)
+        old_dev = v["dev"]
+        mnt = v["mount"]
+        os.makedirs(os.path.join(mnt, "_borrow", "qq"), exist_ok=True)
+        with open(os.path.join(mnt, "_borrow", "qq", "a.bin"), "wb") as f:
+            f.write(b"DATA")
+        r = self.m.resize_volume("hot_io", 48)
+        self.assertTrue(r["ok"], r)
+        idx = self.m.load_index()
+        self.assertEqual(idx["volumes"]["hot_io"]["size_mib"], 48)
+        self.assertEqual(idx["volumes"]["hot_io"]["status"], "active")
+        self.assertEqual(idx["volumes"]["hot_io"]["mount"], mnt)
+        self.assertTrue(self.m.is_mounted(mnt))
+        self.assertNotIn(old_dev, self.mounts, "旧 ram 设备必须 detach 释放真实内存")
+        self.assertEqual(os.path.basename(os.path.dirname(idx["volumes"]["hot_io"]["dev"])),
+                         os.path.basename(os.path.dirname(old_dev)))
+
+    def test_p85_resize_reserved_hot_io_rolls_back_on_mount_failure(self):
+        """P85：hot_io 换卷重挂失败时旧设备/旧索引保持可用（先 umount 保留设备可回滚）。"""
+        v = self._make_vol("hot_io", 256)
+        old_dev = v["dev"]
+        orig_run = self.m.RUN
+        fail = [True]
+        def fail_mount(argv, timeout=30):
+            if (fail[0] and argv[:1] == ["/sbin/mount"] and "-u" not in argv
+                    and argv[-1].endswith(os.sep + "hot_io")):
+                fail[0] = False
+                return 1, "", "injected remount failure"
+            return orig_run(argv, timeout)
+        self.m.RUN = fail_mount
+        try:
+            r = self.m.resize_volume("hot_io", 48)
+        finally:
+            self.m.RUN = orig_run
+        self.assertFalse(r["ok"])
+        self.assertIn("remount failed", r["error"])
+        idx = self.m.load_index()
+        self.assertEqual(idx["volumes"]["hot_io"]["dev"], old_dev)
+        self.assertEqual(idx["volumes"]["hot_io"]["size_mib"], 256)
+        self.assertTrue(self.m.is_mounted(v["mount"]))
 
     def test_p70_scale_cooldown_after_busy_detach(self):
         """P70：卷忙扩容失败后冷却，避免每周期反复建删临时卷浪费真实内存。"""

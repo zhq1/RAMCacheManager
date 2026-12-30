@@ -234,20 +234,25 @@ class StabilityTests(unittest.TestCase):
         called = []
         m.unmount_root = lambda r: called.append("umount") or False
         m.flush_root = lambda *a, **k: called.append("flush") or 0
+        m.live_resize_root = lambda r, w: called.append(("replace", w)) or (True, "resized")
         m._ACTIVE_SEEN_AT.clear()
         with mock.patch.object(m, "active_floor_mib", lambda r: 0), \
              mock.patch.object(m, "mounted_pressure_floor_mib", lambda r: 0):
             item = m.rebalance(apply=True)[0]
             self.assertFalse(item["applied"])
             self.assertIn("not idle", item.get("error", ""))
-            self.assertEqual(called, [], "刚写入的卷禁止离线换卷/回写")
-            # 长时间静默后才允许进入回写卸载流程
+            self.assertEqual(called, [], "刚写入的卷禁止换卷/回写")
+            # 长时间静默后走 RAM→RAM 换卷：不 flush 到真实盘、不卸载回退软链
             old = time.time() - 4000
             os.utime(f, (old, old))
             os.utime(root["mount"], (old, old))
             res2 = m.rebalance(apply=True)
-            self.assertFalse(res2[0]["applied"])
-        self.assertEqual(called, ["flush", "umount"], "长时间静默才回写一次，不回写真实盘于活跃期")
+            self.assertTrue(res2[0]["applied"])
+            self.assertEqual(res2[0].get("mode"), "live")
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][0], "replace", "必须走 RAM→RAM 在线换卷")
+        self.assertNotIn("flush", called, "缩容不得回写真实磁盘")
+        self.assertNotIn("umount", called, "缩容不得卸载回退软链")
 
     def test_s3_resize_hysteresis_min_delta(self):
         m = self._social()

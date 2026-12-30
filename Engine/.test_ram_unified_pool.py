@@ -216,17 +216,50 @@ class UnifiedPoolTests(unittest.TestCase):
         slice_mod.reconcile.return_value = {
             "ok": True, "actions": [{"logical": "system", "action": "shrink", "dropped": []}],
             "last_action": {"system": 1000.0}}
+        pm_mod = mock.Mock()
+        pm_mod.resize_volume.return_value = {"ok": True}
+        def fake_load(name, fname):
+            if "tier" in fname:
+                return mock.Mock(swap_used_mib=lambda: 30.0, mem_avail_mib=lambda: 6000.0)
+            if "partitions" in fname:
+                return pm_mod
+            return slice_mod
         with mock.patch.object(U, "state_dir", return_value=base), \
              mock.patch.object(U, "_ram_volumes", return_value=[self._vol()]), \
              mock.patch.object(U, "volume_open_files", return_value=0), \
-             mock.patch.object(U, "_load_mod", side_effect=lambda n, f: (
-                 mock.Mock(swap_used_mib=lambda: 30.0, mem_avail_mib=lambda: 6000.0)
-                 if "tier" in f else slice_mod)):
+             mock.patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)), \
+             mock.patch.object(U, "_load_mod", side_effect=fake_load):
             rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
-        # 不再执行整卷换卷；扩缩容委托小卷池
-        self.assertEqual(rep["executed"], [])
+        # 门控通过后执行自学习缩容（RAM→RAM 换卷），仍委托小卷池处理 slice 增量
+        self.assertEqual(len(rep["executed"]), 1)
+        self.assertEqual(rep["executed"][0]["action"], "shrink")
+        self.assertEqual(rep["executed"][0]["key"], "system")
+        self.assertEqual(rep["executed"][0]["to"], 32)
+        self.assertTrue(rep["executed"][0]["ok"])
+        pm_mod.resize_volume.assert_called_once_with("system", 32)
         self.assertTrue(rep["slice_actions"])
         self.assertIn("system", rep["last_shrink"])
+
+    def test_u24_high_load_blocks_shrink_execution(self):
+        base = os.path.join(self.tmp, "state3")
+        os.makedirs(os.path.join(base, "日志"))
+        os.makedirs(os.path.join(base, "logs"))
+        os.makedirs(os.path.join(base, "WBVolatileLogs"))
+        json.dump({"learned": {"part:system": {"p90": 8, "peak": 24, "samples": 288}}},
+                  open(os.path.join(base, "日志", "ram_coordinator.json"), "w"))
+        json.dump({"used_mib": 600, "quota_mib": 1474}, open(os.path.join(base, "vramfs_status.json"), "w"))
+        pm_mod = mock.Mock()
+        pm_mod.resize_volume.return_value = {"ok": True}
+        with mock.patch.object(U, "state_dir", return_value=base), \
+             mock.patch.object(U, "_ram_volumes", return_value=[self._vol()]), \
+             mock.patch.object(U, "volume_open_files", return_value=0), \
+             mock.patch.object(os, "getloadavg", return_value=(999.0, 999.0, 999.0)), \
+             mock.patch.object(U, "_load_mod", side_effect=lambda n, f: (
+                 mock.Mock(swap_used_mib=lambda: 30.0, mem_avail_mib=lambda: 6000.0)
+                 if "tier" in f else pm_mod)):
+            rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
+        self.assertEqual(rep["executed"], [])
+        pm_mod.resize_volume.assert_not_called()
 
 
 if __name__ == "__main__":

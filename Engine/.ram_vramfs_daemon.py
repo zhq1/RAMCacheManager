@@ -493,7 +493,8 @@ class VramfsDaemon(object):
         self.last_demand_read = now
         d = read_json(self.demand_path, {}) or {}
         try:
-            self.demand_mib = max(0.0, min(1024.0, float(d.get("demand_mib") or 0.0)))
+            self.demand_mib = max(0.0, min(float(self.known_hard_mib or AUTO_MAX_MIB or 2048),
+                                           float(d.get("demand_mib") or 0.0)))
         except (TypeError, ValueError):
             self.demand_mib = 0.0
         return self.demand_mib

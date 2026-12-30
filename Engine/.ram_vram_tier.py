@@ -29,6 +29,7 @@ import argparse
 import importlib.util
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -57,6 +58,7 @@ RAM_PRESSURE_FLOOR_MIB = 4.0   # 内存盘总净余量低于此值才判压力
 SMALL_HOT_MAX_MIB = 32.0       # 「小体积」上限：高频写小文件优先内存盘（低延迟、无 NFS 锁争用）
 LARGE_COLD_MIN_MIB = 128.0     # 「庞大」下限：低频大体积冷缓存优先显存
 SWAP_USED_MAX_MIB = 256.0      # swap 已用超过此值收紧内存盘预算，避免挤占物理内存再换出
+SWAP_CRITICAL_MIB = 512.0      # swap 危险阈值：停止热构建内存盘扩容/迁入（与统一池同口径）
 ORPHAN_TTL_SEC = 180.0         # 显存孤儿/临时目录未被引用且超过此时长才回收
 DANGLING_SCAN_DEPTH = 9        # 覆盖微信 xwechat_files/wxid_*/cache/YYYY-MM/Sns 深路径
 MEM_LOW_MIB = 400.0            # 物理可用内存低于此值视为紧张
@@ -68,6 +70,19 @@ DISCOVER_MAX_ITEMS = 96        # 容纳超大构建产物拆分出的冷编译�
 BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，避免整体超显存上限被跳过
 BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
 BUILD_VRAM_CAP_RATIO = 0.70    # 构建缓存单元在显存中的占比上限（为社交缓存留 30%）
+# 增量编译缓存（*/incremental/*）需要本地文件锁与硬链接：显存 NFS 不支持 fcntl 锁/LINK，
+# cargo 会直接报错拒绝编译。这类高频写目录绝不进显存；显存放不下时按需适度回退内存盘，
+# 空闲/内存紧张时缩容释放（显存→大体积冷构建；内存盘→高速热构建；物理盘兜底）。
+LOCAL_FS_BUILD_TOKENS = ("/incremental/",)
+RAM_BUILD_SHARE = 0.30         # 显存放不下时，热构建回退内存盘最多占物理可用内存比例
+RAM_BUILD_MAX_MIB = 1792.0     # 热构建回退内存盘总量上限（避免长期占用过多真实内存）
+RAM_BUILD_GROW_STEP_MIB = 256  # 内存盘按需扩容步进（大步进减少换卷复制次数）
+RAM_BUILD_GROW_MAX_MIB = 1792.0  # 热构建按需扩容后单卷容量上限
+RAM_BUILD_MEM_HEADROOM_MIB = 1024.0  # 扩容后至少保留的物理可用内存余量
+RAM_VOL_MIN_KEEP_MIB = 64.0    # 内存盘缩容后保底容量
+RAM_VOL_IDLE_SHRINK_MIB = 256.0  # 超过此容量且低利用静默的卷才缩容
+RAM_VOL_IDLE_SHRINK_SEC = 1800.0  # 低利用卷缩容静默窗口
+RAM_IDLE_DEMOTE_SEC = 1800.0   # 内存压力下热构建内存盘项空闲多久才回写物理盘
 SOCIAL_TICK_MAX_MIB = 96.0     # 单轮社交迁入显存字节上限，防止长时占用 NFS 全局锁引发 UI 转圈
 SOCIAL_TICK_MAX_FILES = 300    # 单轮社交迁入显存文件数上限
 LEARN_KEEP_SEC = 7 * 86400.0
@@ -1161,6 +1176,260 @@ def _target_for(key, tier, size_mib=0.0):
     return os.path.join(ram_mnt(), RAM_DIR, key)
 
 
+# ---------- 增量编译缓存（需本地文件锁/硬链接）与热构建内存盘回退 ----------
+
+def _load_pm():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_partitions.py")
+    spec = importlib.util.spec_from_file_location("wb_tier_pm", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _needs_local_fs(path):
+    """路径是否属于需要本地文件系统语义的构建目录（目录锁/硬链接）。"""
+    low = os.path.abspath(str(path or "")).replace("\\", "/").lower().rstrip("/") + "/"
+    return any(tok in low for tok in LOCAL_FS_BUILD_TOKENS)
+
+
+def _dir_contains_local_build(path, max_depth=4):
+    """目录内是否包含增量编译缓存子目录：整目录不可进显存，避免破坏增量编译的文件锁。"""
+    base = os.path.abspath(str(path or ""))
+    if _needs_local_fs(base):
+        return True
+    try:
+        if not os.path.isdir(base):
+            return False
+        for dp, dns, _fns in os.walk(base, followlinks=False):
+            rel = os.path.relpath(dp, base)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            keep = []
+            for d in dns:
+                s = os.path.join(dp, d)
+                if os.path.islink(s):
+                    continue
+                if d.lower() == "incremental":
+                    return True
+                keep.append(d)
+            dns[:] = keep if depth < max_depth else []
+    except OSError:
+        pass
+    return False
+
+
+def _contains_managed_link(path, max_depth=4):
+    """目录内是否已有受管层软链：父容器不整目录搬运，交给子单元分别调度。"""
+    base = os.path.abspath(str(path or ""))
+    try:
+        if not os.path.isdir(base) or os.path.islink(base):
+            return False
+        for dp, dns, fns in os.walk(base, followlinks=False):
+            rel = os.path.relpath(dp, base)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            keep = []
+            for d in dns:
+                s = os.path.join(dp, d)
+                if os.path.islink(s):
+                    if _managed_root(s):
+                        return True
+                    continue
+                keep.append(d)
+            for fn in fns:
+                s = os.path.join(dp, fn)
+                if os.path.islink(s) and _managed_root(s):
+                    return True
+            dns[:] = keep if depth < max_depth else []
+    except OSError:
+        pass
+    return False
+
+
+def _path_open_busy(path, timeout=6.0):
+    """目录内是否被进程打开文件句柄（活跃编译/运行保护，不写死进程名）。
+
+    lsof +D 无匹配返回码 1 且无输出；有输出即有活跃句柄必须等待空闲再搬运。
+    lsof 不可用/异常时保守视为忙，绝不冒险迁移。
+    """
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-F", "p", "+D", str(path)],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return True
+    if r.returncode not in (0, 1):
+        return True
+    return bool((r.stdout or "").strip())
+
+
+def build_ram_budget_mib(now=None):
+    """热构建回退内存盘实时预算：内存紧张/swap 危险时为 0；显存放不下才适度用内存。"""
+    if ram_pressure(now):
+        return 0.0
+    if swap_used_mib() >= SWAP_CRITICAL_MIB:
+        return 0.0
+    share = _env_float("WB_VRAM_TIER_RAM_BUILD_SHARE", RAM_BUILD_SHARE)
+    cap = _env_float("WB_VRAM_TIER_RAM_BUILD_MAX_MIB", RAM_BUILD_MAX_MIB)
+    return max(0.0, min(cap, mem_avail_mib(now) * share))
+
+
+def _ram_volume_rec():
+    """热构建回退可扩容的内存卷：(pm, idx, key, rec)。
+
+    优先高频写专用卷 hot_io（无应用长持句柄，换卷不 busy），其次其它独立分区卷，
+    最后才用共享卷；共享卷常被 Chrome 等应用持有打开文件，换卷会 Resource busy。
+    """
+    try:
+        pm = _load_pm()
+        idx = pm.load_index()
+    except Exception:
+        return None
+    vols = idx.get("volumes") or {}
+    order = []
+    if isinstance(vols.get("hot_io"), dict):
+        order.append("hot_io")
+    for k in sorted(vols):
+        rec = vols.get(k)
+        if k == "hot_io" or not isinstance(rec, dict):
+            continue
+        if rec.get("kind") in ("shared", "volatile"):
+            continue
+        if "/Partitions/" in str(rec.get("mount") or ""):
+            order.append(k)
+    for k in sorted(vols):
+        if k not in order and isinstance(vols.get(k), dict):
+            order.append(k)
+    for key in order:
+        rec = vols.get(key)
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        mnt = rec.get("mount") or ""
+        if not mnt:
+            continue
+        try:
+            if pm.is_mounted(mnt):
+                return pm, idx, key, rec
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_build_ram_capacity(need_mib, now, dry_run=False):
+    """显存放不下时按需扩容主内存卷承接热构建；返回可写入的净余空间 MiB。"""
+    need = max(0.0, float(need_mib))
+    ctx = _ram_volume_rec()
+    if not ctx:
+        return 0.0
+    pm, idx, key, rec = ctx
+    try:
+        size = float(rec.get("size_mib") or 0.0)
+        free = float(pm.free_mib(rec["mount"]))
+    except Exception:
+        return 0.0
+    avail = max(0.0, free - _volume_reserve_mib(free))
+    if avail >= need:
+        return avail
+    if ram_pressure(now) or swap_used_mib() >= SWAP_CRITICAL_MIB:
+        return avail
+    step = int(_env_float("WB_VRAM_TIER_RAM_GROW_STEP_MIB", RAM_BUILD_GROW_STEP_MIB))
+    max_mib = _env_float("WB_VRAM_TIER_RAM_GROW_MAX_MIB", RAM_BUILD_GROW_MAX_MIB)
+    headroom = _env_float("WB_VRAM_TIER_RAM_MEM_HEADROOM_MIB", RAM_BUILD_MEM_HEADROOM_MIB)
+    used = max(0.0, size - free)
+    want = int(math.ceil((used + need + RAM_RESERVE_MIB + 16.0) / step) * step)
+    want = min(want, int(max_mib))
+    grow = max(0.0, want - size)
+    if grow <= 0:
+        return avail
+    if mem_avail_mib(now) - grow < headroom:
+        return avail
+    if dry_run:
+        return max(avail, want - used - _volume_reserve_mib(max(0.0, want - used)))
+    try:
+        r = pm.resize_volume(key, want, idx)
+    except Exception as e:
+        log_line("ram grow %s -> %d failed: %r" % (key, want, e))
+        return avail
+    if not isinstance(r, dict) or not r.get("ok"):
+        log_line("ram grow %s -> %d failed: %s" % (key, want, str((r or {}).get("error"))[:120]))
+        return avail
+    try:
+        free2 = float(pm.free_mib(rec["mount"]))
+        return max(0.0, free2 - _volume_reserve_mib(free2))
+    except Exception:
+        return avail
+
+
+def shrink_idle_ram_volumes(now=None, dry_run=False, min_size_mib=None):
+    """内存盘卷低利用且长时间静默后运行中缩容，把真实内存还给系统。"""
+    now = time.time() if now is None else now
+    min_size = RAM_VOL_IDLE_SHRINK_MIB if min_size_mib is None else float(min_size_mib)
+    out = []
+    try:
+        pm = _load_pm()
+        idx = pm.load_index()
+    except Exception:
+        return out
+    for key, rec in list((idx.get("volumes") or {}).items()):
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        if rec.get("kind") == "volatile":
+            continue
+        mnt = rec.get("mount") or ""
+        if not mnt or not pm.is_mounted(mnt):
+            continue
+        try:
+            size = float(rec.get("size_mib") or 0.0)
+            free = float(pm.free_mib(mnt))
+        except Exception:
+            continue
+        if size < min_size or size <= 0:
+            continue
+        used = max(0.0, size - free)
+        if used / size >= 0.25:
+            continue
+        newest = 0.0
+        try:
+            for dp, dns, fns in os.walk(mnt, followlinks=False):
+                dns[:] = [d for d in dns if d not in (".TemporaryItems", ".Trashes", ".fseventsd")][:8]
+                for fn in fns[:16]:
+                    p = os.path.join(dp, fn)
+                    try:
+                        if not os.path.islink(p):
+                            newest = max(newest, os.path.getmtime(p))
+                    except OSError:
+                        pass
+                if newest and now - newest < RAM_VOL_IDLE_SHRINK_SEC:
+                    break
+        except OSError:
+            continue
+        if newest and now - newest < RAM_VOL_IDLE_SHRINK_SEC:
+            continue
+        busy = getattr(pm, "_volume_busy", None)
+        if callable(busy):
+            try:
+                if busy(mnt):
+                    continue
+            except Exception:
+                continue
+        step = int(_env_float("WB_VRAM_TIER_RAM_GROW_STEP_MIB", RAM_BUILD_GROW_STEP_MIB))
+        target = int(min(size, max(RAM_VOL_MIN_KEEP_MIB,
+                                   math.ceil((used * 1.5 + 24.0) / max(1, step)) * step)))
+        if target >= size:
+            continue
+        item = {"key": key, "from": size, "to": target, "used_mib": round(used, 2)}
+        if dry_run:
+            out.append(item)
+            continue
+        try:
+            r = pm.resize_volume(key, target, idx)
+        except Exception as e:
+            r = {"ok": False, "error": repr(e)}
+        ok = bool(isinstance(r, dict) and r.get("ok"))
+        item["ok"] = ok
+        if not ok:
+            item["error"] = str((r or {}).get("error") or "")[:120]
+        out.append(item)
+    return out
+
+
 _COPY_LAST_ERROR = ""
 
 
@@ -1528,13 +1797,18 @@ def _build_context(key, path, is_auto):
 
 
 def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0,
-                 allow_vram=True, build_like=False):
+                 allow_vram=True, build_like=False, local_fs=False):
     """二维分层 + 预算给出目标层与原因。返回 (tier, reason)。
 
     读写要求大且体积小 → 内存盘优先（低延迟、无 NFS 全局锁争用）；
     读写要求小且体积庞大 → 显存盘优先（容量大、写频次低，构建缓存默认优先显存）；
     文件差异化由 .ram_build_hotfiles.py 执行：仅变更文件进易失层，未变更文件留物理盘。
+    local_fs=True：增量编译缓存等需要本地文件锁/硬链接的目录，NFS 显存不支持 → 不进显存。
     """
+    if local_fs:
+        if ram_ok and ram_room >= size_mib:
+            return "ram", "增量编译需本地文件锁/硬链接，不进显存→内存盘优先"
+        return "disk", "增量编译需本地文件锁/硬链接，不进显存；内存盘余量不足保持物理盘"
     # 小体积高频写：即使显存有余量也优先内存盘
     if size_mib <= SMALL_HOT_MAX_MIB and (heat == "hot" or bool(profile.get("realtime"))):
         if ram_ok and ram_room >= size_mib:
@@ -1545,13 +1819,13 @@ def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_
         if ram_ok and ram_room >= size_mib:
             return "ram", why + "·放内存盘"
         return "disk", why + "（内存盘余量不足，留物理盘）"
-    if is_auto and now - float(profile.get("newest_mtime") or 0.0) < AUTO_COOLDOWN_SEC:
+    if is_auto and not build_like and now - float(profile.get("newest_mtime") or 0.0) < AUTO_COOLDOWN_SEC:
         return "disk", "自动发现·近期仍有写入，等待冷却"
     if cap_mib > 0 and size_mib > cap_mib:
         if ram_ok and ram_room >= size_mib:
             return "ram", "体积 %.0f MiB 超过显存卷上限 %.0f MiB→回退内存盘" % (size_mib, cap_mib)
         return "disk", "体积 %.0f MiB 超过显存卷上限 %.0f MiB 且内存盘余量不足，保持物理盘" % (size_mib, cap_mib)
-    if not allow_vram:
+    if not allow_vram or local_fs:
         # 显式禁止显存（外部调用/测试）：回退内存盘或物理盘
         if ram_ok and ram_room >= size_mib:
             return "ram", "显式禁用显存→放内存盘"
@@ -2620,6 +2894,13 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                    if isinstance(e, dict) and e.get("tier") == "ram") / 1048576.0
     ram_room = max(0.0, ram_budget - ram_used)
     pressure = ram_pressure(now)
+    # 热构建回退内存盘独立预算：显存放不下时适度用内存，受物理内存比例/上限/swap 门控
+    build_ram_used = sum(
+        float(e.get("bytes") or 0) / 1048576.0 for e in entries.values()
+        if isinstance(e, dict) and e.get("tier") == "ram"
+        and ("构建" in str(e.get("category") or "") or e.get("auto")))
+    build_ram_budget = build_ram_budget_mib(now)
+    build_ram_room = max(0.0, build_ram_budget - build_ram_used)
 
     # 2a) 社交缓存优先入显存 + 需求上报 社交缓存（QQ/微信缓存图片、朋友圈广告图、不重要日志）入显存 + 需求上报
     try:
@@ -2728,20 +3009,55 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     size_mib = real_size / 1048576.0
             heat = update_learn(learn, p, prof, now)
             build_like = is_auto and ("构建" in cat or _build_context(key, p, is_auto))
+            if not is_link and build_like and _contains_managed_link(p):
+                why_c = "包含已纳管子目录，按子单元分别调度"
+                _record(entries, key, p, cat, "disk", "", "container_skip",
+                        _kv(key, "disk", why_c, prof, heat, is_auto))
+                note_skip(key, p, cat, size_mib, why_c, prof, heat, is_auto)
+                continue
+            local_fs = (not is_link) and build_like and (
+                _needs_local_fs(p) or _dir_contains_local_build(p))
             build_budget = BUILD_VRAM_CAP_RATIO * max(vram_cap_mib(), float((_status_cached(now) or {}).get("quota_mib") or 0.0))
             vram_left_eff = vram_left
             if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
                 vram_left_eff = 0.0  # 冷构建超出占比上限：回退内存盘或物理盘
             plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left_eff, ram_ok, ram_room,
                                              size_mib, vram_cap_mib(), allow_vram=True,
-                                             build_like=build_like)
+                                             build_like=build_like, local_fs=local_fs)
             if build_like and plan_tier == "ram" and "冷构建" in reason:
                 reason = reason + "·冷构建显存占比上限"
+            # 热构建回退：显存放不下时按需扩容内存盘承接高频写（增量编译另需本地文件锁/硬链接，不进显存）
+            if not is_link and build_like:
+                need_cap = False
+                if local_fs:
+                    plan_tier = "ram"
+                    reason = "增量编译需本地文件锁/硬链接，不进显存→内存盘优先"
+                    need_cap = True
+                elif plan_tier == "disk" and ("余量不足" in reason or "超过显存卷上限" in reason
+                                              or "占比上限" in reason):
+                    plan_tier = "ram"
+                    reason = "显存放不下（%s）→热构建回退内存盘" % reason
+                    need_cap = True
+                if plan_tier == "ram" and (need_cap or ram_room < size_mib):
+                    if ram_ok and not pressure and build_ram_room >= size_mib:
+                        grown = _ensure_build_ram_capacity(size_mib + RAM_RESERVE_MIB, now,
+                                                           dry_run=dry_run)
+                        if grown >= size_mib:
+                            ram_room = max(ram_room, grown)
+                            reason = reason + "（按需扩容）"
+                        else:
+                            plan_tier, reason = "disk", reason + "；内存余量不足，暂留物理盘"
+                    else:
+                        plan_tier, reason = "disk", reason + "；内存盘预算不足，暂留物理盘"
             if not is_link and is_auto and plan_tier in ("vram", "ram"):
                 prev_ent = entries.get(key) if isinstance(entries.get(key), dict) else {}
                 hold_until = float(prev_ent.get("last_demoted") or 0.0) + _demote_hold_sec()
                 if hold_until > now:
                     plan_tier, reason = "disk", "近期已降层，冷却期内不重复升层（避免搬运乒乓）"
+                elif build_like and plan_tier == "ram":
+                    # 热构建回退内存盘：活跃写入期正是要承接的对象，仅在无进程持有文件句柄时搬运
+                    if _path_open_busy(p):
+                        plan_tier, reason = "disk", "编译/占用进行中（目录内有打开句柄），等待空闲再迁入内存盘"
                 elif _path_recently_written(p, now, prof):
                     plan_tier, reason = "disk", "近期仍有写入（活跃编译/运行），暂不搬运"
             meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
@@ -2773,13 +3089,18 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     if ok:
                         ram_used += size_mib
                         ram_room = max(0.0, ram_room - size_mib)
+                        if build_like:
+                            build_ram_used += size_mib
+                            build_ram_room = max(0.0, build_ram_budget - build_ram_used)
                         if prof.get("realtime"):
                             status = "realtime_ram"
+                        elif local_fs:
+                            status = "build_local_ram"
                         elif heat == "hot":
                             status = "hot_ram"
                         else:
                             status = "fallback_ram_full"
-                        _record(entries, key, p, cat, "ram", os.path.realpath(p) if is_link else _target_for(key, "ram"), status, meta)
+                        _record(entries, key, p, cat, "ram", os.path.realpath(p), status, meta)
                         actions.append((key, "disk->ram", "ok"))
                     else:
                         errors.append((key, why))
@@ -2797,7 +3118,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             except OSError:
                 pass
             if cur == "vram":
-                unsuit = _unsuit_reason(prof, heat, is_auto, now, allow_hot=build_like)
+                needs_local_now = _needs_local_fs(p) or _dir_contains_local_build(p)
+                unsuit = ("增量编译需本地文件锁/硬链接，显存 NFS 不支持→降层" if needs_local_now
+                          else _unsuit_reason(prof, heat, is_auto, now, allow_hot=build_like))
                 # build_vram_used 已包含本项自身字节：已驻留项按总量是否超上限（带回差）判断，
                 # 不能再加一次 size_mib，否则大单元会刚进显存就被重复计数误判超限→回写 SSD。
                 if build_like and not unsuit and build_budget > 0 \
@@ -2806,7 +3129,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 if unsuit:
                     # 活跃写入中的构建单元：整目录回写 SSD 既产生大量真实写又与编译进程竞态，
                     # 留在显存等待冷却后再处理（编译期零物理盘回写）。
-                    if build_like and not prof.get("realtime") and _path_recently_written(p, now, prof):
+                    # 增量编译目录绝不能留显存（NFS 无锁/硬链接），必须立即降层。
+                    if build_like and not needs_local_now and not prof.get("realtime") \
+                            and _path_recently_written(p, now, prof):
                         _record(entries, key, p, cat, "vram", cur_target, "active_hold_vram", meta)
                         note_skip(key, p, cat, size_mib,
                                   unsuit + "（活跃写入保护：暂留显存，不整目录回写）",
@@ -2975,6 +3300,37 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 else:
                     errors.append((k, "冷构建回退物理盘失败"))
 
+    # 5) 内存紧张/swap 危险时，把空闲的热构建内存盘项回写物理盘释放真实内存（运行中缩容）
+    if active and not dry_run and (pressure or swap_used_mib() >= SWAP_CRITICAL_MIB):
+        for k, ent in list(entries.items()):
+            if not isinstance(ent, dict) or ent.get("tier") != "ram":
+                continue
+            if not (ent.get("auto") or "构建" in str(ent.get("category") or "")):
+                continue
+            pth = ent.get("path") or ""
+            if not pth or not os.path.islink(pth) or _managed_root(pth) != "ram":
+                continue
+            if _path_recently_written(pth, now, window=RAM_IDLE_DEMOTE_SEC):
+                continue
+            if _restore_to_physical(pth, k, "ram"):
+                _record(entries, k, pth, ent.get("category") or "自动发现·冷构建单元",
+                        "disk", "", "ram_pressure_demoted", {"last_demoted": now})
+                actions.append((k, "ram->disk(pressure)", "ok"))
+
+    # 6) 低利用空闲内存盘卷运行中缩容，避免「用几十 MiB 却长期占用数百 MiB 真实内存」
+    ram_shrink = []
+    if not dry_run:
+        try:
+            ram_shrink = shrink_idle_ram_volumes(now=now)
+            for it in ram_shrink:
+                if it.get("ok"):
+                    actions.append(("ram_volume:" + str(it.get("key")), "ram_shrink",
+                                    "%s->%s MiB" % (it.get("from"), it.get("to"))))
+                elif it.get("error"):
+                    errors.append(("ram_volume:" + str(it.get("key")), "shrink: " + it["error"]))
+        except Exception as e:
+            errors.append(("ram_volume_shrink", repr(e)))
+
     # 学习数据落盘（dry-run 不写状态）
     prune_learn(learn, now)
     if not dry_run:
@@ -3043,7 +3399,11 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             "mem_avail_mib": round(mem_avail_mib(now), 1),
             "ram_pressure": bool(pressure),
             "ram_share": _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE),
+            "build_ram_budget_mib": round(build_ram_budget, 1),
+            "build_ram_used_mib": round(build_ram_used, 1),
+            "build_ram_room_mib": round(build_ram_room, 1),
         },
+        "ram_shrink": ram_shrink,
         "counts": counts,
         "bytes_mib": {k: round(v, 1) for k, v in tier_bytes.items()},
         "learn": learn_counts,

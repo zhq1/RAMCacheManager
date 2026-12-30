@@ -178,9 +178,10 @@ class TestSocialContracts(unittest.TestCase):
             self.assertFalse(ok3)
             self.assertIn("live refs=2", why3)
             self.assertNotIn("memory pressure", why3)
-            # 回滚恢复旧卷必须使用 gate=False，避免被同一门控挡住
+            # 换卷统一走 RAM→RAM 在线替换（不再卸载回退软链）；增长门控仍在 attach 前拦截
             src = read("Engine/.ram_social.py")
-            self.assertGreaterEqual(src.count("mount_root(r, size_mib=cur, gate=False)"), 2)
+            self.assertIn("def live_resize_root(r, want_mib):", src)
+            self.assertIn("memory pressure blocked grow", src)
             self.assertIn("def _growth_gate(delta_mib):", src)
         finally:
             for k, v in bak.items():
@@ -948,17 +949,11 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertTrue(os.path.isdir(cache_src), "迁移后缓存链接必须有效")
         self.assertTrue(os.path.isdir(applog_src), "appdata/log 链接必须有效")
 
-        # 模拟重挂清空：卸载=清空并删 mount 目录，挂载=建空 mount 目录（newfs 后的空卷）
-        def fake_unmount(rr):
-            shutil.rmtree(rr["mount"], ignore_errors=True)
-            return True
-
-        def fake_mount(rr, size_mib=None):
-            os.makedirs(rr["mount"], exist_ok=True)
-            return True, "mock"
-
-        m.unmount_root = fake_unmount
-        m.mount_root = fake_mount
+        # 新契约：缩容走 RAM→RAM 在线换卷，不卸载、不回退软链（因此链接全程有效）
+        replaced = []
+        m.live_resize_root = lambda rr, want: replaced.append(want) or (True, "resized")
+        m.unmount_root = lambda rr: (_ for _ in ()).throw(
+            AssertionError("缩容不得卸载回退软链"))
         m.live_open_refs = lambda mp: (0, set())
         m.mounted_stats = lambda mp: (192, 58)
         st = os.path.join(self.tmp.name, "learn_c13.state")
@@ -971,9 +966,10 @@ class TestSocialBehavior(unittest.TestCase):
             res = m.rebalance(apply=True)
             item = [x for x in res if x["key"] == "wechat-test"][0]
             self.assertTrue(item["applied"], item)
-            # 缩容重挂后：media 从 backing 回灌，cache/log 空目录重建，链接全部有效
-            self.assertTrue(os.path.isdir(cache_src), "重挂后 cache symlink 不得断链")
-            self.assertTrue(os.path.isdir(applog_src), "重挂后 appdata/log symlink 不得断链")
+            self.assertEqual(replaced, [64], "缩容目标应为 64MiB 且走在线换卷")
+            # 在线换卷不卸载不回退：cache/log 链接全程有效、media 不丢
+            self.assertTrue(os.path.isdir(cache_src), "缩容后 cache symlink 不得断链")
+            self.assertTrue(os.path.isdir(applog_src), "缩容后 appdata/log symlink 不得断链")
             self.assertTrue(os.path.isdir(m.ram_of(r, self.user + "/msg/video")))
             self.assertTrue(os.path.isfile(os.path.join(m.ram_of(r, self.user + "/msg/video"),
                                                         "a.mp4")))
@@ -1131,6 +1127,11 @@ class TestSocialBehavior(unittest.TestCase):
             return True, "mock"
         m.unmount_root = fake_unmount
         m.mount_root = fake_mount
+        def fake_live_resize(rr, want, _r=None):
+            calls.append(("replace", rr["key"], int(want)))
+            stats["cap"] = int(want)
+            return True, "resized"
+        m.live_resize_root = fake_live_resize
         m.live_open_refs = lambda mp: (0, set())
         r1 = m.reclaim_idle_roots(apply=True)
         self.assertEqual(r1[0]["rounds"], 1)
@@ -1141,7 +1142,8 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertTrue(r3[0]["shrunk"], r3)
         self.assertFalse(r3[0]["reclaimed"])
         self.assertEqual(r3[0]["freed_mib"], 96 - 2)
-        self.assertEqual(calls, [("unmount", "wechat-beta"), ("mount", "wechat-beta", 2)])
+        self.assertEqual(calls, [("replace", "wechat-beta", 2)],
+                         "缩容必须走 RAM→RAM 在线换卷，不卸载不回写")
         self.assertNotIn("wechat-beta", m._SOCIAL_SUSPENDED, "缩容常驻不得挂起")
         self.assertEqual(m._SOCIAL_IDLE_ROUNDS.get("wechat-beta"), None)
         # 已到最小卷后再次轮询：不卸载、不回写、不再重复动作
@@ -1434,7 +1436,7 @@ class TestSocialBehavior(unittest.TestCase):
         res = m.rebalance(apply=True, allow_running=True)
         item = [x for x in res if x["key"] == r["key"]][0]
         self.assertFalse(item["applied"])
-        self.assertIn("live refs", item.get("error", ""))
+        self.assertIn("running shrink", item.get("error", ""))
         self.assertEqual(open(os.path.join(mp, "mmap.bin"), "rb").read(), b"LIVE")
 
     def test_c29_live_resize_rolls_back_on_umount_busy(self):
@@ -1807,26 +1809,37 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertEqual(item3["target_mib"], 2)
 
     def test_c63_active_floor_prevents_1mib_full_volume_on_image_send(self):
-        """C63：运行中/最近活跃身份保底 48MiB + 突发余量，禁止发图临时写入把卷撑满；空闲超窗可缩到 1MiB。"""
+        """C63：活跃保底自适应（不固定 48MiB）：按占用+历史 p90/peak 给空间，空闲可缩回。"""
         m, r = self.m, self.root
         m._ACTIVE_SEEN_AT.clear()
         m.mounted = lambda mp: True
         m.mounted_stats = lambda mp: (1, 0)
         m.learned_quota = lambda rr: (0, "keep")
-        with mock.patch.object(m, "identity_running", lambda rr: True):
-            self.assertEqual(m.active_floor_mib(r), min(m.SOCIAL_ACTIVE_FLOOR_MIB, int(r["mib"])))
-            self.assertGreaterEqual(m.target_mib(r), min(48, int(r["mib"])))
-            item = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
-            self.assertGreaterEqual(item["target_mib"], min(48, int(r["mib"])))
-            m.learned_quota = lambda rr: (1, "shrink")
-            item2 = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
-            self.assertGreaterEqual(item2["target_mib"], min(48, int(r["mib"])))
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}):
+            with mock.patch.object(m, "identity_running", lambda rr: True):
+                # 无历史样本、占用 0MiB：只保底最小活跃容量，不向系统索取 48MiB
+                self.assertEqual(m.active_floor_mib(r), min(m.SOCIAL_ACTIVE_MIN_MIB, int(r["mib"])))
+                self.assertLess(m.active_floor_mib(r), min(48, int(r["mib"])))
+                self.assertGreaterEqual(m.target_mib(r), min(m.SOCIAL_ACTIVE_MIN_MIB, int(r["mib"])))
+                item = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
+                self.assertLess(item["target_mib"], min(48, int(r["mib"])))
+                m.learned_quota = lambda rr: (1, "shrink")
+                item2 = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
+                self.assertGreaterEqual(item2["target_mib"], min(m.SOCIAL_ACTIVE_MIN_MIB, int(r["mib"])))
+            # 有历史高水位样本：按 p90/peak 自适应抬升，足以承接过去峰值突发
+            with mock.patch.object(m, "_learned_social_stats",
+                                   lambda rr: {"samples": 100, "p90": 40.0, "peak": 50.0}):
+                with mock.patch.object(m, "identity_running", lambda rr: True):
+                    self.assertGreaterEqual(m.active_floor_mib(r), 48)
+                    self.assertGreaterEqual(m.target_mib(r), 48)
         m._ACTIVE_SEEN_AT.clear()
-        with mock.patch.object(m, "identity_running", lambda rr: False):
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}), \
+             mock.patch.object(m, "identity_running", lambda rr: False):
             m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
             self.assertEqual(m.active_floor_mib(r), 0)
             self.assertEqual(m.target_mib(r), 1)
             self.assertEqual(m.right_size_mib(0, 128, floor_mib=16), 16)
+            self.assertEqual(m.right_size_mib(20, 192, active=True), 30)
 
     def test_c64_offline_resize_blocked_when_live_refs_unknown_or_active(self):
         """C64：离线缩容在活跃引用或 lsof 不可用时必须跳过，不得卸载/回退软链。"""
@@ -1842,7 +1855,7 @@ class TestSocialBehavior(unittest.TestCase):
                 with mock.patch.object(m, "unmount_root", side_effect=AssertionError("must not unmount")):
                     item = [x for x in m.rebalance(apply=True) if x["key"] == r["key"]][0]
                     self.assertFalse(item["applied"], item)
-                    self.assertIn("live_refs", item["error"])
+                    self.assertIn("live refs", item["error"])
                     ok, why = m._shrink_idle_root(r, 1)
                     self.assertFalse(ok, why)
                     self.assertIn("live refs", why)
@@ -1988,18 +2001,20 @@ class TestSocialBehavior(unittest.TestCase):
 
 
     def test_c71_proactive_burst_headroom_on_active_volume(self):
-        """C71：活跃身份按突发余量主动定容（48MiB 保底 + 50%/8MiB 余量），
-        避免 16MiB 卷写入突发撑满导致应用崩溃、重启才扩容。"""
+        """C71：活跃身份按占用+历史水位主动定容（30%/8MiB 突发余量），避免卷被写入突发撑满。"""
         m, r = self.m, self.root
         m._ACTIVE_SEEN_AT.clear()
         m.mounted = lambda mp: True
         m.learned_quota = lambda rr: (0, "keep")
-        # 活跃身份：used=11MiB -> 目标至少 48MiB（旧逻辑仅 12MiB）
+        # 活跃身份 used=11MiB 无历史：目标 >= 11+8=19MiB（自适应，不再固定 48MiB）
         m.mounted_stats = lambda mp: (16, 11)
-        with mock.patch.object(m, "identity_running", lambda rr: True):
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}), \
+             mock.patch.object(m, "identity_running", lambda rr: True):
             item = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]
-            self.assertGreaterEqual(item["target_mib"], 48)
+            self.assertGreaterEqual(item["target_mib"], 19)
+            self.assertLess(item["target_mib"], 48)
             self.assertGreaterEqual(m.right_size_mib(40, 256, floor_mib=48), 60)
+            self.assertEqual(m.right_size_mib(40, 256, active=True), 60)
             # 空闲身份仍紧贴 5%+1MiB，不预占物理内存
             self.assertEqual(m.right_size_mib(20, 192), 22)
         # 高水位字节护栏：余量 20% 时已触发提前扩容（旧阈值 12%）
@@ -2017,18 +2032,20 @@ class TestSocialBehavior(unittest.TestCase):
 
 
     def test_c72_dynamic_exit_grace_releases_idle_ram(self):
-        """C72：运行中 48MiB 突发保底；退出短宽限 12MiB；超窗归零并紧贴定容，释放真实物理内存。"""
+        """C72：活跃保底按占用自适应（不固定 48MiB）；退出宽限 12MiB；超窗归零紧贴定容。"""
         m, r = self.m, self.root
         m._ACTIVE_SEEN_AT.clear()
         m.mounted = lambda mp: True
         m.mounted_stats = lambda mp: (1, 1)
         m.learned_quota = lambda rr: (0, "keep")
-        with mock.patch.object(m, "identity_running", lambda rr: True):
-            self.assertEqual(m.active_floor_mib(r), min(48, int(r["mib"])))
-            self.assertGreaterEqual(m.target_mib(r, used_mib=1), 48)
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}), \
+             mock.patch.object(m, "identity_running", lambda rr: True):
+            self.assertEqual(m.active_floor_mib(r), min(m.SOCIAL_ACTIVE_MIN_MIB, int(r["mib"])))
+            self.assertEqual(m.target_mib(r, used_mib=1), min(m.SOCIAL_ACTIVE_MIN_MIB, int(r["mib"])))
         # 退出宽限期内只保 12MiB，不长期占 48MiB
         m._ACTIVE_SEEN_AT.clear()
-        with mock.patch.object(m, "identity_running", lambda rr: False):
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}), \
+             mock.patch.object(m, "identity_running", lambda rr: False):
             m._ACTIVE_SEEN_AT[r["key"]] = time.time() - 60
             self.assertEqual(m.active_floor_mib(r), min(12, int(r["mib"])))
             self.assertLessEqual(m.target_mib(r, used_mib=1), 12)
@@ -2036,6 +2053,49 @@ class TestSocialBehavior(unittest.TestCase):
             m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
             self.assertEqual(m.active_floor_mib(r), 0)
             self.assertLessEqual(m.target_mib(r, used_mib=1), 2)
+
+
+    def test_c73_target_mib_ignores_large_archived_media(self):
+        """C73：历史归档 media 留在 SSD 不逼着内存卷按全量体积预占（防 48MiB 空占）。"""
+        m, r = self.m, self.root
+        m._ACTIVE_SEEN_AT.clear()
+        m.mounted = lambda mp: True
+        m.mounted_stats = lambda mp: (48, 2)
+        m.plan_targets = lambda rr: [("u/msg/attach", "media")]
+        m.backing_of = lambda rr, rel: "/tmp/backing-" + rel
+        m.dir_size = lambda p: 31 * 1048576
+        with mock.patch.object(m, "_learned_social_stats",
+                               lambda rr: {"samples": 288, "p90": 7.2, "peak": 9.98}), \
+             mock.patch.object(m, "identity_running", lambda rr: True):
+            t = m.target_mib(r)
+        self.assertGreaterEqual(t, 12)
+        self.assertLessEqual(t, 24, "归档 media 不应把活跃卷推回 48MiB")
+        # 无历史样本时也不因 31MiB 归档 media 预占 32MiB 以上
+        with mock.patch.object(m, "_learned_social_stats", lambda rr: {}), \
+             mock.patch.object(m, "identity_running", lambda rr: True):
+            t2 = m.target_mib(r)
+        self.assertLessEqual(t2, 24)
+
+    def test_c74_adaptive_sizing_no_large_oscillation(self):
+        """C74：高用量身份 active/idle 目标差小于防抖门限，不因退出/启动反复 48↔1 换卷。"""
+        m, r = self.m, self.root
+        m._ACTIVE_SEEN_AT.clear()
+        m.mounted = lambda mp: True
+        m.learned_quota = lambda rr: (0, "keep")
+        m.mounted_stats = lambda mp: (48, 37)
+        with mock.patch.object(m, "_learned_social_stats",
+                               lambda rr: {"samples": 288, "p90": 44.05, "peak": 48.8}), \
+             mock.patch.object(m, "identity_running", lambda rr: True):
+            t_act = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]["target_mib"]
+        m._ACTIVE_SEEN_AT[r["key"]] = time.time() - m.SOCIAL_ACTIVE_RECENT_SEC - 10
+        with mock.patch.object(m, "_learned_social_stats",
+                               lambda rr: {"samples": 288, "p90": 44.05, "peak": 48.8}), \
+             mock.patch.object(m, "identity_running", lambda rr: False):
+            t_idle = [x for x in m.rebalance(apply=False) if x["key"] == r["key"]][0]["target_mib"]
+        self.assertGreaterEqual(t_act, t_idle)
+        self.assertLess(t_act - t_idle, 8,
+                        "active/idle 目标差必须小于生产防抖门限，避免挂载/卸载振荡")
+        self.assertGreaterEqual(t_idle, 48, "高水位历史保留足够容量")
 
 
 class TestDemoteDanglingHeal(unittest.TestCase):
@@ -2239,7 +2299,7 @@ class TestResizeLoadGuard(unittest.TestCase):
         self.assertIn("_resize_load_ok()", src)
         self.assertIn("SOCIAL_RESIZE_SETTLE_SEC", src.split("def rebalance(")[1])
         self.assertIn("单轮最多一次调容", src)
-        self.assertIn("单轮最多一次离线换卷", src)
+        self.assertNotIn("单轮最多一次离线换卷", src)
         # 空闲缩容入口同样受负载门控
         with mock.patch.object(self.m, "mounted_stats", return_value=(48, 1)), \
              mock.patch.object(self.m, "active_floor_mib", return_value=0), \

@@ -82,6 +82,10 @@ ACTIVE_HEADROOM_MIN_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_HEADROOM_MIN_MIB"
 # 运行中/最近活跃身份的容量下限：发图/缩略图/日志需临时写入空间，
 # 禁止把活跃身份卷缩到 1MiB 导致 "No space left on device"（微信发图失败根因）。
 SOCIAL_ACTIVE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_FLOOR_MIB", "48"))
+# 活跃身份最小保底（不再按 48MiB 一刀切预占）：实际容量由占用+历史 p90/peak 自适应
+SOCIAL_ACTIVE_MIN_MIB = int(os.environ.get("WB_SOCIAL_ACTIVE_MIN_MIB", "12"))
+_LEARNED_SOCIAL_TS = 0.0
+_LEARNED_SOCIAL_CACHE = {}
 # 退出后的短时重启宽限：只保 12MiB，5min 后归零，空闲卷缩回最小常驻/卸载释放真实物理内存
 SOCIAL_EXIT_GRACE_FLOOR_MIB = int(os.environ.get("WB_SOCIAL_EXIT_GRACE_FLOOR_MIB", "12"))
 SOCIAL_ACTIVE_RECENT_SEC = float(os.environ.get("WB_SOCIAL_ACTIVE_RECENT_SEC", "300"))
@@ -91,12 +95,13 @@ _LAST_FALLBACK_LINKS = {}
 LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
 LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
 # 卡顿防护：高负载/swap 高压时不做换卷式调容；同卷刚调完进入稳定期，防止刚扩即缩抖动
-SOCIAL_RESIZE_MAX_LOAD = float(os.environ.get("WB_SOCIAL_RESIZE_MAX_LOAD", "4"))
+SOCIAL_RESIZE_MAX_LOAD = float(os.environ.get(
+    "WB_SOCIAL_RESIZE_MAX_LOAD", str(max(4, int(os.cpu_count() or 4) * 1.5))))
 SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "300"))
 SOCIAL_RESIZE_SETTLE_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_SETTLE", "1800"))
 # 缩容/扩容防抖：长时间静默 + 显著差异才执行整卷换卷，避免 1MiB↔12MiB↔48MiB 反复挂载卸载卡顿
 SOCIAL_SHRINK_MIN_IDLE_SEC = float(os.environ.get("WB_SOCIAL_SHRINK_MIN_IDLE_SEC", "1800"))
-SOCIAL_RESIZE_MIN_DELTA_MIB = int(os.environ.get("WB_SOCIAL_RESIZE_MIN_DELTA_MIB", "8"))
+SOCIAL_RESIZE_MIN_DELTA_MIB = int(os.environ.get("WB_SOCIAL_RESIZE_MIN_DELTA_MIB", "12"))
 SOCIAL_RESIZE_MIN_RATIO = float(os.environ.get("WB_SOCIAL_RESIZE_MIN_RATIO", "1.25"))
 _LIVE_RESIZE_AT = {}
 _LIVE_DETACH_AT = {}
@@ -550,6 +555,78 @@ def _load_active_seen():
         pass
 
 
+def _learned_social_stats(r):
+    """读取协调器按历史水位学习到的该身份用量（p90/peak，MiB）；无样本返回空。"""
+    global _LEARNED_SOCIAL_TS, _LEARNED_SOCIAL_CACHE
+    now = time.time()
+    if _LEARNED_SOCIAL_CACHE and now - _LEARNED_SOCIAL_TS < 60:
+        rec = _LEARNED_SOCIAL_CACHE.get(r["key"]) or {}
+        return rec if isinstance(rec, dict) else {}
+    try:
+        with open(LEARN_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+        learned = st.get("learned") or {}
+        cache = {}
+        for k, v in learned.items():
+            if isinstance(k, str) and k.startswith("social:") and isinstance(v, dict):
+                cache[k[len("social:"):]] = v
+        _LEARNED_SOCIAL_CACHE = cache
+        _LEARNED_SOCIAL_TS = now
+    except (OSError, ValueError, TypeError):
+        _LEARNED_SOCIAL_CACHE = _LEARNED_SOCIAL_CACHE or {}
+    rec = _LEARNED_SOCIAL_CACHE.get(r["key"]) or {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _adaptive_active_floor_mib(r):
+    """活跃身份容量下限：由真实占用 + 历史水位自适应，不再给每个运行账号固定预占 48MiB。
+
+    仅保留最小安全缓冲（SOCIAL_ACTIVE_MIN_MIB）与突发余量；历史 p90/peak 决定峰值空间，
+    使只用 2MiB 的账号不会向系统索取 48MiB 真实内存。
+    """
+    cur = 0
+    used = 0.0
+    mp = r.get("mount")
+    if mp and mounted(mp):
+        try:
+            cur, used = mounted_stats(mp)
+        except OSError:
+            cur, used = 0, 0.0
+    rec = _learned_social_stats(r)
+    try:
+        p90 = float(rec.get("p90") or 0)
+        peak = float(rec.get("peak") or 0)
+        samples = int(rec.get("samples") or 0)
+    except (TypeError, ValueError):
+        p90 = peak = 0.0
+        samples = 0
+    # 占用 + 突发余量 / 历史水位取最大，避免重复叠加余量把活跃目标推高造成退出-启动振荡
+    want = max(float(used) + max(8.0, float(used) * 0.30),
+               p90 * 1.20 if samples else 0.0,
+               peak * 1.05 if samples else 0.0,
+               float(SOCIAL_ACTIVE_MIN_MIB))
+    step = 2 if want <= 64 else 4
+    size = int(((want + step - 1) // step) * step)
+    return min(int(r["mib"]), max(SOCIAL_ACTIVE_MIN_MIB, size))
+
+
+def _learned_idle_baseline_mib(r):
+    """空闲身份按历史水位保留的常驻下限（p90*1.15 / peak*0.80），与活跃保底同源。"""
+    rec = _learned_social_stats(r)
+    try:
+        p90 = float(rec.get("p90") or 0)
+        peak = float(rec.get("peak") or 0)
+        samples = int(rec.get("samples") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if samples <= 0:
+        return 0
+    base = max(p90 * 1.15, peak * 0.80)
+    if base <= 0:
+        return 0
+    return max(0, min(int(r["mib"]), int(round(base))))
+
+
 def active_floor_mib(r):
     """运行中或最近活跃身份的最小保底容量（发图/临时文件写入护栏）。
 
@@ -577,21 +654,22 @@ def active_floor_mib(r):
             except OSError:
                 pass
     if running:
-        return min(int(r["mib"]), SOCIAL_ACTIVE_FLOOR_MIB)
+        return min(int(r["mib"]), _adaptive_active_floor_mib(r))
     # 退出短宽限只留最小重启缓冲，避免 48MiB 空卷长期预占物理内存
     if now - _ACTIVE_SEEN_AT.get(key, 0) < SOCIAL_ACTIVE_RECENT_SEC:
         return min(int(r["mib"]), SOCIAL_EXIT_GRACE_FLOOR_MIB)
     return 0
 
 
-def right_size_mib(used_mib, ceiling_mib, floor_mib=0):
+def right_size_mib(used_mib, ceiling_mib, floor_mib=0, active=None):
     """实际占用 + 余量按自适应档位向上取整，夹在 [max(SIZE_MIN_MIB, floor_mib), ceiling]。
 
-    floor_mib>0 表示运行中/最近活跃身份：采用 ACTIVE_HEADROOM_PCT/MIN 突发余量，
-    避免扩容后立刻被下一波写入撑满；空闲身份仍按 5%+1MiB 紧贴缩容，不预占 RAM。
+    active=None 时沿用旧契约：仅 floor_mib>=SOCIAL_ACTIVE_FLOOR_MIB 视为活跃；
+    调用方显式传 active 时按真实运行态采用突发余量（30%+8MiB），空闲身份 5%+1MiB 紧贴缩容。
     """
     used = max(0, int(used_mib))
-    active = int(floor_mib) >= SOCIAL_ACTIVE_FLOOR_MIB
+    if active is None:
+        active = int(floor_mib) >= SOCIAL_ACTIVE_FLOOR_MIB
     pct = ACTIVE_HEADROOM_PCT if active else SIZE_HEADROOM_PCT
     min_h = ACTIVE_HEADROOM_MIN_MIB if active else SIZE_HEADROOM_MIN_MIB
     want = used + max(min_h, used * pct // 100)
@@ -621,7 +699,10 @@ def mounted_pressure_floor_mib(r):
         if avail / float(total) < 0.25:
             step = 2 if cur <= 16 else 4 if cur <= 64 else 8 if cur <= 256 else 16
             _, used = mounted_stats(r["mount"])
-            running = active_floor_mib(r) >= SOCIAL_ACTIVE_FLOOR_MIB
+            try:
+                running = bool(identity_running(r))
+            except Exception:
+                running = active_floor_mib(r) > 0
             if running:
                 need = int(used + max(ACTIVE_HEADROOM_MIN_MIB, used * ACTIVE_HEADROOM_PCT // 100))
             else:
@@ -633,7 +714,7 @@ def mounted_pressure_floor_mib(r):
 
 
 def target_mib(r, used_mib=None):
-    """该卷的目标容量：默认按当前卷已用（未挂载时按 backing 实际字节），活跃身份保底。"""
+    """该卷的目标容量：按当前占用/历史水位自适应，活跃身份保底但不再一刀切 48MiB。"""
     floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
     if used_mib is None:
         if mounted(r["mount"]):
@@ -641,15 +722,26 @@ def target_mib(r, used_mib=None):
         else:
             used_mib = sum(dir_size(backing_of(r, rel))
                            for rel, kind in plan_targets(r) if kind == "media") // 1048576
-    # 目标容量必须容纳落在物理 backing 的 media（回灌后要放进内存卷）：
-    # 否则卷内已用为 0 时会把卷缩到 1MiB，聊天图片永远留在 SSD 且重启也无法扩容。
+    # 只按「活跃/近期水位」预留回灌空间：历史媒体归档（可能在 SSD 上数十 MiB）不应逼着
+    # 内存卷按全量历史图片体积预占真实内存；实际需要时由在线扩容按需补足。
     try:
         back_media = sum(dir_size(backing_of(r, rel))
                          for rel, kind in plan_targets(r) if kind == "media") // 1048576
     except Exception:
         back_media = 0
+    if back_media > 0:
+        rec = _learned_social_stats(r)
+        try:
+            p90 = float(rec.get("p90") or 0)
+            peak = float(rec.get("peak") or 0)
+        except (TypeError, ValueError):
+            p90 = peak = 0.0
+        cap = max(int(used_mib or 0) + 4, int(max(p90 * 1.30, peak * 1.05)))
+        if cap > 0:
+            back_media = min(back_media, cap)
     used_mib = max(int(used_mib or 0), int(back_media))
-    return right_size_mib(used_mib, r["mib"], floor_mib=floor)
+    active = floor > 0
+    return right_size_mib(used_mib, r["mib"], floor_mib=floor, active=active)
 
 
 def _growth_gate(delta_mib):
@@ -2902,7 +2994,7 @@ def live_resize_root(r, want_mib):
                 ginfo.get("reason") or "insufficient memory headroom")
     refs, pids = live_open_refs(mp)
     if refs is None:
-        return False, "lsof unavailable"
+        return False, "live refs=unknown (lsof unavailable)"
     if refs:
         return False, "live refs=%d pids=%s" % (refs, ",".join(sorted(pids)[:4]))
     if dangling_links(r):
@@ -2998,12 +3090,17 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             continue
         cur, used = mounted_stats(r["mount"])
         lq, la = learned_quota(r)
-        floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
-        real_need = right_size_mib(used, r["mib"], floor_mib=floor)
+        running = identity_running(r)
+        active = bool(running) or (
+            time.time() - _ACTIVE_SEEN_AT.get(r["key"], 0) < SOCIAL_ACTIVE_RECENT_SEC)
+        afloor = active_floor_mib(r) if active else 0
+        floor = max(afloor, mounted_pressure_floor_mib(r))
+        real_need = right_size_mib(used, r["mib"], floor_mib=floor, active=active)
         if floor == 0:
             # 空闲身份：目标至少容纳历史水位与落在 backing 的 media，修复缩到 1MiB 后
             # 媒体长期留在 SSD、重启又无法在线扩容的陷阱。
-            need_mib = max(real_need, int(round(learned_floor_mib(r))), int(target_mib(r, used_mib=used)))
+            need_mib = max(real_need, int(round(learned_floor_mib(r))),
+                           _learned_idle_baseline_mib(r), int(target_mib(r, used_mib=used)))
             if need_mib > cur:
                 # 需要扩容但差值小于防抖门限时，至少补足门限，避免永远卡在 1MiB 不动作
                 md0 = max(SOCIAL_RESIZE_MIN_DELTA_MIB,
@@ -3018,7 +3115,6 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             want = max(min(lq, real_need), floor)
         else:
             want = real_need
-        running = identity_running(r)
         item = {
             "key": r["key"], "current_mib": cur, "used_mib": used,
             "target_mib": want, "reclaim_mib": max(0, cur - want),
@@ -3037,11 +3133,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
                 continue
             # 运行中禁止缩容：缩容只能发生在长时间静默的离线卷；运行中仅在余量不足时在线扩容
             if delta < 0:
-                refs, _pids = live_open_refs(r["mount"])
-                if refs is None or refs:
-                    item["error"] = "live refs=%s" % (refs,)
-                else:
-                    item["error"] = "running shrink skipped"
+                item["error"] = "running shrink skipped"
                 continue
             if delta < min_delta:
                 item["error"] = "grow hysteresis"
@@ -3054,72 +3146,29 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             if free_ratio >= 0.25 and delta < max(16, int(cur * 0.5)):
                 item["error"] = "headroom sufficient"
                 continue
-            ok, why = live_resize_root(r, want)
-            if not ok:
-                item["error"] = why
-                log_throttled("live_resize_" + r["key"],
-                              "LIVE_RESIZE_SKIP %s %s" % (r["key"], why), interval=1800)
+        else:
+            if abs(delta) < min_delta:
+                item["error"] = "resize hysteresis"
                 continue
-            item["applied"] = True
-            item["mode"] = "live"
-            _LAST_ANY_RESIZE[0] = time.time()
-            log("LIVE_RESIZE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
-            break  # 单轮最多一次调容，避免连续换卷拖慢系统
-        if abs(delta) < min_delta:
-            item["error"] = "resize hysteresis"
-            continue
-        if delta < 0:
-            # 缩容前要求长时间静默：离线换卷会回写 media 到真实盘，绝不在活跃/刚写入时触发
-            idle_sec, _sig = _volume_fingerprint(r["mount"])
-            if idle_sec < SOCIAL_SHRINK_MIN_IDLE_SEC:
-                item["error"] = "not idle (%.0fs)" % idle_sec
-                continue
-        # 有活跃打开/映射引用时禁止离线卸载换卷（回退软链会破坏运行中应用）
-        refs, _pids = live_open_refs(r["mount"])
-        if refs is None or refs:
-            item["error"] = "offline resize blocked: live_refs=%s" % (refs,)
-            log_throttled("offline_resize_" + r["key"],
-                          "OFFLINE_RESIZE_SKIP %s live_refs=%s" % (r["key"], refs), interval=300)
-            continue
-        flush_root(r, force=True)
-        # 只有 media 有 backing；cache/log 用完即删本就无磁盘副本，重挂后为空即可（不会丢业务数据）
-        media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
-        back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
-        ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
-        if back_bytes + 1048576 < ram_media:
-            item["error"] = "backing incomplete"
-            continue
-        if not unmount_root(r):
-            item["error"] = "umount failed"
-            continue
-        ok, why = mount_root(r, size_mib=want)
+            if delta < 0:
+                # 缩容前要求长时间静默；换卷只做 RAM→RAM 复制，不向真实盘回写/回灌
+                idle_sec, _sig = _volume_fingerprint(r["mount"])
+                if idle_sec < SOCIAL_SHRINK_MIN_IDLE_SEC:
+                    item["error"] = "not idle (%.0fs)" % idle_sec
+                    continue
+        # 统一在线换卷（RAM→RAM 复制 + 原子切设备，不碰 backing/SSD，不切软链）：
+        # 旧离线路径会先 flush 全量 media 到 SSD 再卸载重挂、回灌，既产生大量真实盘写
+        # 又在 LINK_FALLBACK 窗口让运行中的微信/QQ 读到 SSD 并卡顿。
+        ok, why = live_resize_root(r, want)
         if not ok:
-            if mount_root(r, size_mib=cur, gate=False)[0]:
-                relink_ram_links(r)
-                _restore_fallback_links(r)
-                _restore_from_backing(r)
-            item["error"] = "mount failed: %s" % why
-            continue
-        relink_ram_links(r)
-        _restore_fallback_links(r)
-        _restore_from_backing(r)
-        _ensure_cache_dirs(r)
-        # 只校验 media 字节：cache/log 无 backing、空盘起步，重挂后本就为空，不得因缓存文件
-        # 消失而触发整卷回滚重挂（否则每次缩容都会被缓存体积判失败并反复重挂清空）
-        media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
-        now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
-        if now_media + 1048576 < back_bytes:
-            unmount_root(r)
-            if mount_root(r, size_mib=cur, gate=False)[0]:
-                relink_ram_links(r)
-                _restore_fallback_links(r)
-                _restore_from_backing(r)
-            item["error"] = "verify failed, rolled back"
+            item["error"] = why
+            log_throttled("live_resize_" + r["key"],
+                          "LIVE_RESIZE_SKIP %s %s" % (r["key"], why), interval=1800)
             continue
         item["applied"] = True
+        item["mode"] = "live"
         _LAST_ANY_RESIZE[0] = time.time()
-        log("REBALANCE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
-        break  # 单轮最多一次离线换卷，避免连续卸载挂载点造成程序卡顿
+        break  # 单轮最多一次调容，避免连续换卷拖慢系统
     return out
 
 
@@ -3217,7 +3266,7 @@ def _volume_fingerprint(path, max_files=300):
 
 
 def _shrink_idle_root(r, want):
-    """离线把已退出身份的卷缩到目标容量（保持挂载与软链，0 数据丢失、失败回滚旧卷）。"""
+    """把已退出身份的卷缩到目标容量：RAM→RAM 在线换卷，不向 SSD 回写/回灌。"""
     mp = r["mount"]
     cur, used = mounted_stats(mp)
     floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
@@ -3226,41 +3275,11 @@ def _shrink_idle_root(r, want):
         return True, "floor=%dMiB" % floor if floor and want == floor else "noop"
     if not _resize_load_ok():
         return False, "load %.1f too high" % _load_avg_1()
-    if time.time() - _LAST_ANY_RESIZE[0] < SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC:
-        return False, "global resize cooldown"
-    refs, _pids = live_open_refs(mp)
-    if refs is None or refs:
-        log_throttled("offline_idle_" + r["key"],
-                      "OFFLINE_RESIZE_SKIP %s live_refs=%s" % (r["key"], refs), interval=300)
-        return False, "live refs=%s" % (refs,)
-    flush_root(r, force=True)
-    media_rels = [rel for rel, kind in plan_targets(r) if kind == "media"]
-    back_bytes = sum(dir_size(backing_of(r, rel)) for rel in media_rels)
-    ram_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
-    if back_bytes + 1048576 < ram_media:
-        return False, "backing incomplete"
-    if not unmount_root(r):
-        return False, "umount failed"
-    ok, why = mount_root(r, size_mib=want)
+    ok, why = live_resize_root(r, want)
     if not ok:
-        if mount_root(r, size_mib=cur, gate=False)[0]:
-            relink_ram_links(r)
-            _restore_fallback_links(r)
-            _restore_from_backing(r)
-        return False, "mount failed: %s" % why
-    relink_ram_links(r)
-    _restore_fallback_links(r)
-    _restore_from_backing(r)
-    _ensure_cache_dirs(r)
-    now_media = sum(dir_size(ram_of(r, rel)) for rel in media_rels)
-    if now_media + 1048576 < back_bytes:
-        unmount_root(r)
-        if mount_root(r, size_mib=cur, gate=False)[0]:
-            relink_ram_links(r)
-            _restore_fallback_links(r)
-            _restore_from_backing(r)
-        return False, "verify failed, rolled back"
-    _LAST_ANY_RESIZE[0] = time.time()
+        log_throttled("offline_idle_" + r["key"],
+                      "OFFLINE_RESIZE_SKIP %s %s" % (r["key"], why), interval=300)
+        return False, why
     log("IDLE_SHRINK %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
     return True, "shrunk"
 
@@ -3471,6 +3490,7 @@ def daemon():
     last_smart = 0.0
     last_daily = ""
     last_reclaim = 0.0
+    last_heal = 0.0
     last_container_heal = {}
     last_rebalance = 0.0
     last_premount = 0.0
@@ -3487,24 +3507,30 @@ def daemon():
                     resume_key(r["key"])
                     if restore_root(r):
                         log("SOCIAL_RESTORE %s" % r["key"])
-            # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）；同时全局自愈 0 悬空
-            if time.time() - last_reclaim >= 30:
-                last_reclaim = time.time()
+            # 退出后静默 + 3 轮低载释放社交卷（与 P58 统一）；全量目录自愈降到 120s 一次，
+            # 避免每 30s 遍历所有容器拖高 CPU（自愈不紧急，业务读写路径另有即时 0 悬空保护）
+            now_t = time.time()
+            if now_t - last_reclaim >= 30:
+                last_reclaim = now_t
+                do_heal = now_t - last_heal >= 120
+                if do_heal:
+                    last_heal = now_t
                 for r in rs:
-                    n = heal_dangling_links(r)
-                    if n:
-                        log("HEAL_DANGLING %s %d" % (r["key"], n))
-                    nd = heal_demote_dangling_links(r)
-                    if nd:
-                        log("HEAL_DEMOTE_DANGLING %s %d" % (r["key"], nd))
-                    if time.time() - last_container_heal.get(r["key"], 0) >= 300:
-                        last_container_heal[r["key"]] = time.time()
-                        hc = heal_container_demote_links(r)
-                        if hc["restored"] or hc["removed"] or hc["freed"]:
-                            log("HEAL_CONTAINER_DEMOTE %s restored=%d removed=%d freed=%.1fMiB"
-                                % (r["key"], hc["restored"], hc["removed"],
-                                   hc["freed"] / 1048576.0))
-                    if not exact_run.get(r["key"]):
+                    if do_heal:
+                        n = heal_dangling_links(r)
+                        if n:
+                            log("HEAL_DANGLING %s %d" % (r["key"], n))
+                        nd = heal_demote_dangling_links(r)
+                        if nd:
+                            log("HEAL_DEMOTE_DANGLING %s %d" % (r["key"], nd))
+                        if time.time() - last_container_heal.get(r["key"], 0) >= 1800:
+                            last_container_heal[r["key"]] = time.time()
+                            hc = heal_container_demote_links(r)
+                            if hc["restored"] or hc["removed"] or hc["freed"]:
+                                log("HEAL_CONTAINER_DEMOTE %s restored=%d removed=%d freed=%.1fMiB"
+                                    % (r["key"], hc["restored"], hc["removed"],
+                                       hc["freed"] / 1048576.0))
+                    if do_heal and not exact_run.get(r["key"]):
                         n4 = restore_disabled_targets(r)
                         if n4:
                             log("RESTORE_DISABLED %s %d -> physical" % (r["key"], n4))

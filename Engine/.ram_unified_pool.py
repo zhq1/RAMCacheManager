@@ -432,6 +432,43 @@ def run_once(apply=False, state_dir_override=None, now=None):
                     last_shrink = srep.get("last_action") or last_shrink
         except Exception as e:
             executed.append({"ok": False, "error": "slice_pool: %r" % (e,)})
+        # 自学习缩容落地：仅对通过全部门控（静默/无打开句柄/低 swap/冷却）的卷执行一次
+        # RAM→RAM 在线换卷，不写 SSD、不卸载回退软链；高负载时整轮跳过避免卡顿。
+        try:
+            load_avg = float(os.getloadavg()[0])
+        except Exception:
+            load_avg = 0.0
+        try:
+            max_load = float(os.environ.get(
+                "WB_RAM_POOL_RESIZE_MAX_LOAD",
+                str(max(4.0, int(os.cpu_count() or 4) * 1.5))))
+        except ValueError:
+            max_load = max(4.0, int(os.cpu_count() or 4) * 1.5)
+        if plans and load_avg < max_load:
+            try:
+                pm = _load_mod("wb_up_pm", ".ram_partitions.py")
+                for p in plans[:1]:
+                    key = str(p.get("short") or p.get("key") or "")
+                    if key.startswith("part:"):
+                        key = key[len("part:"):]
+                    if not key or "__resize" in key:
+                        continue
+                    cur = float(p.get("current_mib") or 0)
+                    tgt = int(p.get("target_mib") or 0)
+                    if tgt <= 0 or tgt >= cur:
+                        continue
+                    try:
+                        rr = pm.resize_volume(key, tgt)
+                    except Exception as e:
+                        rr = {"ok": False, "error": repr(e)}
+                    last_shrink[p["key"]] = now
+                    _ok = bool(rr.get("ok"))
+                    executed.append({"key": key, "action": "shrink", "from": cur,
+                                     "to": tgt, "ok": _ok,
+                                     "error": "" if _ok else str(rr.get("error", ""))})
+                    break
+            except Exception as e:
+                executed.append({"ok": False, "error": "shrink_apply: %r" % (e,)})
 
     out = {"ts": now, "watermark": wm, "shrink_plans": plans,
            "busy_volumes": busy_volumes, "last_shrink": last_shrink,

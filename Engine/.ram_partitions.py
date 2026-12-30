@@ -763,24 +763,23 @@ def resize_volume(key, new_size_mib, idx=None):
         _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "copy failed: %s" % e, "key": key}
 
-    d = detach_volume(key, idx, force=True)
-    if not d.get("ok"):
+    # 先只 umount 旧卷、保留旧设备用于失败回滚；新卷接管挂载点成功后再 detach 旧设备。
+    # （旧实现调用 detach_volume 会拒绝保留卷 hot_io，且 detach 后无法回滚挂回旧设备）
+    trash = os.path.join(old_mnt, ".Trashes")
+    if os.path.isdir(trash):
+        shutil.rmtree(trash, ignore_errors=True)
+    rc, _, err = _run(["/sbin/umount", old_mnt], timeout=20)
+    if rc != 0:
         _discard_resize_volume(new, idx, tmp_key)
-        return {"ok": False, "error": "old detach failed: %s" % d.get("error")}
+        return {"ok": False, "error": "old umount failed: %s" % ((err or "").strip()[:160])}
     rc, _, err = _run(["/sbin/umount", new_mnt], timeout=15)
     if rc != 0:
         if not _restore_old_mount(old, idx):
             return {"ok": False, "error": "tmp umount failed and old rollback failed: %s" % err}
         _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "tmp umount failed: %s" % err}
-    try:
-        os.rmdir(old_mnt)
-        os.rename(new_mnt, old_mnt)
-    except OSError as e:
-        if not _restore_old_mount(old, idx):
-            return {"ok": False, "error": "mount point swap failed and old rollback failed: %s" % e}
-        _discard_resize_volume(new, idx, tmp_key)
-        return {"ok": False, "error": "mount point swap failed: %s" % e}
+    # 直接在新设备上挂载回原挂载点：无需删除/改名目录（mount 可覆盖有残留文件的目录），
+    # 失败时旧设备仍在、可直接挂回，数据零丢失。
     rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", new["dev"], old_mnt], timeout=15)
     if rc != 0 and not is_mounted(old_mnt):
         if not _restore_old_mount(old, idx):
@@ -788,6 +787,10 @@ def resize_volume(key, new_size_mib, idx=None):
                     "recovery_required": True}
         _discard_resize_volume(new, idx, tmp_key)
         return {"ok": False, "error": "remount failed: %s" % err}
+    # 新卷已在原挂载点生效：释放旧 ram 设备（保留卷 hot_io 也必须在换卷后释放旧设备）
+    old_dev = old.get("dev") or ""
+    if old_dev:
+        _run(["/usr/bin/hdiutil", "detach", old_dev, "-force"], timeout=20)
     idx["volumes"].pop(key, None)
     idx["volumes"].pop(tmp_key, None)
     new["key"] = key
@@ -797,6 +800,7 @@ def resize_volume(key, new_size_mib, idx=None):
     new["app"] = old.get("app") or key
     idx["volumes"][key] = new
     save_index(idx)
+    _cleanup_resize_tmp(new_mnt)
     sync_finder_root(idx)
     return {"ok": True, "volume": new, "old_size_mib": old["size_mib"]}
 
@@ -2926,7 +2930,11 @@ def auto_scale_volumes(idx=None, swap_mib=None):
             else:
                 _RESIZE_FAIL_AT[key] = now
             continue
-        if (size >= MIN_VOL_MIB * 2 and now - _GROWN_AT.get(key, 0) >= SHRINK_AFTER_GROW_S
+        has_targets = any(isinstance(t, dict) and t.get("vol_key") == key
+                          and t.get("src") and os.path.islink(t["src"])
+                          for t in (idx.get("targets") or {}).values())
+        if (size > MIN_VOL_MIB * 2 and not has_targets
+                and now - _GROWN_AT.get(key, 0) >= SHRINK_AFTER_GROW_S
                 and used / max(1.0, size) < SHRINK_THRESHOLD_RATIO):
             headroom = max(FREE_RESERVE_MIB, SHRINK_HEADROOM_MIB)
             target = max(MIN_VOL_MIB, adaptive_tier_mib(used + headroom))
