@@ -203,6 +203,10 @@ class VramfsDaemon(object):
         self.mount_port = int(args.mount_port)
         self.interval = 0.5
         self.vramfs = os.path.join(self.repo, "Engine", ".ram_vramfs.py")
+        # 数据面优先使用 Rust 实现（Engine/bin/ram-vramfs）：slab 合并 DMA + 异步写回 + 无全局锁；
+        # 缺失或 WB_RAM_VRAMFS_RUST=0 时回退 Python 实现（协议完全兼容）。
+        self.vramfs_rs = os.environ.get("WB_RAM_VRAMFS_BIN") or os.path.join(
+            self.repo, "Engine", "bin", "ram-vramfs")
         self.desired_path = os.path.join(self.state_dir, "vramfs_desired.json")
         self.status_path = os.path.join(self.state_dir, "vramfs_status.json")
         self.stats_path = os.path.join(self.state_dir, "vramfs_stats.json")
@@ -241,6 +245,11 @@ class VramfsDaemon(object):
         except Exception:
             pass
 
+    def use_rust(self):
+        if os.environ.get("WB_RAM_VRAMFS_RUST", "1") == "0":
+            return False
+        return os.path.isfile(self.vramfs_rs) and os.access(self.vramfs_rs, os.X_OK)
+
     # ---------- mount helpers ----------
     def is_mounted(self):
         try:
@@ -268,26 +277,33 @@ class VramfsDaemon(object):
             return True
         try:
             os.makedirs(self.mount_point, exist_ok=True)
-            # 256KiB rsize/wsize：服务端全局锁串行化下，单 740MiB 批量迁移从 11658 次
-            # 64KiB RPC 降到约 3000 次，显著压缩排队时长；VramStore 按 64KiB 块写入无尺寸假设。
-            # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动。
-            # hard + timeo=100(10s) + retrans=5：实测慢 RPC 达 2–7s，原 timeo=30(3s)
-            # 会触发 macOS「服务器连接已中断」弹窗；10s 静默重试窗口覆盖批量迁移尖峰。
-            opts = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
+            # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动；
+            # hard + timeo=100(10s) + retrans=5 覆盖批量迁移尖峰，避免「服务器连接已中断」。
+            base = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
                     "hard,timeo=100,retrans=5,"
-                    "noatime,nodiratime,actimeo=2,rsize=262144,wsize=262144"
-                    % (self.mount_port, self.nfs_port))
-            r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
-                               capture_output=True, text=True, timeout=25)
-            if r.returncode != 0:
-                self.mount_error = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
-                return False
-            time.sleep(0.15)
-            if not self.is_mounted():
-                self.mount_error = "mount_nfs 返回成功但挂载点未出现"
-                return False
-            self.mount_error = ""
-            return True
+                    "noatime,nodiratime,actimeo=2" % (self.mount_port, self.nfs_port))
+            # Rust 数据面支持 1MiB rsize/wsize（单次 RPC 覆盖整 slab，合并 DMA 收益最大）；
+            # 若内核拒绝大传输参数则回退 256KiB，保证任何环境都能挂载。
+            if self.use_rust():
+                sizes = ("rsize=1048576,wsize=1048576", "rsize=262144,wsize=262144")
+            else:
+                sizes = ("rsize=262144,wsize=262144",)
+            last_err = ""
+            for sz in sizes:
+                opts = base + "," + sz
+                r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
+                                   capture_output=True, text=True, timeout=25)
+                if r.returncode != 0:
+                    last_err = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
+                    continue
+                time.sleep(0.15)
+                if self.is_mounted():
+                    self.mount_error = ""
+                    self.log("显存卷已挂载 rsize/wsize=%s" % sz.split(",")[0].split("=")[1])
+                    return True
+                last_err = "mount_nfs 返回成功但挂载点未出现"
+            self.mount_error = last_err
+            return False
         except Exception as e:
             self.mount_error = "mount_nfs 异常: %r" % (e,)
             return False
@@ -303,7 +319,7 @@ class VramfsDaemon(object):
         finally:
             s.close()
 
-    def _pid_alive(self, pid, must_contain=".ram_vramfs.py"):
+    def _pid_alive(self, pid, must_contain=None):
         if not pid or pid <= 1:
             return False
         try:
@@ -313,9 +329,12 @@ class VramfsDaemon(object):
         try:
             out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="],
                                  capture_output=True, text=True, timeout=5).stdout
-            return must_contain in out
         except Exception:
             return False
+        if must_contain is None:
+            tokens = (".ram_vramfs.py", "ram-vramfs", "ram_vramfs")
+            return any(t in out for t in tokens)
+        return must_contain in out
 
     def cleanup_orphan_server(self):
         """上一次守护退出遗留的 vramfs 服务：先杀服务再卸载，避免端口占用。"""
@@ -367,8 +386,12 @@ class VramfsDaemon(object):
             pass
 
     def start_server(self):
-        if not os.path.exists(self.vramfs):
+        rust = self.use_rust()
+        if not rust and not os.path.exists(self.vramfs):
             self.last_error = "缺少 %s" % self.vramfs
+            return False
+        if rust and not os.path.exists(self.vramfs_rs):
+            self.last_error = "缺少 %s" % self.vramfs_rs
             return False
         if self._port_open(self.nfs_port) or self._port_open(self.mount_port):
             self.last_error = "端口 %d/%d 被其它进程占用" % (self.nfs_port, self.mount_port)
@@ -376,10 +399,16 @@ class VramfsDaemon(object):
         if not self.quota_mib:
             self.quota_mib = int(self.auto_state.get("quota_mib") or 128)
         write_text_atomic(self.quota_path, "%d\n" % self.quota_mib)
-        cmd = [PY, "-I", "-B", self.vramfs, "--serve", "--store", "vram",
-               "--size-mib", "4096", "--port", str(self.nfs_port),
-               "--mount-port", str(self.mount_port),
-               "--quota-file", self.quota_path, "--stats-file", self.stats_path]
+        if rust:
+            cmd = [self.vramfs_rs, "--serve", "--store", "vram",
+                   "--size-mib", "4096", "--port", str(self.nfs_port),
+                   "--mount-port", str(self.mount_port),
+                   "--quota-file", self.quota_path, "--stats-file", self.stats_path]
+        else:
+            cmd = [PY, "-I", "-B", self.vramfs, "--serve", "--store", "vram",
+                   "--size-mib", "4096", "--port", str(self.nfs_port),
+                   "--mount-port", str(self.mount_port),
+                   "--quota-file", self.quota_path, "--stats-file", self.stats_path]
         logf = open(self.log_path, "ab")
         try:
             self.proc = subprocess.Popen(cmd, stdout=logf, stderr=logf,
@@ -398,7 +427,8 @@ class VramfsDaemon(object):
             write_text_atomic(self.pid_path, "%d\n" % self.proc.pid)
         except OSError:
             pass
-        self.log("已启动显存服务 pid=%d quota=%dMiB" % (self.proc.pid, self.quota_mib))
+        self.log("已启动显存服务 pid=%d quota=%dMiB backend=%s"
+                 % (self.proc.pid, self.quota_mib, "rust" if rust else "python"))
         return True
 
     def server_ready(self):
@@ -419,8 +449,8 @@ class VramfsDaemon(object):
             return
         self.last_probe = time.time()
         try:
-            r = subprocess.run([PY, "-I", "-B", self.vramfs, "--probe"],
-                               capture_output=True, text=True, timeout=10)
+            probe_cmd = [self.vramfs_rs, "--probe"] if self.use_rust() else [PY, "-I", "-B", self.vramfs, "--probe"]
+            r = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=10)
             devs = json.loads(r.stdout or "[]")
             if devs:
                 d = sorted(devs, key=lambda x: -int(x.get("global_mib") or 0))[0]

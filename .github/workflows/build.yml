@@ -40,6 +40,22 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Build Rust NFS data plane (universal)
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/vramfs-target"
+          cargo build --release --offline --manifest-path Engine/vramfs_rs/Cargo.toml --target x86_64-apple-darwin
+          cargo build --release --offline --manifest-path Engine/vramfs_rs/Cargo.toml --target aarch64-apple-darwin
+          mkdir -p Engine/bin
+          lipo -create \
+            "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ram-vramfs" \
+            "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/ram-vramfs" \
+            -output Engine/bin/ram-vramfs
+          chmod +x Engine/bin/ram-vramfs
+          lipo -info Engine/bin/ram-vramfs
+          ./Engine/bin/ram-vramfs --selftest
+
       - name: Run Python regression suite
         run: |
           set -euo pipefail

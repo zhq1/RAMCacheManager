@@ -58,3 +58,6 @@ __pycache__/
 
 # CodeCrew pipeline artifacts
 .agent-runs/
+
+# Rust 显存数据面构建缓存
+Engine/vramfs_rs/target/
