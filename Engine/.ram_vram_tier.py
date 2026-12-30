@@ -1200,7 +1200,8 @@ def _shift_tier(src, key, from_tier, to_tier, include_source=False):
             old_target = os.path.realpath(src)
         except OSError:
             pass
-    new_target = _target_for(key, to_tier)
+    size_mib = _dir_size(old_target) / 1048576.0 if os.path.isdir(old_target) else 0.0
+    new_target = _target_for(key, to_tier, size_mib)
     if os.path.realpath(src) == os.path.realpath(new_target) and os.path.isdir(new_target):
         return True, "already"
     os.makedirs(os.path.dirname(new_target), exist_ok=True)

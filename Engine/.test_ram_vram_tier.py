@@ -1991,6 +1991,28 @@ class O41SpinFixTests(unittest.TestCase):
         self.assertIn("文件上限", why)
         self.assertGreaterEqual(n3, 301)
 
+    def test_o41_09_shift_tier_picks_volume_by_size(self):
+        """O41-09：_shift_tier 换层时按体积选内存卷，不落小主卷导致 ENOSPC。"""
+        small = os.path.join(self.root, "small_vol")
+        big = os.path.join(self.root, "big_vol")
+        os.makedirs(small)
+        os.makedirs(big)
+        src = os.path.join(self.root, "src")
+        os.makedirs(src)
+        with open(os.path.join(src, "blob.bin"), "wb") as f:
+            f.write(b"X" * 4096)
+        vram_tier = os.path.join(self.vram, self.t.VRAM_DIR, "k")
+        os.makedirs(vram_tier)
+        with open(os.path.join(vram_tier, "blob.bin"), "wb") as f:
+            f.write(b"X" * 4096)
+        link = os.path.join(self.root, "link")
+        os.symlink(vram_tier, link)
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(small, 8.0), (big, 96.0)]):
+            ok, why = self.t._shift_tier(link, "k", "vram", "ram")
+        self.assertTrue(ok, why)
+        self.assertEqual(os.path.realpath(link),
+                         os.path.realpath(os.path.join(big, self.t.RAM_DIR, "k")))
+
     def test_o41_08_tick_quota_accumulates(self):
         """O41-08：多目标累计不超过额度，超限项 skipped 且原路径不动。"""
         p1 = self._mkfiles("q1", 2)
