@@ -2105,5 +2105,241 @@ class S2TierPolicyTests(unittest.TestCase):
             self.assertGreaterEqual(self.t.swap_used_mib(), 0.0)
 
 
+
+
+class BuildHotWriteStabilityTests(unittest.TestCase):
+    """B1–B6：构建热写稳定——禁双计数误降层/禁活跃期整目录回写 SSD/降层冷却/备份回收。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_vt_bhw_", dir="/tmp")
+        self.home = os.path.join(self.root, "home")
+        self.vram = os.path.join(self.root, "vram")
+        self.ram = os.path.join(self.root, "ram")
+        self.state = os.path.join(self.root, "state")
+        for d in (self.home, self.vram, self.ram, self.state):
+            os.makedirs(d, exist_ok=True)
+        os.environ["WB_RAM_HOME"] = self.state
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_RAM_MNT"] = self.ram
+        os.environ["WB_VRAM_TIER_TEST_MOUNT"] = "1"
+        os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "1"
+        os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
+        os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
+        os.environ["WB_VRAM_TIER_REPORT"] = os.path.join(self.state, "vram_tier_report.json")
+        self._prev_swap = os.environ.get("WB_VRAM_TIER_SWAP_USED_MIB")
+        os.environ["WB_VRAM_TIER_SWAP_USED_MIB"] = "512"
+        self._status(1326.0, 100.0)
+
+    def tearDown(self):
+        for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_TEST_MOUNT",
+                  "WB_VRAM_TIER_ONLY_CUSTOM", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
+                  "WB_VRAM_TIER_REPORT", "WB_VRAM_TIER_LEARN", "WB_VRAM_TIER_DISCOVERED",
+                  "WB_VRAM_TIER_TARGETS",
+                  "WB_VRAM_TIER_ACTIVE_HOLD_SEC", "WB_VRAM_TIER_DEMOTE_HOLD_SEC"):
+            os.environ.pop(k, None)
+        if self._prev_swap is None:
+            os.environ.pop("WB_VRAM_TIER_SWAP_USED_MIB", None)
+        else:
+            os.environ["WB_VRAM_TIER_SWAP_USED_MIB"] = self._prev_swap
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _status(self, quota, used):
+        with open(os.environ["WB_VRAM_TIER_STATUS"], "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": quota, "used_mib": used, "hard_limit_mib": quota,
+                       "updated": time.time(), "heartbeat": time.time()}, f)
+
+    def _tier(self):
+        return load("wb_vt_bhw_%d" % int(time.time() * 1e6), ".ram_vram_tier.py")
+
+    def _profile(self, mib, newest, realtime=False, vram_fit=1.0):
+        b = int(mib * 1048576)
+        return {"total_bytes": b, "sampled": False, "vram_fit": vram_fit,
+                "realtime": realtime, "newest_mtime": newest, "groups": {"other": b}}
+
+    def _empty_social(self):
+        return {"candidates": 0, "placed": 0, "demand_mib": 0.0,
+                "actions": [], "errors": [], "skipped": []}
+
+    def _vram_build_entry(self, t, key, mib, newest):
+        phys = os.path.join(self.home, key)
+        target = t._target_for(key, "vram")
+        os.makedirs(target, exist_ok=True)
+        os.makedirs(os.path.dirname(phys), exist_ok=True)
+        fp = os.path.join(target, "chunk.bin")
+        with open(fp, "wb") as f:
+            f.write(b"build-data")
+        os.utime(fp, (newest, newest))
+        os.utime(target, (newest, newest))
+        os.symlink(target, phys)
+        ent = {"path": phys, "category": "自动发现·冷构建单元", "tier": "vram",
+               "bytes": int(mib * 1048576), "auto": True,
+               "last_used": time.time() - 7200, "target": target}
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {key: ent}}, f)
+        return phys, target
+
+    def test_b1_vram_build_not_double_counted_demoted(self):
+        """B1：495MiB 构建单元单独未超 928MiB 占比上限，不得被重复计数误判降层。"""
+        t = self._tier()
+        now = time.time()
+        phys, _ = self._vram_build_entry(t, "build_big", 495.0, now - 7200)
+        with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
+             mock.patch.object(t, "candidate_entries", return_value=[]), \
+             mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "analyze_dir",
+                               return_value=self._profile(495.0, now - 7200)):
+            rep = t.enforce(now=now)
+        self.assertFalse(any("vram->disk" in str(a) for a in rep["actions"]), rep["actions"])
+        self.assertTrue(os.path.islink(phys))
+        self.assertEqual(open(os.path.join(phys, "chunk.bin"), "rb").read(), b"build-data")
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_big"]["tier"], "vram")
+
+    def test_b2_active_build_over_cap_kept_in_vram_no_ssd_write(self):
+        """B2：活跃写入（目录 mtime 新鲜）且超占比的构建单元暂留显存，不整目录回写 SSD。"""
+        t = self._tier()
+        now = time.time()
+        phys, _ = self._vram_build_entry(t, "build_hot", 2000.0, now)
+        restore_calls = []
+        with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
+             mock.patch.object(t, "candidate_entries", return_value=[]), \
+             mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "_restore_to_physical",
+                               side_effect=lambda *a, **k: restore_calls.append(a) or True), \
+             mock.patch.object(t, "analyze_dir",
+                               return_value=self._profile(2000.0, now)):
+            rep = t.enforce(now=now)
+        self.assertEqual(restore_calls, [], "活跃构建禁止整目录回写物理盘")
+        self.assertTrue(os.path.islink(phys))
+        self.assertFalse(any("vram->disk" in str(a) for a in rep["actions"]))
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_hot"]["tier"], "vram")
+        self.assertEqual(st["entries"]["build_hot"]["status"], "active_hold_vram")
+
+    def test_b3_fresh_dir_mtime_blocks_migration_even_if_files_old(self):
+        """B3：文件 mtime 较旧（copy2 保留 mtime）但目录 mtime 新鲜＝仍活跃，禁止迁入显存。"""
+        t = self._tier()
+        now = time.time()
+        bp = os.path.join(self.home, "build_unit")
+        os.makedirs(bp, exist_ok=True)
+        with open(os.path.join(bp, "chunk.bin"), "wb") as f:
+            f.write(b"x" * 1024)
+        # 目录 mtime 保持 now（新鲜），文件 profile newest 故意设为旧值
+        for root, _, fns in os.walk(bp):
+            for fn in fns:
+                os.utime(os.path.join(root, fn), (now - 7200, now - 7200))
+        mig = []
+        ent = {"key": "auto_build_mt", "category": "自动发现·冷构建单元", "path": bp, "auto": True}
+        with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "analyze_dir", return_value=self._profile(1.0, now - 7200)), \
+             mock.patch.object(t, "_migrate_real_to",
+                               side_effect=lambda *a, **k: mig.append(a) or (True, "ok")):
+            rep = t.enforce(now=now)
+        self.assertEqual(mig, [], "目录 mtime 新鲜时不得迁移")
+        self.assertFalse(os.path.islink(bp))
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["auto_build_mt"]["tier"], "disk")
+        self.assertIn("活跃", st["entries"]["auto_build_mt"].get("reason", ""))
+
+    def test_b4_demoted_build_cooldown_prevents_repromote(self):
+        """B4：刚降层的构建单元在冷却期内不再次升层；冷却结束后允许迁入。"""
+        t = self._tier()
+        now = time.time()
+        bp = os.path.join(self.home, "build_demoted")
+        os.makedirs(bp, exist_ok=True)
+        with open(os.path.join(bp, "chunk.bin"), "wb") as f:
+            f.write(b"y" * 1024)
+        old = now - 7200
+        for root, _, fns in os.walk(bp):
+            for fn in fns:
+                os.utime(os.path.join(root, fn), (old, old))
+            os.utime(root, (old, old))
+        ent_state = {"path": bp, "category": "自动发现·冷构建单元", "tier": "disk",
+                     "bytes": 1024, "auto": True, "last_demoted": now - 60}
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {"auto_build_cd": ent_state}}, f)
+        ent = {"key": "auto_build_cd", "category": "自动发现·冷构建单元", "path": bp, "auto": True}
+        mig = []
+        with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "analyze_dir", return_value=self._profile(0.1, old)), \
+             mock.patch.object(t, "_migrate_real_to",
+                               side_effect=lambda *a, **k: mig.append(a) or (True, "ok")):
+            rep = t.enforce(now=now)
+            self.assertEqual(mig, [], "冷却期内禁止再次升层")
+            st = json.load(open(t.state_path(), encoding="utf-8"))
+            self.assertEqual(st["entries"]["auto_build_cd"]["tier"], "disk")
+            self.assertIn("冷却", st["entries"]["auto_build_cd"].get("reason", ""))
+            with mock.patch.dict(os.environ, {"WB_VRAM_TIER_DEMOTE_HOLD_SEC": "0"}):
+                rep2 = t.enforce(now=now)
+        self.assertEqual(len(mig), 1, "冷却结束后应允许升层")
+        self.assertTrue(any("disk->vram" in str(a) for a in rep2["actions"]))
+
+    def test_b5_cleanup_backups_removes_duplicate_and_recovers_missing(self):
+        """B5：主路径可用时删除 .wb_tier_bak 重复副本；主路径缺失时从备份回滚恢复并清理条目。"""
+        t = self._tier()
+        parent = os.path.join(self.home, "cache_root")
+        os.makedirs(parent, exist_ok=True)
+        base1 = os.path.join(parent, "unit_a")
+        os.makedirs(base1, exist_ok=True)
+        with open(os.path.join(base1, "f"), "w") as f:
+            f.write("new")
+        bak1 = base1 + ".wb_tier_bak"
+        os.makedirs(bak1, exist_ok=True)
+        with open(os.path.join(bak1, "f"), "w") as f:
+            f.write("old")
+        base2 = os.path.join(parent, "unit_b")
+        bak2 = base2 + ".wb_tier_bak"
+        os.makedirs(bak2, exist_ok=True)
+        with open(os.path.join(bak2, "g"), "w") as f:
+            f.write("recover-me")
+        st = {"entries": {
+            "k1": {"path": base1},
+            "k2": {"path": bak1},
+            "k3": {"path": bak2},
+        }}
+        dry = t.cleanup_tier_backups(st, dry_run=True)
+        self.assertTrue(os.path.isdir(bak1) and os.path.isdir(bak2), "dry-run 不得删除")
+        self.assertIn(bak1, dry["removed"])
+        res = t.cleanup_tier_backups(st, dry_run=False)
+        self.assertIn(bak1, res["removed"])
+        self.assertFalse(os.path.lexists(bak1), "主路径可用时应清理重复备份")
+        self.assertEqual(open(os.path.join(base1, "f")).read(), "new")
+        self.assertFalse(os.path.lexists(bak2), "主路径缺失时应回滚恢复")
+        self.assertEqual(open(os.path.join(base2, "g")).read(), "recover-me")
+        self.assertIn("k2", res["pruned_entries"])
+        self.assertIn("k3", res["pruned_entries"])
+        self.assertIn("k1", st["entries"])
+        self.assertNotIn("k2", st["entries"])
+        self.assertNotIn("k3", st["entries"])
+
+    def test_b6_backup_paths_excluded_from_candidates_and_numbered_suffix(self):
+        """B6：配置与发现候选排除 .wb_tier_bak/.wb_tier_bak.1 等备份路径。"""
+        t = self._tier()
+        normal = os.path.join(self.home, "normal_cache")
+        os.makedirs(normal, exist_ok=True)
+        bak = os.path.join(self.home, "x.wb_tier_bak")
+        os.makedirs(bak, exist_ok=True)
+        with open(os.path.join(self.state, "vram_tier_targets.json"), "w", encoding="utf-8") as f:
+            json.dump({"targets": [
+                {"key": "ok", "path": normal, "category": "缓存"},
+                {"key": "bak", "path": bak, "category": "缓存"},
+                {"key": "bak1", "path": normal + ".wb_tier_bak.1", "category": "缓存"},
+            ]}, f)
+        cands = t.candidate_entries()
+        keys = [c["key"] for c in cands]
+        self.assertIn("ok", keys)
+        self.assertNotIn("bak", keys)
+        self.assertNotIn("bak1", keys)
+        self.assertTrue(t._is_backup_path("/x/y.wb_tier_bak.1"))
+        self.assertTrue(t._is_backup_path("/x/y.wb_tier_restore"))
+        self.assertFalse(t._is_backup_path("/x/y/zbak"))
+        self.assertEqual(t._backup_base("/x/y.wb_tier_bak.1"), "/x/y")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

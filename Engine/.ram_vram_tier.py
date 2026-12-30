@@ -46,6 +46,9 @@ STATUS_FRESH_SEC = 15.0
 LOG_FRESH_SEC = 120.0          # 日志文件最近修改在此窗口内视为活跃写（实时性高）
 HOT_HOLD_SEC = 180.0           # 观测到写入后维持「热」的迟滞窗口
 AUTO_COOLDOWN_SEC = 300.0      # 自动发现目录最近修改在此窗口内不迁移（可能正在构建）
+ACTIVE_HOLD_SEC = 600.0        # 活跃写入保护：自动发现目录（尤其构建单元）在写入后此窗口内不做整目录搬运/回写
+DEMOTE_HOLD_SEC = 6 * 3600.0   # 显存降层回物理盘后的再升层冷却（防显存↔磁盘往返搬运）
+BUILD_CAP_HYSTERESIS = 1.02    # 构建显存占比上限回差，避免边界抖动
 RAM_SHARE = 0.15               # 内存盘回退层最多占用物理可用内存的比例
 RAM_RESERVE_MIB = 16.0         # 单卷保留余量上限（按卷比例计算，避免小卷逐卷扣 16MiB 浪费）
 VOLUME_RESERVE_RATIO = 0.12    # 单卷保留比例，与上限共同取小
@@ -721,14 +724,153 @@ def auto_key(path):
 
 BACKUP_SUFFIXES = (".wb_direct_bak", ".wb_tier_bak", ".wb_direct_tmp",
                    ".tier_tmp", ".wb_tier_restore")
+_BACKUP_RE = re.compile(
+    r"\.(?:wb_direct_bak|wb_tier_bak|wb_direct_tmp|wb_tier_tmp|wb_tier_restore|tier_tmp)(?:\.\d+)?$")
 
 
 def _is_backup_path(path):
-    """排除本系统回滚备份/临时位，避免把 .wb_tier_bak 当成冷构建单元重复迁移。"""
+    """排除本系统回滚备份/临时位（含 .bak.1 编号位），避免当成缓存/构建单元重复迁移。"""
     low = (path or "").replace("\\", "/").lower()
-    segs = low.split("/")
-    return any(any(segs[i].endswith(sfx) for sfx in BACKUP_SUFFIXES)
-               for i in range(len(segs)))
+    return any(_BACKUP_RE.search(seg) for seg in low.split("/") if seg)
+
+
+def _backup_base(path):
+    """备份/临时目录对应的主路径（去掉后缀）。"""
+    return _BACKUP_RE.sub("", path or "")
+
+
+def _active_hold_sec():
+    return max(0.0, _env_float("WB_VRAM_TIER_ACTIVE_HOLD_SEC", ACTIVE_HOLD_SEC))
+
+
+def _demote_hold_sec():
+    return max(0.0, _env_float("WB_VRAM_TIER_DEMOTE_HOLD_SEC", DEMOTE_HOLD_SEC))
+
+
+def _path_recently_written(path, now, profile=None, window=None):
+    """目录是否处于活跃写入窗口：取目录/实际层 mtime 与采样 newest_mtime 的较大值。
+
+    活跃写入期间绝不整目录搬运（编译产物被复制回 SSD 既产生大量真实写，也与编译进程竞态）。
+    """
+    w = _active_hold_sec() if window is None else float(window)
+    newest = 0.0
+    if w <= 0:
+        return False
+    try:
+        newest = float(os.stat(path).st_mtime)
+    except OSError:
+        pass
+    if isinstance(profile, dict):
+        try:
+            newest = max(newest, float(profile.get("newest_mtime") or 0.0))
+        except (TypeError, ValueError):
+            pass
+    return newest > 0 and (now - newest) < w
+
+
+def _base_usable(base):
+    """主路径是否处于可用状态（含空目录判断，避免误删唯一副本备份）。"""
+    try:
+        if os.path.islink(base):
+            return os.path.exists(base)
+        if os.path.isdir(base):
+            return bool(os.listdir(base))
+        return os.path.lexists(base)
+    except OSError:
+        return False
+
+
+def cleanup_tier_backups(st=None, dry_run=False, max_remove=6, rounds=20):
+    """回收/回滚本模块的 .wb_tier_bak/.wb_tier_restore/.wb_tier_tmp 残留。
+
+    - 主路径可用：残留备份是重复副本，安全清理；
+    - 主路径缺失/为空：把备份改名回滚到主路径（崩溃于改链窗口时恢复原目录，不丢数据）；
+    - 同步剔除指向备份路径的陈旧 state/learn 条目。
+    """
+    st = st if isinstance(st, dict) else _load_state()
+    entries = st.get("entries")
+    if not isinstance(entries, dict):
+        entries = {}
+        st["entries"] = entries
+    dirs = set()
+    for ent in entries.values():
+        p = ent.get("path") if isinstance(ent, dict) else ""
+        if p:
+            dirs.add(os.path.dirname(p))
+    disc = _load_json(discover_path(), {})
+    if isinstance(disc, dict):
+        for it in (disc.get("items") or []):
+            if isinstance(it, dict) and it.get("path"):
+                dirs.add(os.path.dirname(str(it.get("path"))))
+    removed, recovered = [], []
+    acted = 0
+    for d in sorted(x for x in dirs if x and os.path.isdir(x)):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for nm in names:
+            if acted >= max_remove:
+                break
+            if not _BACKUP_RE.search(nm):
+                continue
+            bp = os.path.join(d, nm)
+            base = _backup_base(bp)
+            if not base or base == bp or _is_backup_path(base):
+                continue
+            if _base_usable(base):
+                if not dry_run:
+                    _remove_tree(bp, rounds=rounds)
+                    if os.path.lexists(bp):
+                        acted += 1
+                        continue  # 大目录下轮继续
+                removed.append(bp)
+                acted += 1
+            else:
+                if not dry_run:
+                    try:
+                        if os.path.isdir(base) and not os.path.islink(base):
+                            try:
+                                os.rmdir(base)  # 仅空目录可删；非空则放弃回滚
+                            except OSError:
+                                continue
+                        elif os.path.lexists(base):
+                            os.unlink(base)
+                        os.rename(bp, base)
+                        recovered.append(bp)
+                        acted += 1
+                    except OSError:
+                        continue
+                else:
+                    recovered.append(bp)
+                    acted += 1
+        if acted >= max_remove:
+            break
+    pruned = []
+    learn = _load_learn() if not dry_run else None
+    learn_dirty = False
+    for key, ent in list(entries.items()):
+        p = ent.get("path") if isinstance(ent, dict) else ""
+        if not p or not _is_backup_path(p):
+            continue
+        if dry_run:
+            pruned.append(key)
+            continue
+        if os.path.lexists(p):
+            continue  # 未清完，下轮再清条目
+        entries.pop(key, None)
+        pruned.append(key)
+        if isinstance(learn, dict):
+            items = learn.get("items")
+            if isinstance(items, dict) and p in items:
+                items.pop(p, None)
+                learn_dirty = True
+    if learn_dirty:
+        try:
+            _atomic_write(learn_path(), learn)
+        except Exception:
+            pass
+    return {"removed": removed, "recovered": recovered, "pruned_entries": pruned}
 
 
 def discover(now=None, force=False):
@@ -924,7 +1066,7 @@ def candidate_entries(refresh_discover=False):
             cat = str(item.get("category") or "自定义缓存")
             if not p or not key or not (p.startswith(os.path.expanduser("~") + os.sep) or p.startswith("/tmp/")):
                 continue
-            if is_sensitive(p) or p in seen:
+            if is_sensitive(p) or p in seen or _is_backup_path(p):
                 continue
             seen.add(p)
             out.append({"key": key, "category": cat, "path": p, "auto": False})
@@ -936,7 +1078,7 @@ def candidate_entries(refresh_discover=False):
             p = os.path.abspath(str(it.get("path") or ""))
             key = str(it.get("key") or "")
             cat = str(it.get("category") or "自动发现")
-            if not p or not key or p in seen or is_sensitive(p):
+            if not p or not key or p in seen or is_sensitive(p) or _is_backup_path(p):
                 continue
             seen.add(p)
             out.append({"key": key, "category": cat, "path": p, "auto": True})
@@ -1179,12 +1321,24 @@ def _repoint(path, target):
                 _remove_tree(backup)
             return True
         except OSError:
-            # 回滚：恢复原目录
-            if backup and not os.path.lexists(path):
-                try:
-                    os.rename(backup, path)
-                except OSError:
-                    pass
+            # 回滚：恢复原目录；若写入方在改链窗口重建了原目录，则把备份内容按名合并回去
+            # （同盘 rename 不拷贝数据）并清理备份，避免残留 .wb_tier_bak 重复占用真实盘。
+            if backup and os.path.lexists(backup):
+                if not os.path.lexists(path):
+                    try:
+                        os.rename(backup, path)
+                    except OSError:
+                        pass
+                elif os.path.isdir(path) and not os.path.islink(path):
+                    try:
+                        for nm in os.listdir(backup):
+                            sp = os.path.join(backup, nm)
+                            dp = os.path.join(path, nm)
+                            if not os.path.lexists(dp):
+                                os.rename(sp, dp)
+                        _remove_tree(backup, rounds=12)
+                    except OSError:
+                        pass
             raise
     except OSError as e:
         log_line("repoint %s -> %s failed: %r" % (path, target, e))
@@ -1323,7 +1477,8 @@ def _load_state():
 
 
 def _record(entries, key, path, cat, tier, target, status="ok", extra=None):
-    entries[key] = {
+    prev = entries.get(key) if isinstance(entries.get(key), dict) else {}
+    ent = {
         "path": path,
         "category": cat,
         "tier": tier,
@@ -1333,20 +1488,27 @@ def _record(entries, key, path, cat, tier, target, status="ok", extra=None):
         "status": status,
         "updated": time.time(),
     }
+    if prev.get("last_demoted"):
+        ent["last_demoted"] = prev.get("last_demoted")
     if isinstance(extra, dict):
-        for k in ("vram_fit", "realtime", "heat", "reason", "auto", "dominant"):
+        for k in ("vram_fit", "realtime", "heat", "reason", "auto", "dominant", "last_demoted"):
             if k in extra:
-                entries[key][k] = extra[k]
+                ent[k] = extra[k]
+    entries[key] = ent
 
 
-def _unsuit_reason(profile, heat, is_auto, now):
-    """不适合放显存的原因（实时性/非冷缓存/热写）；适合则返回 None。"""
+def _unsuit_reason(profile, heat, is_auto, now, allow_hot=False):
+    """不适合放显存的原因（实时性/非冷缓存/热写）；适合则返回 None。
+
+    allow_hot=True 用于构建产物单元：编译活跃写入期正是需要显存承接写入的场景，
+    不能因 heat=hot 把刚放入显存的大目录再整目录复制回物理盘。
+    """
     fit = float(profile.get("vram_fit") or 0.0)
     if profile.get("realtime"):
         return "实时性高（数据库/活跃日志/临时写），不进显存"
     if fit < VRAM_FIT_MIN:
         return "非冷缓存占比高（源码/文本），不进显存"
-    if heat == "hot":
+    if heat == "hot" and not allow_hot:
         return "写活跃（热缓存），不占显存"
     return None
 
@@ -1366,7 +1528,7 @@ def _build_context(key, path, is_auto):
 
 
 def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0,
-                 allow_vram=True):
+                 allow_vram=True, build_like=False):
     """二维分层 + 预算给出目标层与原因。返回 (tier, reason)。
 
     读写要求大且体积小 → 内存盘优先（低延迟、无 NFS 全局锁争用）；
@@ -1378,7 +1540,7 @@ def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_
         if ram_ok and ram_room >= size_mib:
             return "ram", "小体积高频写（%.1f MiB≤%.0f MiB）→内存盘优先" % (size_mib, SMALL_HOT_MAX_MIB)
         return "disk", "小体积高频写但内存盘余量不足，留物理盘"
-    why = _unsuit_reason(profile, heat, is_auto, now)
+    why = _unsuit_reason(profile, heat, is_auto, now, allow_hot=build_like)
     if why:
         if ram_ok and ram_room >= size_mib:
             return "ram", why + "·放内存盘"
@@ -2406,6 +2568,11 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     errors = []
     skipped = []
     learn = _load_learn()
+    backup_cleanup = {"removed": [], "recovered": [], "pruned_entries": []}
+    try:
+        backup_cleanup = cleanup_tier_backups(st, dry_run=dry_run)
+    except Exception as e:
+        errors.append(("backup_cleanup", repr(e)))
 
     # 0) 先回收显存孤儿/临时残留，让后续社交与冷构建使用真实可用空间
     try:
@@ -2442,7 +2609,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     # 已纳管但规则路径已变化的条目（例如自定义目标删除后仍有软链）也纳入维护
     for key, ent in list(entries.items()):
         p = ent.get("path") if isinstance(ent, dict) else ""
-        if p and p not in seen_paths and os.path.islink(p) and _managed_root(p):
+        if p and p not in seen_paths and os.path.islink(p) and _managed_root(p) \
+                and not _is_backup_path(p):
             cat_old = str(ent.get("category") or "")
             cands.append({"key": key, "category": cat_old or "缓存", "path": p,
                           "auto": bool(ent.get("auto")) or ("构建" in cat_old) or ("自动发现" in cat_old)})
@@ -2534,9 +2702,17 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
                 vram_left_eff = 0.0  # 冷构建超出占比上限：回退内存盘或物理盘
             plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left_eff, ram_ok, ram_room,
-                                             size_mib, vram_cap_mib(), allow_vram=True)
+                                             size_mib, vram_cap_mib(), allow_vram=True,
+                                             build_like=build_like)
             if build_like and plan_tier == "ram" and "冷构建" in reason:
                 reason = reason + "·冷构建显存占比上限"
+            if not is_link and is_auto and plan_tier in ("vram", "ram"):
+                prev_ent = entries.get(key) if isinstance(entries.get(key), dict) else {}
+                hold_until = float(prev_ent.get("last_demoted") or 0.0) + _demote_hold_sec()
+                if hold_until > now:
+                    plan_tier, reason = "disk", "近期已降层，冷却期内不重复升层（避免搬运乒乓）"
+                elif _path_recently_written(p, now, prof):
+                    plan_tier, reason = "disk", "近期仍有写入（活跃编译/运行），暂不搬运"
             meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
 
             # 2a) 尚未纳管的真实目录
@@ -2590,11 +2766,21 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             except OSError:
                 pass
             if cur == "vram":
-                unsuit = _unsuit_reason(prof, heat, is_auto, now)
+                unsuit = _unsuit_reason(prof, heat, is_auto, now, allow_hot=build_like)
+                # build_vram_used 已包含本项自身字节：已驻留项按总量是否超上限（带回差）判断，
+                # 不能再加一次 size_mib，否则大单元会刚进显存就被重复计数误判超限→回写 SSD。
                 if build_like and not unsuit and build_budget > 0 \
-                        and build_vram_used + size_mib > build_budget:
+                        and build_vram_used > build_budget * BUILD_CAP_HYSTERESIS:
                     unsuit = "构建缓存超出显存占比上限→降层（为社交缓存留余量）"
                 if unsuit:
+                    # 活跃写入中的构建单元：整目录回写 SSD 既产生大量真实写又与编译进程竞态，
+                    # 留在显存等待冷却后再处理（编译期零物理盘回写）。
+                    if build_like and not prof.get("realtime") and _path_recently_written(p, now, prof):
+                        _record(entries, key, p, cat, "vram", cur_target, "active_hold_vram", meta)
+                        note_skip(key, p, cat, size_mib,
+                                  unsuit + "（活跃写入保护：暂留显存，不整目录回写）",
+                                  prof, heat, is_auto)
+                        continue
                     # 实时性敏感/变为热数据/非冷缓存：从显存降层（内存盘优先，否则物理盘），绝不阻塞
                     if ram_ok and ram_room >= size_mib:
                         if dry_run:
@@ -2605,6 +2791,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                         if ok:
                             ram_used += size_mib
                             ram_room = max(0.0, ram_room - size_mib)
+                            if build_like:
+                                build_vram_used = max(0.0, build_vram_used - size_mib)
                             stt = "realtime_ram_demoted" if prof.get("realtime") else "hot_ram_demoted"
                             _record(entries, key, p, cat, "ram", os.path.realpath(p) if is_link else _target_for(key, "ram"), stt, meta)
                             actions.append((key, "vram->ram", "ok"))
@@ -2616,7 +2804,11 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                             continue
                         ok = _restore_to_physical(p, key, "vram")
                         if ok:
-                            _record(entries, key, p, cat, "disk", "", "demoted_disk", meta)
+                            dem_meta = dict(meta)
+                            dem_meta["last_demoted"] = now
+                            _record(entries, key, p, cat, "disk", "", "demoted_disk", dem_meta)
+                            if build_like:
+                                build_vram_used = max(0.0, build_vram_used - size_mib)
                             actions.append((key, "vram->disk", "ok"))
                         else:
                             errors.append((key, "降层恢复物理目录失败"))
@@ -2628,6 +2820,11 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 continue
             # cur == "ram"：冷缓存且显存有余量则升到显存；否则保持内存盘
             if plan_tier == "vram" and not pressure:
+                if is_auto and _path_recently_written(p, now, prof):
+                    _record(entries, key, p, cat, "ram", cur_target, "active_hold_ram", meta)
+                    note_skip(key, p, cat, size_mib, "活跃写入保护：暂留内存盘，不整目录搬层",
+                              prof, heat, is_auto)
+                    continue
                 if dry_run:
                     actions.append((key, "ram->vram", "plan"))
                     continue
@@ -2715,7 +2912,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             float(e.get("bytes") or 0) / 1048576.0 for e in entries.values()
             if isinstance(e, dict) and e.get("tier") == "vram"
             and ("构建" in str(e.get("category") or "") or e.get("auto")))
-        if cap_build > 0 and cur_build > cap_build:
+        if cap_build > 0 and cur_build > cap_build * BUILD_CAP_HYSTERESIS:
             build_items = [(float(e.get("last_used") or 0), k) for k, e in entries.items()
                            if isinstance(e, dict) and e.get("tier") == "vram"
                            and ("构建" in str(e.get("category") or "") or e.get("auto"))
@@ -2729,6 +2926,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 ent = entries.get(k, {})
                 pth = ent.get("path", "")
                 size_mib = float(ent.get("bytes") or 0) / 1048576.0
+                if _path_recently_written(pth, now):
+                    continue  # 活跃编译单元不回写 SSD，待冷却后再评估
                 if dry_run:
                     actions.append((k, "vram->disk(build_cap)", "plan"))
                     demoted += 1
@@ -2736,8 +2935,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     continue
                 if _restore_to_physical(pth, k, "vram"):
                     _record(entries, k, pth, ent.get("category") or "自动发现·冷构建单元",
-                            "disk", "", "build_vram_cap_demoted")
+                            "disk", "", "build_vram_cap_demoted", {"last_demoted": now})
                     actions.append((k, "vram->disk(build_cap)", "ok"))
+                    build_vram_used = max(0.0, build_vram_used - size_mib)
                     evicted.append(k)
                     cur_build -= size_mib
                     demoted += 1
@@ -2825,6 +3025,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         "evicted": evicted,
         "skipped": skipped,
         "errors": errors,
+        "backup_cleanup": backup_cleanup,
         "dry_run": dry_run,
     }
     if not dry_run:
@@ -2908,7 +3109,8 @@ def scan(refresh_discover=False):
         else:
             if active:
                 plan_tier, why = _plan_target(prof, heat, is_auto, now, free, ram_ok,
-                                              ram_room, size_mib, cap)
+                                              ram_room, size_mib, cap,
+                                              build_like=is_auto and "构建" in cat)
             else:
                 plan_tier, why = "disk", "显存卷未挂载，按默认规则"
             if plan_tier == "vram":
