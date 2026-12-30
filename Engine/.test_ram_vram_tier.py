@@ -1516,6 +1516,30 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(old_target), "旧显存目标必须彻底清空")
         self.assertGreaterEqual(len(os.listdir(os.path.realpath(phys))), 120)
 
+    def test_p6_a_fresh_backup_clears_large_old_bak(self):
+        """P6-a：>40 文件的旧备份经多轮清理后可复用原位，不触发 Directory not empty。"""
+        t = self._tier()
+        bak = os.path.join(self.root, "old.wb_direct_bak")
+        os.makedirs(os.path.join(bak, "sub"), exist_ok=True)
+        for i in range(120):
+            with open(os.path.join(bak, "sub", "f%d.bin" % i), "wb") as f:
+                f.write(b"x")
+        self.assertEqual(t._fresh_backup(bak), bak)
+        self.assertFalse(os.path.lexists(bak))
+
+    def test_p6_b_fresh_backup_falls_back_to_numbered_slot(self):
+        """P6-b：旧备份清不完时改用编号位，改链不中断且旧数据不丢。"""
+        t = self._tier()
+        bak = os.path.join(self.root, "stuck.wb_direct_bak")
+        os.makedirs(bak, exist_ok=True)
+        with open(os.path.join(bak, "keep.bin"), "wb") as f:
+            f.write(b"keep-me")
+        with mock.patch.object(t, "_remove_tree", return_value=None):
+            slot = t._fresh_backup(bak)
+        self.assertEqual(slot, bak + ".1")
+        self.assertFalse(os.path.lexists(slot))
+        self.assertEqual(open(os.path.join(bak, "keep.bin"), "rb").read(), b"keep-me")
+
     @staticmethod
     def _tier():
         p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_vram_tier.py")

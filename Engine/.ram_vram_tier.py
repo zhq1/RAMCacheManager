@@ -991,6 +991,19 @@ def _remove_tree(path, rounds=1):
             return
 
 
+def _fresh_backup(bak):
+    """确保改链备份位可用：多轮分批清理旧备份；清不完则换编号位，绝不因非空目录中断改链。"""
+    _remove_tree(bak, rounds=12)
+    if not os.path.lexists(bak):
+        return bak
+    for n in range(1, 6):
+        cand = "%s.%d" % (bak, n)
+        _remove_tree(cand, rounds=12)
+        if not os.path.lexists(cand):
+            return cand
+    return None
+
+
 def _ensure_physical(path):
     """确保原路径存在且不是悬空软链（最终回退，保证程序不被阻塞）。"""
     if os.path.islink(path):
@@ -1961,10 +1974,12 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             if not _social_copy_to(target, src, reuse=True):
                 errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
                 continue
-            bak = src + ".wb_direct_bak"
+            bak = _fresh_backup(src + ".wb_direct_bak")
+            if not bak:
+                errors.append((key, "改链失败: 备份位不可用"))
+                continue
             tmp = src + ".wb_direct_tmp"
             try:
-                _remove_tree(bak)
                 if os.path.lexists(tmp):
                     os.unlink(tmp)
                 os.rename(src, bak)
@@ -2065,8 +2080,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         try:
             # 真实目录不能 os.replace(symlink, dir)：先备份 rename，失败可回滚
             if os.path.isdir(src) and not os.path.islink(src):
-                bak = src + ".wb_tier_bak"
-                _remove_tree(bak)
+                bak = _fresh_backup(src + ".wb_tier_bak")
+                if not bak:
+                    errors.append((key, "改链失败: 备份位不可用"))
+                    continue
                 os.rename(src, bak)
                 backup = bak
             tmp = src + ".wb_tier_tmp"
@@ -2075,7 +2092,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             os.symlink(target, tmp)
             os.replace(tmp, src)
             if backup:
-                _remove_tree(backup)
+                _remove_tree(backup, rounds=12)
                 backup = None
         except OSError as e:
             if backup and not os.path.lexists(src):
