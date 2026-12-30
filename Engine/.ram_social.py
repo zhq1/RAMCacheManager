@@ -91,9 +91,13 @@ _LAST_FALLBACK_LINKS = {}
 LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
 LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
 # 卡顿防护：高负载/swap 高压时不做换卷式调容；同卷刚调完进入稳定期，防止刚扩即缩抖动
-SOCIAL_RESIZE_MAX_LOAD = float(os.environ.get("WB_SOCIAL_RESIZE_MAX_LOAD", "8"))
-SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "60"))
+SOCIAL_RESIZE_MAX_LOAD = float(os.environ.get("WB_SOCIAL_RESIZE_MAX_LOAD", "4"))
+SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "300"))
 SOCIAL_RESIZE_SETTLE_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_SETTLE", "1800"))
+# 缩容/扩容防抖：长时间静默 + 显著差异才执行整卷换卷，避免 1MiB↔12MiB↔48MiB 反复挂载卸载卡顿
+SOCIAL_SHRINK_MIN_IDLE_SEC = float(os.environ.get("WB_SOCIAL_SHRINK_MIN_IDLE_SEC", "1800"))
+SOCIAL_RESIZE_MIN_DELTA_MIB = int(os.environ.get("WB_SOCIAL_RESIZE_MIN_DELTA_MIB", "8"))
+SOCIAL_RESIZE_MIN_RATIO = float(os.environ.get("WB_SOCIAL_RESIZE_MIN_RATIO", "1.25"))
 _LIVE_RESIZE_AT = {}
 _LIVE_DETACH_AT = {}
 _LAST_ANY_RESIZE = [0.0]
@@ -2657,6 +2661,8 @@ def live_resize_root(r, want_mib):
         return False, "out of range"
     if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < LIVE_RESIZE_COOLDOWN_SEC:
         return False, "cooldown"
+    if time.time() - _LAST_ANY_RESIZE[0] < SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC:
+        return False, "global cooldown"
     if want > cur:
         ok_gate, ginfo = _growth_gate(want - cur)
         if not ok_gate:
@@ -2669,12 +2675,6 @@ def live_resize_root(r, want_mib):
         return False, "live refs=%d pids=%s" % (refs, ",".join(sorted(pids)[:4]))
     if dangling_links(r):
         return False, "dangling before resize"
-    complete, _ = _media_backing_complete(r)
-    if not complete:
-        return False, "backing incomplete"
-    refs2, _ = live_open_refs(mp)
-    if refs2 is None or refs2:
-        return False, "live refs appeared during flush"
     old_dev = _ram_device_for(mp)
     tmp_mp = mp + "__live_resize"
     new_dev = ""
@@ -2786,8 +2786,31 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         out.append(item)
         if not apply or want == cur:
             continue
+        delta = want - cur
+        # 调容防抖门限：差异过小不换卷（避免 1/5/12MiB 级来回挂载卸载）
+        min_delta = max(SOCIAL_RESIZE_MIN_DELTA_MIB,
+                        int(cur * max(0.0, SOCIAL_RESIZE_MIN_RATIO - 1.0)))
         if running:
             if not allow_running:
+                continue
+            # 运行中禁止缩容：缩容只能发生在长时间静默的离线卷；运行中仅在余量不足时在线扩容
+            if delta < 0:
+                refs, _pids = live_open_refs(r["mount"])
+                if refs is None or refs:
+                    item["error"] = "live refs=%s" % (refs,)
+                else:
+                    item["error"] = "running shrink skipped"
+                continue
+            if delta < min_delta:
+                item["error"] = "grow hysteresis"
+                continue
+            try:
+                st = os.statvfs(r["mount"])
+                free_ratio = (st.f_bavail * st.f_frsize) / max(1.0, st.f_blocks * st.f_frsize)
+            except OSError:
+                free_ratio = 1.0
+            if free_ratio >= 0.25 and delta < max(16, int(cur * 0.5)):
+                item["error"] = "headroom sufficient"
                 continue
             ok, why = live_resize_root(r, want)
             if not ok:
@@ -2798,7 +2821,17 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             item["applied"] = True
             item["mode"] = "live"
             _LAST_ANY_RESIZE[0] = time.time()
+            log("LIVE_RESIZE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
             break  # 单轮最多一次调容，避免连续换卷拖慢系统
+        if abs(delta) < min_delta:
+            item["error"] = "resize hysteresis"
+            continue
+        if delta < 0:
+            # 缩容前要求长时间静默：离线换卷会回写 media 到真实盘，绝不在活跃/刚写入时触发
+            idle_sec, _sig = _volume_fingerprint(r["mount"])
+            if idle_sec < SOCIAL_SHRINK_MIN_IDLE_SEC:
+                item["error"] = "not idle (%.0fs)" % idle_sec
+                continue
         # 有活跃打开/映射引用时禁止离线卸载换卷（回退软链会破坏运行中应用）
         refs, _pids = live_open_refs(r["mount"])
         if refs is None or refs:
@@ -3007,14 +3040,8 @@ def reclaim_idle_roots(apply=False):
             _SOCIAL_IDLE_ROUNDS.pop(key, None)
             _SOCIAL_SIGNATURES.pop(key, None)
             resume_key(key)
-            # 运行中且身份精确活跃：仅 0 活跃 fd/mmap 时在线缩容，不进 suspended、不回退软链
-            if apply:
-                cur, used = mounted_stats(mp)
-                want = target_mib(r, used_mib=used)
-                if want < cur:
-                    ok, why = live_resize_root(r, want)
-                    if ok:
-                        log("RECLAIM_LIVE_RESIZE %s %dMiB -> %dMiB" % (key, cur, want))
+            # 运行中身份绝不缩容换卷（在线换卷需 umount/mount，是卡顿与回写来源），
+            # 容量不足由 rebalance 的低余量扩容路径处理
             continue
         cur, used = mounted_stats(mp)
         if cur <= 0 or used / float(cur) >= SOCIAL_IDLE_RATIO:
@@ -3040,6 +3067,14 @@ def reclaim_idle_roots(apply=False):
         if apply:
             keep = SOCIAL_IDLE_KEEP_MOUNTED and _growth_gate(SIZE_MIN_MIB)[0]
             if keep and want < cur:
+                # 缩容前要求长时间静默 + 显著差异，避免刚退出就整卷换卷/回写造成卡顿与写盘
+                idle_gate, _sig_g = _volume_fingerprint(mp)
+                min_delta = max(SOCIAL_RESIZE_MIN_DELTA_MIB,
+                                int(cur * max(0.0, SOCIAL_RESIZE_MIN_RATIO - 1.0)))
+                if idle_gate < SOCIAL_SHRINK_MIN_IDLE_SEC or (cur - want) < min_delta:
+                    item["error"] = "idle_gate idle=%.0fs delta=%d" % (idle_gate, cur - want)
+                    out.append(item)
+                    continue
                 ok, why = _shrink_idle_root(r, want)
                 if ok:
                     item["shrunk"] = True
@@ -3268,7 +3303,7 @@ def daemon():
             if time.time() - last_backoff >= 30:
                 backoff_guard()
                 last_backoff = time.time()
-            if time.time() - last_quota >= 60:
+            if time.time() - last_quota >= 300:
                 for r in roots():
                     if mounted(r["mount"]):
                         _ensure_cache_dirs(r)
@@ -3276,7 +3311,7 @@ def daemon():
                 apply_learned_quotas()
                 last_quota = time.time()
             # 运行中安全窗口右调：仅 0 活跃 fd/mmap 时在线换卷，释放运行中预占的富余容量
-            if time.time() - last_rebalance >= 60:
+            if time.time() - last_rebalance >= 300:
                 lock = _apps.acquire_lock(STATE + ".lock")
                 if lock:
                     try:

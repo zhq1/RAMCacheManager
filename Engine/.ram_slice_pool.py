@@ -377,9 +377,15 @@ def split_base_step(idx, logical, apply=False, pm=None, slice_mib=None):
                         "error": (r or {}).get("error", "")}
             return {"ok": True, "detached_base": logical, "plan": True}
         return {"ok": False, "error": "base not idle", "used_mib": base["used_mib"]}
+    # 小目标（<4MiB）与池化分片目标不做拆分迁移：逐个搬几十上百个 map/png 小文件只有抖动没有收益
+    big = [(tk, t) for tk, t in targets
+           if not t.get("pool") and float(t.get("size_mib") or 0) >= 4.0]
+    if not big:
+        return {"ok": False, "error": "no large target", "logical": logical,
+                "small_targets": len(targets)}
     if _busy(base["mount"]):
         return {"ok": False, "error": "base busy", "logical": logical}
-    tk, t = sorted(targets, key=lambda kv: float((kv[1] or {}).get("size_mib") or 0))[0]
+    tk, t = sorted(big, key=lambda kv: float((kv[1] or {}).get("size_mib") or 0))[0]
     pm = pm or _pm()
     dest_slice = next((m for m in ms if not m["is_base"]
                        and (m["size_mib"] - m["used_mib"]) > 1.0), None)

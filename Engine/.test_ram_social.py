@@ -16,6 +16,10 @@ SOCIAL_PY = os.path.join(ROOT, "Engine", ".ram_social.py")
 os.environ.setdefault("WB_SOCIAL_RESIZE_MAX_LOAD", "999999")
 os.environ.setdefault("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "0")
 os.environ.setdefault("WB_SOCIAL_RESIZE_SETTLE", "0")
+# 旧契约用例验证 rebalance 数学口径，稳定性防抖门控由 .test_ram_stability.py 专项覆盖
+os.environ.setdefault("WB_SOCIAL_SHRINK_MIN_IDLE_SEC", "0")
+os.environ.setdefault("WB_SOCIAL_RESIZE_MIN_DELTA_MIB", "0")
+os.environ.setdefault("WB_SOCIAL_RESIZE_MIN_RATIO", "1.0")
 
 
 def load_mod(name="wb_ram_social_test"):
@@ -1524,8 +1528,8 @@ class TestSocialBehavior(unittest.TestCase):
         self.assertIn("LIVE_DETACH_COOLDOWN_SEC", src)
         self.assertIn('"rebalance", "clean-media", "daily-clean", "reclaim", "detach"', src)
 
-    def test_c32_reclaim_running_uses_live_resize_not_suspend(self):
-        """C32：运行中卷复用在线缩容，不进入 suspended、不回退软链。"""
+    def test_c32_reclaim_running_never_shrinks_or_suspends(self):
+        """C32：运行中卷回收流程不缩容换卷（避免 umount/mount 卡顿），也不进入 suspended。"""
         m, r = self.m, self.root
         m.identity_running = lambda rr: True
         m.mounted_stats = lambda p: (192, 10)
@@ -1533,7 +1537,7 @@ class TestSocialBehavior(unittest.TestCase):
         calls = []
         m.live_resize_root = lambda rr, want: calls.append((rr["key"], want)) or (True, "resized")
         m.reclaim_idle_roots(apply=True)
-        self.assertEqual(calls, [(r["key"], 64)])
+        self.assertEqual(calls, [], "运行中身份禁止缩容换卷")
         self.assertNotIn(r["key"], m._SOCIAL_SUSPENDED)
 
 

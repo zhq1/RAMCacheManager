@@ -935,11 +935,12 @@ def flush_all(force=True, targets=None):
     return n
 
 
-def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
+def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None, need_free_mib=None):
     """仅清理可再生普通文件：按 mtime 从旧到新，保护隐藏/关键文件。
 
     若目标带 clean_suffixes（用户纳入的混合目录），只把匹配后缀的文件计入候选与容量上限，
     其余数据库/会话/凭据/配置永不删除，也不占用日志轮转额度。
+    need_free_mib：卷剩余空间低于安全水位时，额外按需清理最旧文件释放指定空间。
     """
     ram = linked_ram(t)
     if not os.path.isdir(ram):
@@ -972,6 +973,9 @@ def clean_target(t, dry_run=False, max_age_hours=None, max_mib=None):
             total_size += st.st_size
             files.append((st.st_mtime, st.st_size, p))
     total_mib = total_size / 1048576.0
+    if need_free_mib and need_free_mib > 0 and limit_mib is not None:
+        # 卷内不可清理数据（会话/数据库）也占用容量：按可用水位额外压缩可清理上限
+        limit_mib = max(0.0, min(float(limit_mib), total_mib - float(need_free_mib)))
     files.sort(key=lambda x: x[0])
     freed = 0
     deleted = 0
@@ -1138,8 +1142,33 @@ def smart_clean_all():
     return res
 
 
+def _volatile_effective_cap_mib(path=None):
+    """易失日志卷有效轮转上限：不得超过所在卷容量 75%（避免 96MiB 卷写满到 100% 写失败）。"""
+    try:
+        st = os.statvfs(path or VOLATILE_MNT)
+        total = st.f_blocks * st.f_frsize / 1048576.0
+        if total > 0:
+            return min(VOLATILE_LOG_MAX_MIB, max(8, int(total * 0.75)))
+    except OSError:
+        pass
+    return VOLATILE_LOG_MAX_MIB
+
+
+def _volatile_need_free_mib(ram):
+    """卷可用空间低于 20% 时返回需要额外释放的 MiB（留 2MiB 余量）。"""
+    try:
+        st = os.statvfs(ram)
+        total = st.f_blocks * st.f_frsize / 1048576.0
+        free = st.f_bavail * st.f_frsize / 1048576.0
+        if total > 0 and free / total < 0.20:
+            return max(1.0, total * 0.20 - free + 2.0)
+    except OSError:
+        pass
+    return 0.0
+
+
 def rotate_volatile_logs(dry_run=False):
-    """独立可变区有界轮转：仅用户纳入目录的 .log/.old.log，128 MiB / 48h。
+    """独立可变区有界轮转：仅用户纳入目录的 .log/.old.log，按卷容量 75%（≤128 MiB）/48h。
 
     与 Chrome 运行状态、共享卷重建/换链完全解耦；数据库、会话、凭据、配置永不触碰。
     """
@@ -1155,15 +1184,17 @@ def rotate_volatile_logs(dry_run=False):
             continue
         if not linked(t["src"], t["ram"]):
             continue
+        ram = linked_ram(t)
+        cap_mib = _volatile_effective_cap_mib(ram)
+        need_free = _volatile_need_free_mib(ram)
         d, mb = clean_target(t, dry_run=dry_run,
                              max_age_hours=VOLATILE_LOG_MAX_AGE_HOURS,
-                             max_mib=VOLATILE_LOG_MAX_MIB)
+                             max_mib=cap_mib,
+                             need_free_mib=need_free or None)
         if d:
             res[t["name"]] = {"deleted_files": d, "freed_mib": mb}
     if res:
-        log("VOLATILE_ROTATE max_mib=%s age_h=%s %s"
-            % (VOLATILE_LOG_MAX_MIB, VOLATILE_LOG_MAX_AGE_HOURS,
-               json.dumps(res, ensure_ascii=False)))
+        log("VOLATILE_ROTATE %s" % json.dumps(res, ensure_ascii=False))
     return res
 
 
@@ -2242,6 +2273,9 @@ RECLAIM_INTERVAL_SEC = 30
 RECLAIM_IDLE_RATIO = float(os.environ.get("WB_RAM_RECLAIM_IDLE_RATIO", "0.05"))
 RECLAIM_IDLE_ROUNDS = max(1, int(os.environ.get("WB_RAM_RECLAIM_IDLE_ROUNDS", "3")))
 RECLAIM_MTIME_IDLE_SEC = float(os.environ.get("WB_RAM_RECLAIM_MTIME_IDLE_SEC", "120"))
+# 非 System/Dev 应用退出后的整卷回写卸载需长时间静默（默认 30min）：避免退出 90s 即把缓存
+# 写回真实盘并卸载，随后又被池化调度新一轮装载造成乒乓与卡顿。
+RECLAIM_MIN_IDLE_SEC = float(os.environ.get("WB_RAM_RECLAIM_MIN_IDLE_SEC", "1800"))
 RECLAIM_STATE_PATH = os.path.join(os.path.dirname(LOG), "reclaim_state.json")
 _RECLAIM_STATE_LAST = ""
 
@@ -2290,6 +2324,12 @@ def _reclaim_flow(idx, pm, pol, reclaimed):
         ratio = max(0.0, size - pm.free_mib(rec["mount"])) / max(1.0, size)
         active = [tk for tk, e in idx["targets"].items()
                   if e.get("vol_key") == key and e.get("src") and os.path.islink(e["src"])]
+        # 刚被池化调入（last_move_ts）的卷给足静置窗口，禁止 90s 后就回收造成来回搬迁
+        if any(float((idx["targets"].get(tk) or {}).get("last_move_ts") or 0) > time.time() - RECLAIM_MIN_IDLE_SEC
+               for tk in active if not (idx["targets"].get(tk) or {}).get("pool")):
+            _RECLAIM_IDLE_ROUNDS.pop(key, None)
+            _MTIME_SIGNATURE.pop(key, None)
+            continue
         # 阶段 1：卷使用率 <5% 且有活跃托管目标
         if not active or ratio >= RECLAIM_IDLE_RATIO:
             _RECLAIM_IDLE_ROUNDS.pop(key, None)
@@ -2312,8 +2352,13 @@ def _reclaim_flow(idx, pm, pol, reclaimed):
         elif app_running(app):
             mtime_ok = False
         else:
+            # 应用退出后也需长时间静默：避免刚退出就整卷写回真实盘造成卡顿与无效写盘
+            act = pm.volume_activity(idx, key)
+            idle_sec = act["max_age_sec"]
+            if idle_sec < RECLAIM_MIN_IDLE_SEC:
+                mtime_ok = False
             state["volumes"][key] = {"app": app, "ratio": round(ratio, 4),
-                                     "idle_sec": None, "signature": "",
+                                     "idle_sec": idle_sec, "signature": "",
                                      "signature_stable": True,
                                      "rounds": _RECLAIM_IDLE_ROUNDS.get(key, 0),
                                      "gate": "app_running"}
@@ -2550,6 +2595,7 @@ def daemon():
     last_pending = 0.0
     last_partition = 0.0
     last_ram_check = 0.0
+    last_volatile = 0.0
     last_targets_sig = _settings_sig()
     chrome_prev = chrome_running()
     while running[0]:
@@ -2600,6 +2646,13 @@ def daemon():
                     partition_tick()
                 except Exception as e:
                     log("PARTITION_TICK_ERR %r" % e)
+            # 易失日志卷轮转（120s）：高频日志卷小，不能等 30 分钟常规清理，写满后应用写入会失败
+            if now - last_volatile >= 120:
+                last_volatile = now
+                try:
+                    rotate_volatile_logs()
+                except Exception as e:
+                    log("VOLATILE_ROTATE_ERR %r" % e)
             # 内核级 I/O 每 2s 采样（1s 循环粒度，不受 TICK=5 的重任务节流影响）
             if now - last_kernel >= KERNEL_INTERVAL:
                 kernel_tick()

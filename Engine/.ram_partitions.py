@@ -2302,6 +2302,42 @@ def pool_target(t, idx=None, force=False):
             "created_blocks": created, "old_cleanup": old_cleanup}
 
 
+def _block_referenced(idx, key):
+    """微块是否仍被任何目标引用（含未标记 pool 的逐文件分片目标/遗留目标）。
+
+    历史缺陷：卸载仅检查 pool_shards，逐文件目标（vol_key=block 或 dest 位于块内）
+    仍指向该块，整卷卸载后文件直接消失、应用访问悬空。释放前必须全量保守检查。
+    """
+    rec = (idx.get("volumes") or {}).get(key) or {}
+    root = os.path.realpath(rec.get("mount") or "")
+    base = os.path.basename(root)
+    if not root:
+        return False
+    for e in (idx.get("targets") or {}).values():
+        if not isinstance(e, dict):
+            continue
+        if e.get("vol_key") == key:
+            return True
+        for p in (e.get("dest"), e.get("src")):
+            if not p:
+                continue
+            rp = os.path.realpath(p) if os.path.islink(p) else os.path.abspath(p)
+            if rp == root or rp.startswith(root + os.sep):
+                return True
+            # 已卸载块（realpath 解析到未挂载目录本身）下的路径仍按挂载前缀识别
+            if base and (os.sep + base + os.sep) in rp and "Partitions" in rp:
+                return True
+        for sh in e.get("pool_shards") or []:
+            if sh.get("vol_key") == key:
+                return True
+            d = sh.get("dest") or ""
+            if d:
+                rd = os.path.realpath(d) if os.path.islink(d) else os.path.abspath(d)
+                if rd == root or rd.startswith(root + os.sep):
+                    return True
+    return False
+
+
 def _pool_items_on_block(idx, key):
     """枚举位于指定微块上的可迁移单元：锚点可见目录里的直写真实文件 + 其它块上的分片。"""
     rec = idx["volumes"].get(key) or {}
@@ -2545,6 +2581,8 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
             # 低水位合并需清空整块才能卸载归还物理内存，仅受静默/冷却约束，不设最小收益阈值
             if any(it["age"] < float(idle_sec) or _move_cooling(it, now) for it in items):
                 continue  # 活跃写入或迁移冷却期内：不强行搬动，避免 ping-pong 与干扰应用
+            if not all(_micro_offload_worthy(it, anti_swap) for it in items):
+                continue  # 存在低于迁移收益阈值的单元：整块无法清空，部分搬迁只会制造抖动
             for item in sorted(items, key=lambda x: -x["size"]):
                 others = []
                 for k in _micro_blocks(idx):
@@ -2575,7 +2613,7 @@ def micro_balance(idx=None, idle_sec=120, max_moves=32):
             if key in anchors or key not in _micro_blocks(idx):
                 continue
             rec = idx["volumes"][key]
-            if _pool_items_on_block(idx, key):
+            if _pool_items_on_block(idx, key) or _block_referenced(idx, key):
                 continue
             root = os.path.realpath(rec["mount"])
             refs = 0
@@ -2810,6 +2848,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         items = sorted(t_by_vol[vk], key=lambda x: -x["size_mib"])
         if any(i["age"] < idle or _pool_cooling(i, now) for i in items):
             continue
+        if not all(_pool_offload_worthy(i, anti_swap) for i in items):
+            continue  # 卷内存在不搬/过小目标时整卷无法释放，禁止部分搬迁导致与它卷来回振荡
         ok_all = True
         moved_keys = {x["key"] for x in moved}
         for item in items:
@@ -3099,8 +3139,174 @@ def ensure_shared_volume(idx=None):
     return {"ok": True, "registered": True, "size_mib": rec["size_mib"]}
 
 
+def _active_vol_mount(idx, key):
+    rec = (idx.get("volumes") or {}).get(key) or {}
+    mnt = rec.get("mount") or ""
+    if rec.get("status") == "active" and is_mounted(mnt):
+        return mnt
+    return ""
+
+
+def _vol_key_for_mount(idx, mnt):
+    for k, rec in (idx.get("volumes") or {}).items():
+        if isinstance(rec, dict) and rec.get("mount") == mnt:
+            return k
+    return ""
+
+
+def repair_dangling_targets(idx=None):
+    """修复索引中指向已释放/缺失微块的悬空托管目标，恢复应用可用目录/文件（0 悬空）。
+
+    根因：旧版释放微块时只检查 pool_shards，逐文件目标/遗留内部目标的存储块被卸载后
+    文件消失、应用访问断链。本函数：重建池化可见目录、剔除丢失分片并补空条目、
+    把悬空普通目标恢复为真实空目录/文件、清理不再可达的内部陈旧索引。
+    """
+    idx = idx if idx is not None else load_index()
+    repaired, removed, dirty = [], [], False
+    vols = idx.get("volumes") or {}
+    fallback = _active_vol_mount(idx, "system")
+    if not fallback:
+        for k in sorted(vols):
+            rec = vols.get(k) or {}
+            if rec.get("kind") in ("micro", "shared"):
+                continue
+            if _active_vol_mount(idx, k):
+                fallback = rec.get("mount")
+                break
+    part_real = os.path.realpath(part_root())
+    for tkey, e in list((idx.get("targets") or {}).items()):
+        if not isinstance(e, dict):
+            continue
+        src = e.get("src") or ""
+        dest = e.get("dest") or ""
+        # 1) 内部遗留逐文件分片目标（src 位于 _pool/_borrow 内）且 dest 已丢失：清理陈旧索引
+        if src and ("/_pool/" in src or "/_borrow/" in src) and dest and not os.path.lexists(dest):
+            if os.path.islink(src) and not os.path.exists(src):
+                try:
+                    os.unlink(src)
+                except OSError:
+                    pass
+            idx["targets"].pop(tkey, None)
+            removed.append(tkey)
+            dirty = True
+            continue
+        # 2) 池化目标：重建可见目录，逐分片校验；丢失分片在可见目录原地补空目录/文件
+        if e.get("pool"):
+            vis = dest
+            cur_mnt = _active_vol_mount(idx, e.get("vol_key") or "")
+            if not os.path.isdir(vis):
+                base = cur_mnt or fallback
+                if not base:
+                    continue
+                vis = os.path.join(base, MICRO_POOL_DIR, tkey, "_view")
+                e["dest"] = vis
+                e["vol_key"] = _vol_key_for_mount(idx, base)
+                dirty = True
+                repaired.append(tkey)
+            try:
+                os.makedirs(vis, exist_ok=True)
+            except OSError:
+                continue
+            keep = []
+            changed = False
+            for sh in e.get("pool_shards") or []:
+                d = sh.get("dest") or ""
+                rel = sh.get("rel") or (os.path.basename(d) if d else "")
+                lnk = os.path.join(vis, rel) if rel else ""
+                if d and os.path.exists(d):
+                    keep.append(sh)
+                    if lnk:
+                        try:
+                            os.makedirs(os.path.dirname(lnk), exist_ok=True)
+                            rp = os.path.realpath(d)
+                            if os.path.islink(lnk):
+                                if os.path.realpath(lnk) != rp:
+                                    os.unlink(lnk)
+                                    os.symlink(d, lnk)
+                            elif not os.path.lexists(lnk):
+                                os.symlink(d, lnk)
+                        except OSError:
+                            pass
+                else:
+                    changed = True
+                    if lnk and not os.path.lexists(lnk):
+                        try:
+                            os.makedirs(os.path.dirname(lnk), exist_ok=True)
+                            if sh.get("is_dir"):
+                                os.makedirs(lnk, exist_ok=True)
+                            else:
+                                open(lnk, "ab").close()
+                        except OSError:
+                            pass
+            if changed:
+                e["pool_shards"] = keep
+                e["size_mib"] = _pool_usage_mib(e)
+                dirty = True
+                if tkey not in repaired:
+                    repaired.append(tkey)
+            if src:
+                try:
+                    if os.path.islink(src):
+                        if not os.path.isdir(src) or os.path.realpath(src) != os.path.realpath(vis):
+                            os.unlink(src)
+                            os.symlink(vis, src)
+                            dirty = True
+                            if tkey not in repaired:
+                                repaired.append(tkey)
+                    elif not os.path.exists(src):
+                        os.makedirs(os.path.dirname(src), exist_ok=True)
+                        os.symlink(vis, src)
+                        dirty = True
+                        if tkey not in repaired:
+                            repaired.append(tkey)
+                except OSError:
+                    pass
+            continue
+        # 3) 普通目标：dest 缺失
+        if not src or not dest or os.path.exists(dest):
+            continue
+        if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(dest):
+            try:
+                is_dir = not os.path.splitext(os.path.basename(src))[1]
+                os.unlink(src)
+                if is_dir:
+                    os.makedirs(src, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(src), exist_ok=True)
+                    open(src, "ab").close()
+                e.update({"dest": src, "vol_key": "", "borrowed_from": None,
+                          "size_mib": 0.0, "ts": int(time.time())})
+                repaired.append(tkey)
+                dirty = True
+            except OSError:
+                pass
+        elif not os.path.exists(src):
+            if os.path.realpath(src).startswith(part_real + os.sep) or "/Partitions/" in src:
+                idx["targets"].pop(tkey, None)
+                removed.append(tkey)
+                dirty = True
+            else:
+                try:
+                    os.makedirs(src, exist_ok=True)
+                    e.update({"dest": src, "vol_key": "", "size_mib": 0.0, "ts": int(time.time())})
+                    repaired.append(tkey)
+                    dirty = True
+                except OSError:
+                    pass
+        elif not os.path.islink(src) and os.path.exists(src):
+            # 源已恢复为真实目录（此前自愈重建）：索引回指真实路径，避免持续误报 source missing
+            e.update({"dest": src, "vol_key": "", "borrowed_from": None,
+                      "size_mib": round(_tree_mib(src), 2), "ts": int(time.time())})
+            repaired.append(tkey)
+            dirty = True
+    if dirty:
+        save_index(idx)
+        sync_finder_root(idx)
+    return {"ok": True, "repaired": repaired, "removed": removed}
+
+
 def ensure_target_dirs(idx=None):
-    """卷已挂载但卷内目标目录丢失（重启后空卷）时补建，防止托管软链悬空。"""
+    """卷已挂载但卷内目标目录丢失（重启后空卷）时补建，并修复指向已释放块的悬空目标。"""
     idx = idx if idx is not None else load_index()
     fixed = []
     for tkey, e in idx["targets"].items():
@@ -3117,7 +3323,10 @@ def ensure_target_dirs(idx=None):
     if fixed:
         save_index(idx)
         sync_finder_root(idx)
-    return {"ok": True, "fixed": fixed}
+    repaired = repair_dangling_targets(idx)
+    if repaired.get("repaired") and fixed:
+        fixed.extend(x for x in repaired["repaired"] if x not in fixed)
+    return {"ok": True, "fixed": fixed, "removed": repaired.get("removed") or []}
 
 
 def main():
