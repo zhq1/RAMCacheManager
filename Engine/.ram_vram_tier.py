@@ -1062,16 +1062,20 @@ def _migrate_real_to(src, tier, key):
     tmp = target + ".tier_tmp"
     _remove_tree(tmp)
     if not _copy_contents(src, tmp):
+        why = _last_copy_error()
         _remove_tree(tmp)
-        return False, "复制失败"
+        # 摘要必须先取：_remove_tree 不写 _COPY_LAST_ERROR，但后续调用会覆盖
+        return False, ("复制失败 %s" % why).strip()
     if os.path.lexists(target):
         _remove_tree(target)
     try:
         os.rename(tmp, target)
-    except OSError:
+    except OSError as e:
+        _set_copy_error(e, tmp, target)
         if not _copy_contents(tmp, target):
+            why = _last_copy_error()
             _remove_tree(tmp)
-            return False, "目标落位失败"
+            return False, ("目标落位失败 %s" % why).strip()
         _remove_tree(tmp)
     ok = _repoint(src, target)
     if not ok:
@@ -1097,16 +1101,19 @@ def _shift_tier(src, key, from_tier, to_tier, include_source=False):
         tmp = new_target + ".tier_tmp"
         _remove_tree(tmp)
         if not _copy_contents(old_target, tmp):
+            why = _last_copy_error()
             _remove_tree(tmp)
-            return False, "复制失败"
+            return False, ("复制失败 %s" % why).strip()
         if os.path.lexists(new_target):
             _remove_tree(new_target)
         try:
             os.rename(tmp, new_target)
-        except OSError:
+        except OSError as e:
+            _set_copy_error(e, tmp, new_target)
             if not _copy_contents(tmp, new_target):
+                why = _last_copy_error()
                 _remove_tree(tmp)
-                return False, "目标落位失败"
+                return False, ("目标落位失败 %s" % why).strip()
             _remove_tree(tmp)
     else:
         os.makedirs(new_target, exist_ok=True)

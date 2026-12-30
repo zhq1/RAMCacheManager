@@ -1187,6 +1187,88 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertIn("PermissionError", detail)
         self.assertLessEqual(len(detail), 200)
 
+    # --- O39 第 3 轮：迁移失败返回值必须携带复制异常摘要（O1） ---
+    def test_o39_01_migrate_real_to_copy_failure_carries_summary(self):
+        """O39-1：_migrate_real_to 复制失败 → 返回 '复制失败' + 异常类型/errno + src/dst 尾部。"""
+        m = self.tier
+        src = os.path.join(self.root, "o39_src")
+        os.makedirs(src)
+        with open(os.path.join(src, "item.bin"), "wb") as f:
+            f.write(b"x")
+        detail = "OSError(28, 'No space left') | src=%s dst=%s" % (src[-80:], "tmp"[-80:])
+
+        def fail_copy(a, b):
+            m._COPY_LAST_ERROR = detail
+            return False
+
+        with mock.patch.object(m, "_copy_contents", side_effect=fail_copy):
+            ok, why = m._migrate_real_to(src, "vram", "o39_key")
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("复制失败 "), why)
+        self.assertIn("OSError(28", why)
+        self.assertIn("No space left", why)
+
+    def test_o39_02_migrate_real_to_target_failure_carries_summary(self):
+        """O39-2：rename 失败且目标落位复制失败 → 返回摘要含第二次异常类型。"""
+        m = self.tier
+        src = os.path.join(self.root, "o39_src2")
+        os.makedirs(src)
+        with open(os.path.join(src, "item.bin"), "wb") as f:
+            f.write(b"y")
+        real_copy = m._copy_contents
+
+        def fail_second(a, b):
+            if "tier_tmp" in str(b):
+                return real_copy(a, b)  # 首次复制到临时位成功
+            m._COPY_LAST_ERROR = "PermissionError(13, 'denied') | src=%s dst=%s" % ("a" * 90, "b" * 90)
+            return False
+
+        with mock.patch.object(m, "_copy_contents", side_effect=fail_second), \
+             mock.patch.object(m.os, "rename", side_effect=OSError(18, "cross-device")):
+            ok, why = m._migrate_real_to(src, "vram", "o39_key2")
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("目标落位失败 "), why)
+        self.assertIn("PermissionError", why)
+
+    def test_o39_03_shift_tier_copy_failure_carries_summary(self):
+        """O39-3：_shift_tier 复制失败 → 返回摘要含异常类型，不是裸 '复制失败'。"""
+        m = self.tier
+        key = "o39_shift"
+        src = os.path.join(self.home, key)
+        os.makedirs(src, exist_ok=True)
+        with open(os.path.join(src, "item.bin"), "wb") as f:
+            f.write(b"shift-bytes")
+        target = m._target_for(key, "ram")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.makedirs(target, exist_ok=True)
+        with open(os.path.join(target, "old.bin"), "wb") as f:
+            f.write(b"z")
+        detail = "OSError(5, 'I/O error') | src=%s dst=%s" % ("s" * 90, "d" * 90)
+
+        def fail_copy(a, b):
+            m._COPY_LAST_ERROR = detail
+            return False
+
+        with mock.patch.object(m, "_copy_contents", side_effect=fail_copy):
+            ok, why = m._shift_tier(src, key, "disk", "vram")
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("复制失败 "), why)
+        self.assertIn("OSError(5", why)
+        self.assertNotEqual(why, "复制失败")
+
+    def test_o39_04_success_returns_ok_without_stale_summary(self):
+        """O39-4：复制成功 → 返回 ok，不残留上次失败摘要。"""
+        m = self.tier
+        src = os.path.join(self.root, "o39_src4")
+        os.makedirs(src)
+        with open(os.path.join(src, "item.bin"), "wb") as f:
+            f.write(b"ok")
+        m._COPY_LAST_ERROR = "STALE"
+        ok, why = m._migrate_real_to(src, "ram", "o39_key4")
+        self.assertTrue(ok, why)
+        self.assertEqual(why, "ok")
+        self.assertEqual(m._last_copy_error(), "")
+
     def test_v37_02_real_long_container_paths_error_prefix_first(self):
         """V37-2：真实长容器路径（两侧 150+ 字符）社交迁移失败 → errors 前缀 + 异常类型/errno 置顶、<=400。"""
         t = self.tier

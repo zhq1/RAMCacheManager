@@ -2494,6 +2494,47 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(f.read(), "AAAA")
         self.assertFalse(os.path.lexists(sf))
 
+    def test_v39_01_conflict_copy_moved_to_dest_and_migrate_succeeds(self):
+        """V39-1：同秒同大小冲突 → 冲突副本移入 dest/.conflicts，src 可清空并成功改链（N1 闭环）。"""
+        v = self._make_vol("qq")
+        key = "qq_conflict_migrate"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        base = time.time() - 2000.0
+        # dest 预置同名同秒同大小但内容不同的文件，src 预置另一内容
+        self._w(os.path.join(dest, "c.txt"), "BBBB", base)
+        self._w(os.path.join(src, "c.txt"), "AAAA", base)
+        idx = self.m.load_index()
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(os.path.islink(src))
+        self.assertEqual(os.readlink(src), dest)
+        # 冲突副本保留，不丢数据
+        conflicts = os.path.join(dest, ".conflicts")
+        self.assertTrue(os.path.isdir(conflicts))
+        found = []
+        for dp, dn, fn in os.walk(conflicts):
+            for f in fn:
+                with open(os.path.join(dp, f), encoding="utf-8") as fh:
+                    found.append(fh.read())
+        self.assertIn("AAAA", found)
+        with open(os.path.join(dest, "c.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "BBBB")
+
+    def test_v39_02_unknown_leftover_still_refuses_relink(self):
+        """V39-2：_relink 遇非空普通源目录仍抛 OSError，不静默改链（保护边界不退化）。"""
+        src = os.path.join(self.tmp, "relink_src")
+        dest = os.path.join(self.tmp, "relink_dest")
+        os.makedirs(src, exist_ok=True)
+        os.makedirs(dest, exist_ok=True)
+        self._w(os.path.join(src, "unknown.bin"), "KEEP", time.time())
+        with self.assertRaises(OSError):
+            self.m._relink(src, dest)
+        self.assertTrue(os.path.isdir(src))
+        self.assertFalse(os.path.islink(src))
+        self.assertIn("KEEP", open(os.path.join(src, "unknown.bin"), encoding="utf-8").read())
+
     def test_v36_05_symlink_target_mismatch_refuses_overwrite(self):
         """V36-5：symlink 目标不同 → _resumable_dest 拒绝续传，双方软链不被覆盖。"""
         v = self._make_vol("qq")

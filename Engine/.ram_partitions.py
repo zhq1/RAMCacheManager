@@ -463,6 +463,26 @@ def _do_migrate(t, vol_key, dest, idx, src_override=None):
         os.makedirs(dest, exist_ok=True)
         for entry in os.listdir(actual):
             _merge_move(os.path.join(actual, entry), os.path.join(dest, entry))
+    # 同秒同大小冲突会在 src 留下 *.conflict 副本，使 os.rmdir 失败、
+    # _relink 抛 OSError 中断整轮切换。冲突副本不丢数据：移入 dest 下独立
+    # .conflicts 子目录，令 src 可清空；未知外来残留仍让 _relink 拒绝改链。
+    if os.path.isdir(actual) and os.path.realpath(actual) != os.path.realpath(dest):
+        conflicts = [n for n in os.listdir(actual)
+                     if ".conflict" in n and os.path.lexists(os.path.join(actual, n))]
+        if conflicts:
+            cdir = os.path.join(dest, ".conflicts")
+            try:
+                os.makedirs(cdir, exist_ok=True)
+                for name in conflicts:
+                    srcp = os.path.join(actual, name)
+                    dstp = os.path.join(cdir, name)
+                    n = 1
+                    while os.path.lexists(dstp):
+                        dstp = os.path.join(cdir, "%s.%d" % (name, n))
+                        n += 1
+                    shutil.move(srcp, dstp)
+            except (OSError, shutil.Error):
+                pass
     if os.path.isdir(actual) and not os.listdir(actual):
         try:
             os.rmdir(actual)
@@ -1304,9 +1324,15 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
                 failed.append(tkey)
                 results.append({"key": tkey, "status": "error", "error": "external symlink refused", "target": rp})
                 continue
-            r = _move_linked_dir(t, vol_key, dest, rp, idx)
+            try:
+                r = _move_linked_dir(t, vol_key, dest, rp, idx)
+            except (OSError, shutil.Error) as e:
+                r = {"ok": False, "error": "migrate exception: %r" % (e,)}
         elif os.path.isdir(src):
-            r = migrate_target(t, vol_key, idx)
+            try:
+                r = migrate_target(t, vol_key, idx)
+            except (OSError, shutil.Error) as e:
+                r = {"ok": False, "error": "migrate exception: %r" % (e,)}
         else:
             skipped.append(tkey)
             results.append({"key": tkey, "status": "missing"})
