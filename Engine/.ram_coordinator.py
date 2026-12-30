@@ -515,6 +515,12 @@ def daemon(interval=60):
                     _tier_mod.enforce()
                 except Exception as e:
                     sys.stderr.write("[coordinator] vram_tier: %s\n" % e)
+                # 编译热文件差异化显存调度：高频写入产物进显存，空闲后仅回写差异
+                try:
+                    _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
+                    _hot_mod.tick(now=now)
+                except Exception as e:
+                    sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
             last_full = now
         for _ in range(1):
             if not running[0]:
