@@ -954,9 +954,15 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
         self.assertEqual(len(fh), 8)
         present, o = v.u32(body, o)
         self.assertEqual(present, 1, "obj_attributes post_op_attr missing")
-        # obj_attributes(84) + dir_wcc(4+4+84)
-        self.assertEqual(len(body) - o, 84 + 4 + 4 + 84)
-        self.assertEqual(len(body), 4 + 12 + 88 + 92)
+        # obj_attributes(84) + dir_wcc(pre_op_attr(88) + post_op_attr(88))
+        # pre_op_attr 必须真实存在（含 present 布尔），否则 macOS NFS 客户端
+        # 在父目录有缓存时解析 errno 72，mkdir -p / 批量复制全失败。
+        self.assertEqual(len(body) - o, 84 + 88 + 88)
+        self.assertEqual(len(body), 4 + 12 + 88 + 176)
+        pre_present, o2 = v.u32(body, o + 84)
+        self.assertEqual(pre_present, 1, "wcc.pre_op_attr must be present")
+        pre_type, _ = v.u32(body, o2)
+        self.assertEqual(pre_type, 2, "wcc.pre_op_attr should be dir attributes")
 
     def test_v26_create_mkdir_symlink_resfail_shape(self):
         v = self.v
@@ -1114,6 +1120,37 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
         self.assertEqual((d.uid, d.gid), (501, 20))
         # 默认独显比例应留出足够渲染余量（2048 MiB -> 1474 MiB）
         self.assertAlmostEqual(v.VRAM_USABLE_RATIO, 0.72, places=3)
+
+    def test_v32_create_mkdir_symlink_wcc_pre_op_attr_present(self):
+        """V32：CREATE/MKDIR/SYMLINK 成功回复的 dir_wcc.pre_op_attr 必须存在且为目录属性。
+
+        macOS NFS 客户端在父目录有属性缓存时，若 pre_op_attr 为 absent，
+        解析报 errno 72 RPC struct is bad：mkdir -p / 批量 copytree 全部失败，
+        冷构建单元与社交缓存 40/44 条迁移失败均源于此。
+        """
+        v = self.v
+        sattr = v.p32(1) + v.p32(0o755) + v.p32(0) * 5
+        cases = (
+            ("create", 8, lambda fh, nm: fh + v.pstr(nm) + v.p32(0) + sattr),
+            ("mkdir", 9, lambda fh, nm: fh + v.pstr(nm) + sattr),
+            ("symlink", 10, lambda fh, nm: fh + v.pstr(nm) + sattr + v.pstr(b"tgt")),
+        )
+        root_fh = v.pstr(self.vfs.fh(self.vfs.nodes[1]))
+        for i, (name, proc, build) in enumerate(cases):
+            with self.subTest(proc=name):
+                body = self.h.nfs(proc, build(root_fh, ("v32_%d" % i).encode()))
+                st, off = v.u32(body, 0)
+                self.assertEqual(st, 0)
+                # 跳过 obj fh12 + post_attr88，到 dir_wcc 起点
+                fh_len, off = v.u32(body, off)
+                off += fh_len + ((-fh_len) % 4)
+                obj_present, off = v.u32(body, off)
+                self.assertEqual(obj_present, 1)
+                off += 84  # post_op_attr fattr3
+                pre_present, off = v.u32(body, off)
+                self.assertEqual(pre_present, 1, "%s wcc.pre_op_attr absent" % name)
+                pre_type, _ = v.u32(body, off)
+                self.assertEqual(pre_type, 2, "%s wcc.pre_op_attr not dir" % name)
 
 
 if __name__ == "__main__":

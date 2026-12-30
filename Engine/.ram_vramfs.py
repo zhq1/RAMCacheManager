@@ -598,9 +598,18 @@ class Vfs(object):
         """
         return pop_(self.fh(n)) if n is not None else p32(0)
 
-    def wcc(self, n):
-        # pre_op_attr = absent；post_op_attr = 当前属性
-        return p32(0) + self.post_attr(n)
+    def wcc(self, n, pre=None):
+        # wcc_data = pre_op_attr + post_op_attr（RFC 1813）。
+        # 缺省 pre 仍 absent，兼容既有契约；CREATE/MKDIR/SYMLINK 传父目录
+        # 修改前属性，macOS 客户端在父目录有属性缓存时要求 pre 存在，
+        # 否则解析报 errno 72 RPC struct is bad（mkdir -p/批量复制全失败）。
+        if pre is None:
+            pre_attr = p32(0)
+        elif isinstance(pre, (bytes, bytearray)):
+            pre_attr = bytes(pre)  # 调用前捕获的 post_op_attr 快照（含 present 布尔）
+        else:
+            pre_attr = self.post_attr(pre)
+        return pre_attr + self.post_attr(n)
 
     def lookup_child(self, d, name):
         if d is None or d.kind != "dir":
@@ -951,6 +960,7 @@ class NfsHandler(object):
                         return p32(NFSERR_ISDIR) + v.wcc(d)
                 else:
                     try:
+                        pre_dir_attr = v.post_attr(d)  # 修改前父目录属性快照（wcc.pre_op_attr）
                         cu, cg = self._cred_ids()
                         n = v.create(d, name, "file", attrs.get("mode", 0o644),
                                      uid=attrs.get("uid", cu), gid=attrs.get("gid", cg))
@@ -961,7 +971,7 @@ class NfsHandler(object):
                 apply_sattr(v, n, {k: x for k, x in attrs.items() if k != "size"})
                 if "size" in attrs:
                     v.truncate(n, attrs["size"])
-                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d, pre=pre_dir_attr)
             if proc == 9:  # MKDIR
                 fh, off = uopaque(a, 0)
                 name, off = uopaque(a, off)
@@ -970,6 +980,7 @@ class NfsHandler(object):
                 if not d or d.kind != "dir":
                     return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
+                    pre_dir_attr = v.post_attr(d)
                     cu, cg = self._cred_ids()
                     n = v.create(d, name, "dir", attrs.get("mode", 0o755),
                                  uid=attrs.get("uid", cu), gid=attrs.get("gid", cg))
@@ -977,7 +988,7 @@ class NfsHandler(object):
                     return p32(NFSERR_EXIST) + v.wcc(d)
                 except ValueError:
                     return p32(NFSERR_INVAL) + v.wcc(d)
-                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d, pre=pre_dir_attr)
             if proc == 10:  # SYMLINK
                 fh, off = uopaque(a, 0)
                 name, off = uopaque(a, off)
@@ -987,12 +998,13 @@ class NfsHandler(object):
                 if not d or d.kind != "dir":
                     return p32(NFSERR_NOTDIR) + v.wcc(d)
                 try:
+                    pre_dir_attr = v.post_attr(d)
                     cu, cg = self._cred_ids()
                     n = v.create(d, name, "symlink", 0o777, uid=cu, gid=cg)
                 except FileExistsError:
                     return p32(NFSERR_EXIST) + v.wcc(d)
                 n.target = target
-                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d)
+                return p32(0) + v.fh3(n) + v.post_attr(n) + v.wcc(d, pre=pre_dir_attr)
             if proc in (11, 15):  # MKNOD / LINK unsupported
                 fh, off = uopaque(a, 0)
                 return p32(NFSERR_NOTSUPP) + v.wcc(v.get(fh))
