@@ -347,6 +347,18 @@ def vram_active(now=None):
     return True, "显存卷已挂载"
 
 
+def _unified_pause_vram_intake():
+    """统一池水位线门控：显存高位时暂停批量迁入与需求上报，防 NFS 慢 RPC 转圈。"""
+    if os.environ.get("WB_UNIFIED_POOL") == "0":
+        return False
+    try:
+        p = os.path.join(ram_home(), "WBVolatileLogs", "ram_unified_pool.json")
+        d = _load_json(p, {})
+        return bool((d.get("watermark") or {}).get("pause_vram_intake")) if isinstance(d, dict) else False
+    except Exception:
+        return False
+
+
 def vram_free_mib():
     """按守护状态计算显存卷还可写入的容量（扣除当前已用与安全余量）。"""
     d = _status_cached()
@@ -2147,7 +2159,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         used = float(st.get("used_mib") or 0.0)
     except (TypeError, ValueError):
         quota, used = 0.0, 0.0
-    left = max(0.0, vram_free_mib())
+    pause_intake = _unified_pause_vram_intake()
+    left = 0.0 if pause_intake else max(0.0, vram_free_mib())
     cap = max(0.0, vram_cap_mib())
     pending = 0.0        # 尚未入显存的候选体积（需额外配额）
     placed = 0
@@ -2363,7 +2376,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     # （如 40MiB 聊天图片）永远等不到需求驱动扩容，形成死锁。
     # demand = used + pending：status.used_mib 已包含直放显存卷内的全部文件，
     # 不再叠加 smap 中的 direct 体积，避免「配额涨→used 涨→demand 涨」正反馈。
-    demand = max(used, used + pending)
+    demand = used if pause_intake else max(used, used + pending)
     if not dry_run:
         try:
             cl = cleanup_direct_caches(smap, now)
@@ -2403,7 +2416,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         errors.append(("vram_orphan", repr(e)))
 
     # 预算：显存可写余量、内存盘回退预算（物理内存 15% ∩ 内存盘余量）
-    vram_left = vram_free_mib()
+    vram_left = 0.0 if _unified_pause_vram_intake() else vram_free_mib()
     ram_budget = ram_budget_mib(now)
     ram_used = sum(float(e.get("bytes") or 0) for e in entries.values()
                    if isinstance(e, dict) and e.get("tier") == "ram") / 1048576.0
@@ -2420,7 +2433,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         errors.append(("social", repr(e)))
     # 社交落位后刷新常规分层预算，避免沿用旧余量超写
     if active:
-        vram_left = vram_free_mib()
+        vram_left = 0.0 if _unified_pause_vram_intake() else vram_free_mib()
     cands = []
     seen_paths = set()
     for ent in candidate_entries(refresh_discover=refresh_discover):

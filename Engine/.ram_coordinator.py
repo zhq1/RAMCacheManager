@@ -508,6 +508,14 @@ def daemon(interval=60):
                 run_once(now=now, do_purge=False)
             except Exception as e:
                 sys.stderr.write("[coordinator] %s\n" % e)
+            # 统一智能池编排：自学习容量/运行缩容/写热点驱动/内存+显存水位线
+            hot_roots = []
+            try:
+                _up_mod = _cached_mod("wb_unified_pool", ".ram_unified_pool.py")
+                _up_rep = _up_mod.run_once(apply=True)
+                hot_roots = (_up_rep.get("watermark") or {}).get("hot_build_roots") or []
+            except Exception as e:
+                sys.stderr.write("[coordinator] unified_pool: %s\n" % e)
             # 显存优先智能缓存放置层：随显存卷状态自动升/降层与 LRU；任何异常不阻塞协同调度
             if os.environ.get("WB_RAM_VRAM_TIER", "1") != "0":
                 try:
@@ -518,7 +526,7 @@ def daemon(interval=60):
                 # 编译热文件差异化显存调度：高频写入产物进显存，空闲后仅回写差异
                 try:
                     _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
-                    _hot_mod.tick(now=now)
+                    _hot_mod.tick(now=now, extra_roots=hot_roots)
                 except Exception as e:
                     sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
             last_full = now

@@ -1,0 +1,464 @@
+"""内存盘 + 显存盘统一智能池编排（自学习容量 / 水位线 / 借调 / 写热点驱动）。
+
+准则（不写死软件名、账户名、固定路径）：
+  * 写密集 + 小体积 → 内存盘（实测 4K 0.003ms vs 显存 13ms）；
+  * 写低频 + 大体积 → 显存盘（实测顺序 27-32 MiB/s 足够冷数据）；
+  * 变更文件进易失层、未变更文件读硬盘、空闲仅回写差异 → 交给 .ram_build_hotfiles.py；
+  * 内存盘与显存盘作为统一池，按历史水位自学习初始容量并运行中缩容/借调，
+    避免「已用几十 MiB 却长期占用数百 MiB 真实内存」推高 swap；
+  * 真实磁盘写热点（按目录/进程写量排名）驱动调度优先级，而非机械白名单。
+
+所有决策函数均为纯函数（依赖注入），便于逐实例回归；默认 dry-run，
+自动缩容需同时满足静默、无借调、低 swap、冷却期与容量安全门控。
+"""
+
+import argparse
+import json
+import math
+import os
+import time
+
+ENGINE = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 兼容外部覆盖
+
+# 自学习容量
+MIN_SAMPLES = 24               # 少于该样本数不缩容
+SAFETY_P90 = 1.35              # p90 安全系数
+SAFETY_PEAK = 1.15             # peak 安全系数
+VOLUME_STEP_MIB = 8            # 容量步进
+MIN_VOLUME_MIB = 8             # 卷最小容量
+SHRINK_TRIGGER_RATIO = 1.40    # 当前容量 >= 目标 × 该值才触发缩容
+SHRINK_RESERVE_MIB = 8.0       # 缩容后至少保留的可用余量
+SHRINK_COOLDOWN_SEC = 1800.0   # 同卷缩容冷却
+QUIET_AGE_SEC = 300.0          # 卷内最近写入静默时长
+
+# 统一水位线
+VRAM_HIGH_RATIO = 0.85         # 显存高位：暂停批量迁入，防 NFS 慢 RPC 转圈
+VRAM_LOW_RATIO = 0.60          # 显存低位：可承接内存盘冷数据
+RAM_HIGH_RATIO = 0.80          # 内存盘高位：优先从显存借位或缩容
+SWAP_TIGHT_MIB = 256.0         # swap 收紧阈值
+SWAP_CRITICAL_MIB = 512.0      # swap 危险阈值：冻结内存盘增长
+MEM_LOW_MIB = 1024.0           # 物理可用内存低位
+
+# 热点分类（结构关键字，非软件名/账户名）
+BUILD_PARTS = ("target", "debug", "release", "build", "incremental", "dist",
+               "obj", "out", "deriveddata", ".build", "node_modules/.cache")
+CACHE_PARTS = ("caches", "cache", "httpcache", "gpuCache", "Code Cache")
+LOG_PARTS = ("logs", "log", "diagnostics")
+
+
+def _load_mod(name, filename):
+    import importlib.util
+    p = os.path.join(ENGINE, filename)
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _write_json(path, obj):
+    """小 JSON 原子写，优先落在内存卷；不创建多余目录。"""
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _round_up_step(v, step=VOLUME_STEP_MIB):
+    return int(math.ceil(max(0.0, float(v)) / step) * step)
+
+
+def state_dir():
+    """运行状态目录：优先环境变量，其次分区索引所在目录。"""
+    env = os.environ.get("WB_RAM_STATE_DIR")
+    if env:
+        return env
+    try:
+        pm = _load_mod("wb_up_pm", ".ram_partitions.py")
+        return os.path.dirname(os.path.abspath(pm.index_path()))
+    except Exception:
+        return os.path.expanduser("~/Library/Application Support/RAMCacheManager")
+
+
+def state_path():
+    return os.path.join(state_dir(), "ram_unified_pool.json")
+
+
+# ---------------------------------------------------------------- 自学习容量
+
+def target_size_mib(learned, current_mib, used_mib=0.0, min_mib=MIN_VOLUME_MIB,
+                    step=VOLUME_STEP_MIB, reserve_mib=SHRINK_RESERVE_MIB):
+    """由历史水位 p90/peak 自学习目标容量；样本不足返回当前容量，只缩不扩。
+
+    独立判定每个卷：目标 = max(min_mib, used+reserve, p90×1.35, peak×1.15) 向上取整，
+    且不超过当前容量，避免「向系统索取更多真实内存」。
+    """
+    cur = float(current_mib)
+    if not isinstance(learned, dict) or int(learned.get("samples") or 0) < MIN_SAMPLES:
+        return cur
+    try:
+        p90 = max(0.0, float(learned.get("p90") or 0.0))
+        peak = max(0.0, float(learned.get("peak") or 0.0))
+    except (TypeError, ValueError):
+        return cur
+    base = max(p90 * SAFETY_P90, peak * SAFETY_PEAK, 2.0)
+    floor = max(float(min_mib), float(used_mib) + float(reserve_mib))
+    return min(cur, float(_round_up_step(max(base, floor), step)))
+
+
+def volume_open_files(mount, timeout=6):
+    """只读检测卷上是否存在打开的文件句柄；-1 表示检测失败（保守视为忙）。"""
+    import subprocess
+    if not mount or not os.path.isdir(mount):
+        return -1
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", mount],
+                           capture_output=True, text=True, timeout=timeout)
+        return max(0, len(r.stdout.splitlines()) - 1)
+    except Exception:
+        return -1
+
+
+def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
+                      swap_used_mib=0.0, quiet_age_sec=QUIET_AGE_SEC, volume_busy=None):
+    """逐卷判定可安全缩容的列表；任一门控不满足即跳过该卷。"""
+    now = time.time() if now is None else now
+    borrows = borrows or {}
+    last_shrink = last_shrink or {}
+    if float(swap_used_mib) >= SWAP_CRITICAL_MIB:
+        return []
+    active_borrow_keys = set()
+    for entry in borrows.values():
+        if isinstance(entry, dict):
+            for k in ("owner", "donor"):
+                if entry.get(k):
+                    active_borrow_keys.add(str(entry[k]))
+    out = []
+    for v in vols:
+        key = str(v.get("key") or v.get("short") or "")
+        short = str(v.get("short") or key)
+        if not key or v.get("eligible") is False or v.get("kind") == "volatile":
+            continue
+        if "__resize" in key or key in active_borrow_keys or short in active_borrow_keys:
+            continue
+        if volume_busy is not None and volume_busy.get(key, volume_busy.get(short, False)):
+            continue
+        last = float(last_shrink.get(key, 0) or 0)
+        if last and now - last < SHRINK_COOLDOWN_SEC:
+            continue
+        cur = float(v.get("size_mib") or 0.0)
+        used = float(v.get("used_mib") or 0.0)
+        if cur <= 0:
+            continue
+        rec = (learned or {}).get(key) or {}
+        target = target_size_mib(rec, cur, used_mib=used)
+        if target >= cur / SHRINK_TRIGGER_RATIO:
+            continue
+        age = float(v.get("quiet_age_sec", quiet_age_sec))
+        if age < quiet_age_sec:
+            continue
+        out.append({
+            "key": key, "short": short, "mount": v.get("mount") or "",
+            "current_mib": round(cur, 1), "target_mib": round(target, 1),
+            "used_mib": round(used, 2), "p90_mib": rec.get("p90"),
+            "peak_mib": rec.get("peak"), "samples": rec.get("samples"),
+            "reason": "历史水位 %.1fMiB(p90)/%.1fMiB(peak)，当前分配 %.1fMiB，静默 %.0fs"
+                      % (float(rec.get("p90") or 0), float(rec.get("peak") or 0), cur, age),
+        })
+    return out
+
+
+# ---------------------------------------------------------------- 统一水位线
+
+def unified_watermark(vols, vram_used_mib, vram_quota_mib, swap_used_mib=0.0,
+                      mem_avail_mib=0.0):
+    """内存盘 + 显存盘统一水位线决策，返回可审计的动作门控。"""
+    size = sum(max(0.0, float(v.get("size_mib") or 0)) for v in vols)
+    used = sum(max(0.0, float(v.get("used_mib") or 0)) for v in vols)
+    ram_ratio = used / size if size > 0 else 0.0
+    quota = max(0.0, float(vram_quota_mib or 0))
+    vram_ratio = max(0.0, float(vram_used_mib or 0)) / quota if quota > 0 else 0.0
+    swap = max(0.0, float(swap_used_mib or 0))
+    mem = max(0.0, float(mem_avail_mib or 0))
+    high = vram_ratio >= VRAM_HIGH_RATIO
+    return {
+        "ram_used_mib": round(used, 1), "ram_size_mib": round(size, 1),
+        "ram_ratio": round(ram_ratio, 3),
+        "vram_used_mib": round(float(vram_used_mib or 0), 1),
+        "vram_quota_mib": round(quota, 1), "vram_ratio": round(vram_ratio, 3),
+        "swap_used_mib": round(swap, 1), "mem_avail_mib": round(mem, 1),
+        "pause_vram_intake": high,
+        "allow_vram_intake": not high,
+        "prefer_ram_for_small_hot": True,
+        "prefer_vram_for_large_cold": True,
+        "shrink_ram_first": swap >= SWAP_TIGHT_MIB or ram_ratio >= RAM_HIGH_RATIO,
+        "offload_ram_to_vram": ram_ratio >= RAM_HIGH_RATIO and vram_ratio <= VRAM_LOW_RATIO,
+        "block_ram_growth": swap >= SWAP_CRITICAL_MIB or (mem > 0 and mem < MEM_LOW_MIB),
+    }
+
+
+# ---------------------------------------------------------------- 写热点驱动
+
+def classify_hotspot(path):
+    """按路径结构分类热点（0 硬编码软件名/账户名）。"""
+    low = str(path or "").replace("\\", "/").lower()
+    if any(part in low for part in BUILD_PARTS):
+        return "build"
+    if any(part in low for part in LOG_PARTS):
+        return "logs"
+    if any(part in low for part in CACHE_PARTS):
+        return "cache"
+    return "other"
+
+
+def write_hotspots(io_stats=None, proc_io=None, day=None, limit=10):
+    """从真实写统计中提取写入量最大的目录与进程，供智能调度消费。"""
+    io_stats = io_stats or {}
+    proc_io = proc_io or {}
+    if day is None:
+        day = time.strftime("%Y-%m-%d")
+    days = io_stats.get("days") if isinstance(io_stats, dict) else None
+    rows = (days or {}).get(day, {}) if isinstance(days, dict) else {}
+    dirs = []
+    if isinstance(rows, dict):
+        for k, v in rows.items():
+            w = float((v or {}).get("w", 0)) if isinstance(v, dict) else 0.0
+            if w <= 0:
+                continue
+            dirs.append({"key": str(k), "write_mib": round(w / 1048576.0, 2),
+                         "class": classify_hotspot(k),
+                         "absolute": str(k).startswith("/")})
+    dirs.sort(key=lambda x: -x["write_mib"])
+    procs = []
+    pdays = proc_io.get("days") if isinstance(proc_io, dict) else None
+    prow = (pdays or {}).get(day, {}) if isinstance(pdays, dict) else {}
+    if isinstance(prow, dict):
+        for k, v in prow.items():
+            w = float(v[1]) if isinstance(v, (list, tuple)) and len(v) > 1 else 0.0
+            if w <= 0:
+                continue
+            procs.append({"proc": str(k), "write_mib": round(w / 1048576.0, 2)})
+    procs.sort(key=lambda x: -x["write_mib"])
+    by_class = {}
+    for d in dirs:
+        c = d["class"]
+        by_class[c] = round(by_class.get(c, 0.0) + d["write_mib"], 2)
+    return {"day": day, "dirs": dirs[:limit], "procs": procs[:limit], "by_class": by_class}
+
+
+def _on_ram_vol(path, vols=None):
+    p = os.path.realpath(path or "")
+    for v in (vols if vols is not None else _ram_volumes()):
+        m = os.path.realpath(v.get("mount") or "")
+        if m and (p == m or p.startswith(m + os.sep)):
+            return True
+    return False
+
+
+def resolve_hotspot_paths(hotspots, idx=None, social_map=None, base=None, vols=None):
+    """把写热点短键解析为真实路径（通用按索引/映射，不写死程序名或账户名）。"""
+    base = base or state_dir()
+    idx = idx if idx is not None else (_read_json(os.path.join(base, "partition_index.json"), {}) or {})
+    social_map = social_map if social_map is not None else (
+        _read_json(os.path.join(base, "social_vram_map.json"), {}) or {})
+    targets = idx.get("targets") or {}
+    out = []
+    for d in (hotspots or {}).get("dirs", []):
+        k = str(d.get("key") or "")
+        p = None
+        if k.startswith("/"):
+            p = k
+        elif k.startswith("app:"):
+            rec = targets.get(k[4:])
+            if isinstance(rec, dict):
+                p = rec.get("src") or rec.get("dest")
+        elif k.startswith("social:"):
+            parts = k.split(":", 2)
+            rkey = parts[1] if len(parts) > 1 else ""
+            rel = parts[2] if len(parts) > 2 else ""
+            for src, rec in (social_map or {}).items():
+                if isinstance(rec, dict) and rec.get("rkey") == rkey \
+                        and (not rel or str(rec.get("rel") or "").endswith(rel)):
+                    p = src
+                    break
+        if p and os.path.isabs(p):
+            extra = None
+            if k.startswith("app:"):
+                rec = targets.get(k[4:])
+                if isinstance(rec, dict):
+                    extra = rec.get("dest")
+            on_ram = _on_ram_vol(p, vols) or (isinstance(extra, str)
+                                              and _on_ram_vol(extra, vols))
+            out.append({"key": k, "path": p, "write_mib": d.get("write_mib"),
+                        "class": classify_hotspot(p), "on_ram": on_ram})
+    return out
+
+
+def hot_roots_for_build(hotspots, extra_roots=None, resolved=None):
+    """把写热点中的构建目录转成文件差异化调度的扫描根（通用路径）。"""
+    out = []
+    for r in (extra_roots or []):
+        if isinstance(r, str) and r.startswith("/") and r not in out:
+            out.append(r)
+    for d in (resolved or []):
+        p = d.get("path") or ""
+        if d.get("class") == "build" and p.startswith("/") and p not in out:
+            out.append(p)
+    if not resolved:
+        for d in (hotspots or {}).get("dirs", []):
+            p = d.get("key") or ""
+            if d.get("absolute") and d.get("class") == "build" and p not in out:
+                out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------- 统一编排
+
+def _vol_key(mount):
+    """把挂载点映射到协调器学习键（共享卷 / 分区卷），不写死软件名。"""
+    name = os.path.basename(os.path.realpath(mount))
+    if name == "RAMcache":
+        return "shared", "shared"
+    if "WBVolatileLogs" in mount:
+        return "volatile", "volatile"
+    return "part:" + name, name
+
+
+def _ram_volumes():
+    """逐卷枚举内存盘并计算静默时长，供缩容门控。"""
+    import shutil
+    out = []
+    try:
+        tier = _load_mod("wb_up_tier", ".ram_vram_tier.py")
+        for mount, _avail in tier._ram_volumes():
+            try:
+                du = shutil.disk_usage(mount)
+                total, used, free = du.total / 1048576.0, du.used / 1048576.0, du.free / 1048576.0
+            except OSError:
+                total = used = free = 0.0
+            stamps = [os.path.getmtime(mount)]
+            try:
+                for dp, _dn, fn in os.walk(mount, followlinks=False):
+                    for n in fn[:20]:
+                        p = os.path.join(dp, n)
+                        if not os.path.islink(p):
+                            stamps.append(os.path.getmtime(p))
+                        if len(stamps) >= 81:
+                            break
+                    if len(stamps) >= 81:
+                        break
+            except OSError:
+                pass
+            age = max(0.0, time.time() - max(stamps))
+            key, short = _vol_key(mount)
+            out.append({"key": key, "short": short, "mount": mount,
+                        "size_mib": round(total, 1), "used_mib": round(used, 2),
+                        "free_mib": round(free, 2), "quiet_age_sec": age,
+                        "eligible": short != "volatile"})
+    except Exception:
+        pass
+    return out
+
+
+def run_once(apply=False, state_dir_override=None, now=None):
+    """一轮统一池编排：读学习/热点/显存/swap → 决策 → 门控内执行缩容 → 落审计状态。"""
+    now = time.time() if now is None else now
+    base = state_dir_override or state_dir()
+    coord = _read_json(os.path.join(base, "日志", "ram_coordinator.json"), {}) or {}
+    vram = _read_json(os.path.join(base, "vramfs_status.json"), {}) or {}
+    io_stats = _read_json(os.path.join(base, "日志", "ram_io_stats.json"), {}) or {}
+    proc_io = _read_json(os.path.join(base, "logs", "proc_io_daily.json"), {}) or {}
+    state = _read_json(state_path(), {}) or {}
+    try:
+        tier = _load_mod("wb_up_tier", ".ram_vram_tier.py")
+        swap_used = tier.swap_used_mib()
+        mem_avail = tier.mem_avail_mib()
+    except Exception:
+        swap_used = mem_avail = 0.0
+
+    vols = _ram_volumes()
+    learned = coord.get("learned") or {}
+    borrows = coord.get("borrows") or {}
+    last_shrink = state.get("last_shrink") or {}
+    pre_plans = shrink_candidates(vols, learned, borrows=borrows, now=now,
+                                  last_shrink=last_shrink, swap_used_mib=swap_used)
+    # 换卷前必须确认无进程持有该卷文件句柄；否则 umount 会 Resource busy 并反复产生 staging 卷
+    busy_volumes = {}
+    plans = []
+    for p in pre_plans:
+        n = volume_open_files(p.get("mount"))
+        if n == 0:
+            plans.append(p)
+        else:
+            busy_volumes[p["key"]] = n
+            last_shrink[p["key"]] = now
+    wm = unified_watermark(vols, vram.get("used_mib", 0), vram.get("quota_mib", 0),
+                           swap_used, mem_avail)
+    hot = write_hotspots(io_stats, proc_io)
+    resolved = resolve_hotspot_paths(hot, base=base, vols=vols)
+    wm["hot_build_roots"] = hot_roots_for_build(hot, resolved=resolved)
+    wm["physical_write_targets"] = [d["path"] for d in resolved
+                                    if d["class"] in ("build", "cache", "logs") and not d["on_ram"]][:8]
+    wm["top_write_dirs"] = [d["key"] for d in hot["dirs"][:5]]
+    wm["top_write_procs"] = [p["proc"] for p in hot["procs"][:5]]
+
+    executed = []
+    if apply and plans:
+        try:
+            pm = _load_mod("wb_up_pm", ".ram_partitions.py")
+        except Exception:
+            pm = None
+        for p in plans:
+            key = p["short"]
+            if pm is None:
+                break
+            try:
+                r = pm.resize_volume(key, int(p["target_mib"]))
+                ok = bool(r.get("ok"))
+                last_shrink[p["key"]] = now
+                executed.append({"key": key, "ok": ok,
+                                 "target_mib": p["target_mib"],
+                                 "error": r.get("error", "")})
+                # 换卷期间短暂卸载，单轮最多处理一个卷，避免并发冲击程序
+                break
+            except Exception as e:
+                last_shrink[p["key"]] = now
+                executed.append({"key": key, "ok": False,
+                                 "target_mib": p["target_mib"], "error": repr(e)})
+                break
+
+    out = {"ts": now, "watermark": wm, "shrink_plans": plans,
+           "busy_volumes": busy_volumes, "last_shrink": last_shrink,
+           "executed": executed, "hotspots": hot, "resolved_hotspots": resolved}
+    _write_json(os.path.join(base, "WBVolatileLogs", "ram_unified_pool.json"), out)
+    return out
+
+
+def main():
+    g = argparse.ArgumentParser()
+    g.add_argument("--apply", action="store_true", help="允许在门控内执行缩容换卷")
+    g.add_argument("--dry-run", action="store_true", help="仅输出决策（默认）")
+    a = g.parse_args()
+    rep = run_once(apply=bool(a.apply) and not a.dry_run)
+    brief = {"watermark": rep["watermark"],
+             "shrink_plans": rep["shrink_plans"],
+             "executed": rep["executed"],
+             "top_write_dirs": rep["hotspots"]["dirs"][:5]}
+    print(json.dumps(brief, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    main()
