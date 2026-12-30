@@ -154,6 +154,33 @@ class TestH03DanglingTargets(SelfHealTestBase):
         self.assertTrue(os.path.isfile(src))
         self.assertFalse(os.path.islink(src))
 
+    def test_s11b_unrecoverable_cache_dir_recreates_empty_dir(self):
+        """S11b：Caches 类悬空且 dest/backing 均不可用 → 回退空真实目录，消除程序路径不可用。"""
+        dest = os.path.join(self.tmp, "released", "pool", "_view")
+        src = os.path.join(self.tmp, "Library", "Caches", "CloudKit")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(dest, src)
+        idx = {"volumes": {}, "targets": {"cache_t": {
+            "name": "_view", "src": src, "dest": dest, "vol_key": "mb02"}}}
+        r = SH.heal_dangling_targets(idx)
+        self.assertEqual(r["fixed"][0]["action"], "recreate_empty_dir")
+        self.assertEqual(r["blocked"], [])
+        self.assertTrue(os.path.isdir(src))
+        self.assertFalse(os.path.islink(src))
+        self.assertEqual(idx["targets"]["cache_t"]["vol_key"], "")
+        self.assertEqual(idx["targets"]["cache_t"]["dest"], src)
+
+    def test_s11c_non_cache_unrecoverable_still_blocked(self):
+        """S11c：非缓存目录悬空仍保守阻塞，不擅自建空覆盖用户数据路径。"""
+        dest = os.path.join(self.tmp, "released2", "data")
+        src = os.path.join(self.tmp, "Documents", "SomeData")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(dest, src)
+        idx = {"volumes": {}, "targets": {"data_t": {"src": src, "dest": dest}}}
+        r = SH.heal_dangling_targets(idx)
+        self.assertEqual(r["blocked"][0]["error"], "dest 与 backing 均不可用")
+        self.assertTrue(os.path.islink(src))
+
 
 class TestH04PendingLinks(SelfHealTestBase):
     def _setup(self, pend, log_text=""):

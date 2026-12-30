@@ -171,6 +171,12 @@ def heal_legacy_volume(idx=None, mounts=None):
     return {"ok": True, "fixed": fixed, "blocked": blocked}
 
 
+def _cache_like(path):
+    """缓存类路径判定（结构判定，不写死应用名）：Caches/cache 目录。"""
+    p = str(path or "").replace("\\", "/").lower()
+    return "/caches/" in p or "/cache/" in p
+
+
 def heal_dangling_targets(idx=None):
     """H03：分区索引软链悬空 → 目标缺失先建目录；不可恢复则回退 backing。"""
     path = os.path.join(RAM_HOME, "partition_index.json")
@@ -210,12 +216,23 @@ def heal_dangling_targets(idx=None):
                     fixed.append({"h": "H03", "key": key, "action": "recreate_empty_log", "dest": src})
                 except OSError as ex:
                     blocked.append({"h": "H03", "key": key, "error": str(ex)[:120]})
+            elif _cache_like(src):
+                # 缓存类悬空且 dest/backing 均不可用（目标卷已释放）：回退为空真实目录，
+                # 程序按需重建缓存，避免悬空链导致 CloudKit 等系统缓存路径不可用。
+                try:
+                    os.unlink(src)
+                    os.makedirs(src, exist_ok=True)
+                    e["dest"] = src
+                    e["vol_key"] = ""
+                    fixed.append({"h": "H03", "key": key, "action": "recreate_empty_dir", "dest": src})
+                except OSError as ex:
+                    blocked.append({"h": "H03", "key": key, "error": str(ex)[:120]})
             else:
                 blocked.append({"h": "H03", "key": key, "error": "dest 与 backing 均不可用"})
         elif os.path.islink(src) and os.path.exists(src) and not os.path.exists(dest):
             e["dest"] = os.path.realpath(src)
             fixed.append({"h": "H03", "key": key, "action": "sync_index_dest"})
-    if any(x.get("action") == "sync_index_dest" for x in fixed):
+    if any(x.get("action") in ("sync_index_dest", "recreate_empty_dir") for x in fixed):
         _write_json(path, idx)
     # 同类全局排查：社交托管链调用既有自愈
     try:
