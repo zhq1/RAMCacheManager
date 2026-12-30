@@ -1292,5 +1292,238 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertLessEqual(len(detail), 400)
 
 
+
+
+class VramPriorityAndBudgetTests(unittest.TestCase):
+    """P1–P3：社交优先、冷构建显存占比上限、预算逐项扣减与多轮临时位清理。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_vt_prio_")
+        self.home = os.path.join(self.root, "home")
+        self.vram = os.path.join(self.root, "vram")
+        self.ram = os.path.join(self.root, "ram")
+        self.state = os.path.join(self.root, "state")
+        for d in (self.home, self.vram, self.ram, self.state):
+            os.makedirs(d, exist_ok=True)
+        os.environ["WB_SOCIAL_HOME"] = self.home
+        os.environ["WB_SOCIAL_BACKING"] = os.path.join(self.state, "内存盘社交数据")
+        os.environ["WB_RAM_HOME"] = self.state
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_RAM_MNT"] = self.ram
+        os.environ.pop("WB_VRAM_TIER_ONLY_CUSTOM", None)
+        os.environ["WB_VRAM_TIER_SOCIAL"] = "1"
+        os.environ["WB_VRAM_TIER_TEST_MOUNT"] = "1"
+        os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
+        os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
+        os.environ["WB_VRAM_TIER_REPORT"] = os.path.join(self.state, "vram_tier_report.json")
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "0"
+        self.status_path = os.environ["WB_VRAM_TIER_STATUS"]
+        self._write_status(128.0, 0.0)
+
+    def tearDown(self):
+        for k in ("WB_VRAM_TIER_TEST_MOUNT", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
+                  "WB_VRAM_TIER_REPORT", "WB_VRAM_TIER_AUTO_DISCOVER", "WB_VRAM_TIER_SOCIAL",
+                  "WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_SOCIAL_HOME",
+                  "WB_SOCIAL_BACKING", "WB_VRAM_TIER_ONLY_CUSTOM"):
+            os.environ.pop(k, None)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _write_status(self, quota, used):
+        with open(self.status_path, "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": quota, "used_mib": used,
+                       "hard_limit_mib": quota,
+                       "updated": time.time(), "heartbeat": time.time()}, f)
+
+    def _mkbuild(self, name, mib=8):
+        p = os.path.join(self.root, "build_src", name)
+        os.makedirs(p, exist_ok=True)
+        fp = os.path.join(p, "chunk.bin")
+        with open(fp, "wb") as f:
+            f.write(b"x" * (mib * 1024 * 1024))
+        old_t = time.time() - 3600
+        os.utime(fp, (old_t, old_t))
+        os.utime(p, (old_t, old_t))
+        return p
+
+    def test_p1_a_social_priority_over_cold_build(self):
+        """P1-a：社交先占显存；其落位后冷构建仅能用剩余预算，不得挤掉社交。"""
+        t = self._tier()
+        bp = self._mkbuild("unit", mib=10)
+        order = []
+        real_social = t.social_enforce
+
+        def social_first(*a, **kw):
+            order.append("social")
+            self._write_status(128.0, 118.0)  # 社交落位后几乎占满
+            return {"candidates": 0, "placed": 1, "demand_mib": 0.0,
+                    "actions": [], "errors": [], "skipped": []}
+
+        ent = {"key": "auto_build_unit", "category": "自动发现·冷构建单元",
+               "path": bp, "auto": True, "size_mib": 10.0}
+        with mock.patch.object(t, "social_enforce", side_effect=social_first), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "_migrate_real_to",
+                               side_effect=lambda *a, **kw: (order.append("migrate"), (True, ""))[1]):
+            rep = t.enforce(now=time.time())
+        self.assertEqual(order[:2], ["social", "migrate"])
+        self.assertEqual(rep["vram_active"], True)
+        # 冷构建因显存余量不足不得进入显存
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertNotEqual(st["entries"].get("auto_build_unit", {}).get("tier"), "vram")
+
+    def test_p2_a_build_vram_cap_ratio_blocks_new_unit(self):
+        """P2-a：冷构建已占 ≥55% 显存时，新冷构建单元不进显存。"""
+        t = self._tier()
+        bp = self._mkbuild("unit2", mib=10)
+        stp = t.state_path()
+        with open(stp, "w", encoding="utf-8") as f:
+            json.dump({"entries": {"existing_build": {
+                "path": bp, "category": "自动发现·冷构建单元", "tier": "vram",
+                "bytes": 80 * 1048576, "auto": True}}}, f)
+        ent = {"key": "auto_build_new", "category": "自动发现·冷构建单元",
+               "path": bp, "auto": True, "size_mib": 10.0}
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "_migrate_real_to", return_value=(True, "")) as mig:
+            t.enforce(now=time.time())
+        tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
+        self.assertNotIn("vram", tiers, tiers)
+
+    def test_p2_b_build_under_cap_still_uses_vram(self):
+        """P2-b：冷构建占比低于上限时仍正常进显存（回归）。"""
+        t = self._tier()
+        bp = self._mkbuild("unit3", mib=10)
+        ent = {"key": "auto_build_ok", "category": "自动发现·冷构建单元",
+               "path": bp, "auto": True, "size_mib": 10.0}
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "_migrate_real_to", return_value=(True, "")) as mig:
+            rep = t.enforce(now=time.time())
+        self.assertTrue(any(c.args[1] == "vram" for c in mig.call_args_list if len(c.args) > 1))
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["auto_build_ok"]["tier"], "vram")
+
+    def test_p3_a_social_budget_decremented_between_candidates(self):
+        """P3-a：两个各 70MiB 候选、余量 120MiB → 仅第一个入显存，第二个跳过不 ENOSPC。"""
+        t = self._tier()
+        src1 = self._mkbuild("soc1", mib=1)
+        src2 = self._mkbuild("soc2", mib=1)
+        c1 = {"key": "s1", "path": src1, "rkey": "qq", "rel": "a", "kind": "cache",
+              "category": "缓存", "direct": True, "hot_safe": True, "importance": 0}
+        c2 = {"key": "s2", "path": src2, "rkey": "qq", "rel": "b", "kind": "cache",
+              "category": "缓存", "direct": True, "hot_safe": True, "importance": 0}
+        called = []
+        def fake_copy(target, src, reuse=False):
+            called.append(src)
+            return True
+        with mock.patch.object(t, "social_candidate_entries", return_value=[c1, c2]), \
+             mock.patch.object(t, "_social_direct_entries", return_value=[]), \
+             mock.patch.object(t, "_general_direct_entries", return_value=[]), \
+             mock.patch.object(t, "_dir_size", return_value=70 * 1048576), \
+             mock.patch.object(t, "_social_copy_to", side_effect=fake_copy):
+            rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(rep["placed"], 1)
+        self.assertTrue(any("显存余量" in str(s.get("reason")) for s in rep["skipped"]))
+
+    def test_p3_b_multi_round_remove_tree_clears_large_tmp(self):
+        """P3-b：>40 文件临时位经多轮清理后无残留。"""
+        t = self._tier()
+        tmp = os.path.join(self.root, "big_tmp")
+        os.makedirs(os.path.join(tmp, "sub"), exist_ok=True)
+        for i in range(100):
+            with open(os.path.join(tmp, "sub", "f%d.bin" % i), "wb") as f:
+                f.write(b"x")
+        t._remove_tree(tmp, rounds=12)
+        self.assertFalse(os.path.lexists(tmp))
+
+    def _vram_build_entry(self, t, key, mib, last_used):
+        """构造一个已在显存的冷构建软链条目，供 P4 回退守卫验证。"""
+        phys = os.path.join(self.root, "phys_build", key)
+        os.makedirs(os.path.dirname(phys), exist_ok=True)
+        target = t._target_for(key, "vram")
+        os.makedirs(target, exist_ok=True)
+        fp = os.path.join(target, "chunk.bin")
+        with open(fp, "wb") as f:
+            f.write(b"build-data" * 1024)
+        old_t = time.time() - 3600
+        os.utime(fp, (old_t, old_t))
+        os.utime(target, (old_t, old_t))
+        os.symlink(target, phys)
+        return phys, {"path": phys, "category": "自动发现·冷构建单元", "tier": "vram",
+                      "bytes": mib * 1048576, "auto": True, "last_used": last_used}
+
+    def test_p4_a_over_cap_build_demoted_to_physical_with_data(self):
+        """P4-a：冷构建占显存 >55% 上限时，最久未用项回退物理盘且数据保留。"""
+        t = self._tier()
+        t.BUILD_VRAM_CAP_RATIO = 0.00001  # 极低占比上限，用 10KiB 夹具即可触发且零大文件写入
+        phys, ent = self._vram_build_entry(t, "build_old", 80, time.time() - 7200)
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {"build_old": ent}}, f)
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[]):
+            rep = t.enforce(now=time.time())
+        self.assertIn(("build_old", "vram->disk(build_cap)", "ok"), rep["actions"])
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_old"]["tier"], "disk")
+        self.assertFalse(os.path.islink(phys))
+        self.assertTrue(os.path.isfile(os.path.join(phys, "chunk.bin")))
+        self.assertEqual(open(os.path.join(phys, "chunk.bin"), "rb").read(), b"build-data" * 1024)
+
+    def test_p4_b_under_cap_build_stays_in_vram(self):
+        """P4-b：冷构建占比低于上限时不回退（回归）。"""
+        t = self._tier()
+        phys, ent = self._vram_build_entry(t, "build_small", 40, time.time() - 7200)
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {"build_small": ent}}, f)
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[]):
+            rep = t.enforce(now=time.time())
+        self.assertFalse(any("build_cap" in str(a) for a in rep["actions"]))
+        self.assertTrue(os.path.islink(phys))
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_small"]["tier"], "vram")
+
+    def test_p5_a_restore_to_physical_clears_large_old_vram_target(self):
+        """P5-a：恢复物理目录后旧显存目标（>40 文件）彻底清空，无空间泄漏。"""
+        t = self._tier()
+        phys, _ = self._vram_build_entry(t, "build_many", 0.02, time.time() - 7200)
+        target = os.path.realpath(phys)
+        for i in range(120):
+            with open(os.path.join(target, "f%d.bin" % i), "wb") as f:
+                f.write(b"x")
+        self.assertGreaterEqual(len(os.listdir(target)), 120)
+        self.assertTrue(t._restore_to_physical(phys, "build_many", "vram"))
+        self.assertFalse(os.path.islink(phys))
+        self.assertFalse(os.path.lexists(target), "旧显存目标必须彻底清空")
+        self.assertGreaterEqual(len(os.listdir(phys)), 120)
+
+    def test_p5_b_shift_tier_clears_large_old_layer_target(self):
+        """P5-b：换层后旧层目标（>40 文件）彻底清空，无空间泄漏。"""
+        t = self._tier()
+        phys, _ = self._vram_build_entry(t, "shift_many", 0.02, time.time() - 7200)
+        old_target = os.path.realpath(phys)
+        for i in range(120):
+            with open(os.path.join(old_target, "f%d.bin" % i), "wb") as f:
+                f.write(b"y")
+        ok, why = t._shift_tier(phys, "shift_many", "vram", "ram")
+        self.assertTrue(ok, why)
+        self.assertFalse(os.path.lexists(old_target), "旧显存目标必须彻底清空")
+        self.assertGreaterEqual(len(os.listdir(os.path.realpath(phys))), 120)
+
+    @staticmethod
+    def _tier():
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_vram_tier.py")
+        spec = importlib.util.spec_from_file_location("wb_vram_tier_prio", p)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

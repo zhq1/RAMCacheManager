@@ -56,6 +56,7 @@ DISCOVER_MIN_MIB = 1.0         # 自动发现最小目录体积
 DISCOVER_MAX_ITEMS = 96        # 容纳超大构建产物拆分出的冷编译单元
 BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，避免整体超显存上限被跳过
 BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
+BUILD_VRAM_CAP_RATIO = 0.55    # 冷构建单元在显存中的占比上限，为社交缓存预留空间
 LEARN_KEEP_SEC = 7 * 86400.0
 REPO_BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep + "build"
 # 浏览器安全/崩溃上报/证书校验基础设施：体积小、必须留盘，禁止改链到易失显存，
@@ -948,37 +949,46 @@ def _copy_contents(src, dst):
 _REMOVE_TREE_MAX_FILES = 40
 
 
-def _remove_tree(path):
-    """分批清理临时目录：单轮最多删 40 文件，避免触发系统批量删除保护闸门。"""
-    try:
-        if os.path.islink(path) or os.path.isfile(path):
-            os.unlink(path)
-            return
-        if not os.path.isdir(path):
-            return
-        removed = 0
-        for dp, dns, fns in os.walk(path, topdown=False, followlinks=False):
-            for fn in fns:
-                if removed >= _REMOVE_TREE_MAX_FILES:
-                    return
-                try:
-                    os.unlink(os.path.join(dp, fn))
-                    removed += 1
-                except OSError:
-                    pass
-            for d in dns:
-                if removed >= _REMOVE_TREE_MAX_FILES:
-                    return
-                try:
-                    os.rmdir(os.path.join(dp, d))
-                except OSError:
-                    pass
+def _remove_tree(path, rounds=1):
+    """分批清理临时目录：每轮最多删 40 文件，避免触发系统批量删除保护闸门。
+
+    rounds>1 时重复多轮直至清空，用于清理失败复制留下的大临时位；
+    每轮仍受 _REMOVE_TREE_MAX_FILES 限制，不产生一次性批量删除。
+    """
+    for _ in range(max(1, int(rounds))):
         try:
-            os.rmdir(path)
+            if os.path.islink(path) or os.path.isfile(path):
+                os.unlink(path)
+                return
+            if not os.path.isdir(path):
+                return
+            removed = 0
+            for dp, dns, fns in os.walk(path, topdown=False, followlinks=False):
+                for fn in fns:
+                    if removed >= _REMOVE_TREE_MAX_FILES:
+                        break
+                    try:
+                        os.unlink(os.path.join(dp, fn))
+                        removed += 1
+                    except OSError:
+                        pass
+                for d in dns:
+                    if removed >= _REMOVE_TREE_MAX_FILES:
+                        break
+                    try:
+                        os.rmdir(os.path.join(dp, d))
+                    except OSError:
+                        pass
+                if removed >= _REMOVE_TREE_MAX_FILES:
+                    break
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            if not os.path.lexists(path):
+                return
         except OSError:
-            pass
-    except OSError:
-        pass
+            return
 
 
 def _ensure_physical(path):
@@ -1060,14 +1070,14 @@ def _migrate_real_to(src, tier, key):
     os.makedirs(os.path.dirname(target), exist_ok=True)
     # 先复制到临时目录，成功后替换；避免跨卷 rename 失败或半途丢数据
     tmp = target + ".tier_tmp"
-    _remove_tree(tmp)
+    _remove_tree(tmp, rounds=12)
     if not _copy_contents(src, tmp):
         why = _last_copy_error()
         _remove_tree(tmp)
         # 摘要必须先取：_remove_tree 不写 _COPY_LAST_ERROR，但后续调用会覆盖
         return False, ("复制失败 %s" % why).strip()
     if os.path.lexists(target):
-        _remove_tree(target)
+        _remove_tree(target, rounds=12)
     try:
         os.rename(tmp, target)
     except OSError as e:
@@ -1080,7 +1090,7 @@ def _migrate_real_to(src, tier, key):
     ok = _repoint(src, target)
     if not ok:
         # 未能改链：删除已复制目标，保留物理源
-        _remove_tree(target)
+        _remove_tree(target, rounds=12)
         return False, "改链失败"
     return True, "ok"
 
@@ -1105,7 +1115,7 @@ def _shift_tier(src, key, from_tier, to_tier, include_source=False):
             _remove_tree(tmp)
             return False, ("复制失败 %s" % why).strip()
         if os.path.lexists(new_target):
-            _remove_tree(new_target)
+            _remove_tree(new_target, rounds=12)
         try:
             os.rename(tmp, new_target)
         except OSError as e:
@@ -1120,7 +1130,7 @@ def _shift_tier(src, key, from_tier, to_tier, include_source=False):
     if not _repoint(src, new_target):
         return False, "改链失败"
     if os.path.isdir(old_target) and os.path.realpath(old_target) != os.path.realpath(new_target):
-        _remove_tree(old_target)
+        _remove_tree(old_target, rounds=25)
     return True, "ok"
 
 
@@ -1162,7 +1172,7 @@ def _restore_to_physical(src, key, from_tier):
             return False
         _remove_tree(tmp)
     if os.path.isdir(src_data):
-        _remove_tree(src_data)
+        _remove_tree(src_data, rounds=25)  # 彻底清旧显存目标，避免大目录残留泄漏显存
     return True
 
 
@@ -1724,12 +1734,12 @@ def _social_copy_to(target, src, reuse=False):
     if reuse and os.path.isdir(target) and not os.path.islink(target) and _target_has_data(target):
         return True
     tmp = target + ".tier_tmp"
-    _remove_tree(tmp)
+    _remove_tree(tmp, rounds=12)
     if os.path.isdir(tmp):
         # 单轮删除上限未清完：换干净临时位，避免旧残留污染目标
         for n in range(1, 6):
             cand = target + ".tier_tmp.%d" % n
-            _remove_tree(cand)
+            _remove_tree(cand, rounds=12)
             if not os.path.exists(cand):
                 tmp = cand
                 break
@@ -1741,7 +1751,7 @@ def _social_copy_to(target, src, reuse=False):
         _remove_tree(tmp)
         return False
     if os.path.lexists(target):
-        _remove_tree(target)
+        _remove_tree(target, rounds=12)
         if os.path.lexists(target):
             _COPY_LAST_ERROR = ("目标清理失败 | target=%s" % _tail80(target))[:400]
             log_line(_COPY_LAST_ERROR)
@@ -1973,10 +1983,11 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                         os.rename(bak, src)
                     except OSError:
                         pass
-                _remove_tree(target)
+                _remove_tree(target, rounds=12)
                 errors.append((key, "改链失败: %r" % (e,)))
                 continue
             size = _dir_size(target, limit=4 << 30) / 1048576.0 if size <= 0 else size
+            left = max(0.0, left - size)  # 预算随实际落位扣减，避免连续迁入导致 ENOSPC
             smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
                          "size_mib": round(size, 2), "direct": True,
                          "hot": bool(ent.get("hot_safe")),
@@ -2124,6 +2135,17 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     ram_room = max(0.0, ram_budget - ram_used)
     pressure = ram_pressure(now)
 
+    # 2a) 社交缓存优先入显存 + 需求上报 社交缓存（QQ/微信缓存图片、朋友圈广告图、不重要日志）入显存 + 需求上报
+    try:
+        social_rep = social_enforce(now=now, dry_run=dry_run, active=active,
+                                    actions=actions, errors=errors, skipped=skipped)
+    except Exception as e:  # 社交模块异常绝不影响常规分层
+        social_rep = {"candidates": 0, "placed": 0, "demand_mib": 0.0,
+                      "errors": [("social", repr(e))]}
+        errors.append(("social", repr(e)))
+    # 社交落位后刷新常规分层预算，避免沿用旧余量超写
+    if active:
+        vram_left = vram_free_mib()
     cands = []
     seen_paths = set()
     for ent in candidate_entries(refresh_discover=refresh_discover):
@@ -2143,6 +2165,10 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                             "realtime": bool(profile.get("realtime")),
                             "heat": heat, "auto": bool(auto)})
 
+    build_vram_used = sum(
+        float(e.get("bytes") or 0) / 1048576.0 for e in entries.values()
+        if isinstance(e, dict) and e.get("tier") == "vram"
+        and ("构建" in str(e.get("category") or "") or e.get("auto")))
     processed = 0
     for ent in cands:
         key, cat, p = ent["key"], ent["category"], ent["path"]
@@ -2212,8 +2238,15 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     prof["total_bytes"] = real_size
                     size_mib = real_size / 1048576.0
             heat = update_learn(learn, p, prof, now)
-            plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left, ram_ok, ram_room,
+            build_like = is_auto and ("构建" in cat or _build_context(key, p, is_auto))
+            build_budget = BUILD_VRAM_CAP_RATIO * max(vram_cap_mib(), float((_status_cached(now) or {}).get("quota_mib") or 0.0))
+            vram_left_eff = vram_left
+            if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
+                vram_left_eff = 0.0  # 冷构建超出占比上限：回退内存盘或物理盘
+            plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left_eff, ram_ok, ram_room,
                                              size_mib, vram_cap_mib())
+            if build_like and plan_tier == "ram" and "冷构建" in reason:
+                reason = reason + "·冷构建显存占比上限"
             meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
 
             # 2a) 尚未纳管的真实目录
@@ -2226,6 +2259,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     ok, why = _migrate_real_to(p, "vram", key)
                     if ok:
                         vram_left = max(0.0, vram_left - size_mib)
+                        if build_like:
+                            build_vram_used += size_mib
                         _record(entries, key, p, cat, "vram", _target_for(key, "vram"),
                                 "placed_vram", meta)
                         actions.append((key, "disk->vram", "ok"))
@@ -2306,6 +2341,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 ok, why = _shift_tier(p, key, "ram", "vram")
                 if ok:
                     vram_left = max(0.0, vram_left - size_mib)
+                    if build_like:
+                        build_vram_used += size_mib
                     ram_used = max(0.0, ram_used - size_mib)
                     ram_room = max(0.0, ram_budget - ram_used)
                     _record(entries, key, p, cat, "vram", _target_for(key, "vram"), "promoted_vram", meta)
@@ -2370,14 +2407,49 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 else:
                     errors.append((k, why))
 
-    # 2c) 社交缓存（QQ/微信缓存图片、朋友圈广告图、不重要日志）入显存 + 需求上报
-    try:
-        social_rep = social_enforce(now=now, dry_run=dry_run, active=active,
-                                    actions=actions, errors=errors, skipped=skipped)
-    except Exception as e:  # 社交模块异常绝不影响常规分层
-        social_rep = {"candidates": 0, "placed": 0, "demand_mib": 0.0,
-                      "errors": [("social", repr(e))]}
-        errors.append(("social", repr(e)))
+
+    # 4) 冷构建超占比回退物理盘：大体积构建单元不能因内存盘不足而永久霸占显存，
+    #    挤掉高频社交缓存。仅处理冷构建自动纳管项，按最久未用排序，单轮最多 2 项，
+    #    避免一次性大量写物理盘；回退后 P2 占比闸门锁死其再次进入显存，收敛不抖动。
+    if active:
+        _sd = _status_cached(now) or {}
+        try:
+            _quota = float(_sd.get("quota_mib") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            _quota = 0.0
+        cap_build = BUILD_VRAM_CAP_RATIO * max(_quota, vram_cap_mib())
+        cur_build = sum(
+            float(e.get("bytes") or 0) / 1048576.0 for e in entries.values()
+            if isinstance(e, dict) and e.get("tier") == "vram"
+            and ("构建" in str(e.get("category") or "") or e.get("auto")))
+        if cap_build > 0 and cur_build > cap_build:
+            build_items = [(float(e.get("last_used") or 0), k) for k, e in entries.items()
+                           if isinstance(e, dict) and e.get("tier") == "vram"
+                           and ("构建" in str(e.get("category") or "") or e.get("auto"))
+                           and os.path.islink(e.get("path", ""))
+                           and _managed_root(e.get("path", "")) == "vram"]
+            build_items.sort()
+            demoted = 0
+            for _, k in build_items:
+                if cur_build <= cap_build or demoted >= 2:
+                    break
+                ent = entries.get(k, {})
+                pth = ent.get("path", "")
+                size_mib = float(ent.get("bytes") or 0) / 1048576.0
+                if dry_run:
+                    actions.append((k, "vram->disk(build_cap)", "plan"))
+                    demoted += 1
+                    cur_build -= size_mib
+                    continue
+                if _restore_to_physical(pth, k, "vram"):
+                    _record(entries, k, pth, ent.get("category") or "自动发现·冷构建单元",
+                            "disk", "", "build_vram_cap_demoted")
+                    actions.append((k, "vram->disk(build_cap)", "ok"))
+                    evicted.append(k)
+                    cur_build -= size_mib
+                    demoted += 1
+                else:
+                    errors.append((k, "冷构建回退物理盘失败"))
 
     # 学习数据落盘（dry-run 不写状态）
     prune_learn(learn, now)
