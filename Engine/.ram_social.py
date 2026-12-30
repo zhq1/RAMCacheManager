@@ -90,8 +90,24 @@ _LAST_FALLBACK_LINKS = {}
 # 运行中安全在线右调 / 显式 detach：0 活跃 fd/mmap 才允许换挂载点，冷却防振荡
 LIVE_RESIZE_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_RESIZE_COOLDOWN", "300"))
 LIVE_DETACH_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_LIVE_DETACH_COOLDOWN", "300"))
+# 卡顿防护：高负载/swap 高压时不做换卷式调容；同卷刚调完进入稳定期，防止刚扩即缩抖动
+SOCIAL_RESIZE_MAX_LOAD = float(os.environ.get("WB_SOCIAL_RESIZE_MAX_LOAD", "8"))
+SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "60"))
+SOCIAL_RESIZE_SETTLE_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_SETTLE", "1800"))
 _LIVE_RESIZE_AT = {}
 _LIVE_DETACH_AT = {}
+_LAST_ANY_RESIZE = [0.0]
+
+
+def _load_avg_1():
+    try:
+        return float(os.getloadavg()[0])
+    except Exception:
+        return 0.0
+
+
+def _resize_load_ok():
+    return _load_avg_1() < SOCIAL_RESIZE_MAX_LOAD
 _FS_NOISE = frozenset((".TemporaryItems", ".Trashes", ".fseventsd", ".DS_Store"))
 
 # 复用 .ram_apps.py 中已验证的白名单/两级黑名单/父子去重/相对路径计算
@@ -2691,6 +2707,7 @@ def live_resize_root(r, want_mib):
         if old_dev:
             _run(["/usr/bin/hdiutil", "detach", old_dev, "-force"], timeout=20)
         _LIVE_RESIZE_AT[r["key"]] = time.time()
+        _LAST_ANY_RESIZE[0] = time.time()
         log("LIVE_RESIZE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
         return True, "resized"
     except (OSError, RuntimeError) as e:
@@ -2742,6 +2759,11 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             continue
         if not mounted(r["mount"]):
             continue
+        if not _resize_load_ok():
+            break  # 高负载时不做任何换卷式调容，避免系统卡顿
+        # 刚做过在线调容的卷进入稳定期，禁止立刻 REBALANCE 缩回造成抖动
+        if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < SOCIAL_RESIZE_SETTLE_SEC:
+            continue
         cur, used = mounted_stats(r["mount"])
         lq, la = learned_quota(r)
         floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
@@ -2775,7 +2797,8 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
                 continue
             item["applied"] = True
             item["mode"] = "live"
-            continue
+            _LAST_ANY_RESIZE[0] = time.time()
+            break  # 单轮最多一次调容，避免连续换卷拖慢系统
         # 有活跃打开/映射引用时禁止离线卸载换卷（回退软链会破坏运行中应用）
         refs, _pids = live_open_refs(r["mount"])
         if refs is None or refs:
@@ -2819,7 +2842,9 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             item["error"] = "verify failed, rolled back"
             continue
         item["applied"] = True
+        _LAST_ANY_RESIZE[0] = time.time()
         log("REBALANCE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
+        break  # 单轮最多一次离线换卷，避免连续卸载挂载点造成程序卡顿
     return out
 
 
@@ -2924,6 +2949,10 @@ def _shrink_idle_root(r, want):
     want = max(int(want), floor)
     if want >= cur:
         return True, "floor=%dMiB" % floor if floor and want == floor else "noop"
+    if not _resize_load_ok():
+        return False, "load %.1f too high" % _load_avg_1()
+    if time.time() - _LAST_ANY_RESIZE[0] < SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC:
+        return False, "global resize cooldown"
     refs, _pids = live_open_refs(mp)
     if refs is None or refs:
         log_throttled("offline_idle_" + r["key"],
@@ -2956,6 +2985,7 @@ def _shrink_idle_root(r, want):
             _restore_fallback_links(r)
             _restore_from_backing(r)
         return False, "verify failed, rolled back"
+    _LAST_ANY_RESIZE[0] = time.time()
     log("IDLE_SHRINK %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
     return True, "shrunk"
 

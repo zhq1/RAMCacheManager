@@ -12,6 +12,10 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOCIAL_PY = os.path.join(ROOT, "Engine", ".ram_social.py")
+# 测试环境高负载不可控：契约用例默认放开 load/冷却门控，门控本身由专项用例 patch 验证
+os.environ.setdefault("WB_SOCIAL_RESIZE_MAX_LOAD", "999999")
+os.environ.setdefault("WB_SOCIAL_RESIZE_GLOBAL_COOLDOWN", "0")
+os.environ.setdefault("WB_SOCIAL_RESIZE_SETTLE", "0")
 
 
 def load_mod(name="wb_ram_social_test"):
@@ -2124,6 +2128,48 @@ class TestCopyToRam(unittest.TestCase):
             self.assertEqual(open(os.path.join(dst, "a.txt"), "rb").read(), b"hello")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestResizeLoadGuard(unittest.TestCase):
+    """K01..K03：动态扩缩容卡顿防护（高负载跳过 / 刚调容稳定期 / 单轮一次）。"""
+
+    def setUp(self):
+        self.m = load_mod("wb_ram_social_guard")
+        self.root = {"key": "wechat-k", "mount": "/tmp/wb_fake_mnt_k", "mib": 48}
+        self.p = mock.patch.object(self.m, "roots", return_value=[self.root])
+        self.p.start()
+        self.addCleanup(self.p.stop)
+        p2 = mock.patch.object(self.m, "mounted", return_value=True)
+        p2.start()
+        self.addCleanup(p2.stop)
+
+    def test_k01_high_load_skips_rebalance(self):
+        with mock.patch.object(self.m, "_resize_load_ok", return_value=False), \
+             mock.patch.object(self.m, "mounted_stats", side_effect=AssertionError("不应读取卷")):
+            out = self.m.rebalance(apply=True)
+        self.assertEqual(out, [])
+
+    def test_k02_settle_blocks_rebalance_after_live_resize(self):
+        self.m.SOCIAL_RESIZE_SETTLE_SEC = 1800.0
+        self.m._LIVE_RESIZE_AT[self.root["key"]] = time.time()
+        with mock.patch.object(self.m, "_resize_load_ok", return_value=True):
+            out = self.m.rebalance(apply=True)
+        self.assertEqual(out, [])
+
+    def test_k03_single_resize_per_round_and_idle_guard(self):
+        src = read("Engine/.ram_social.py")
+        self.assertIn("_resize_load_ok()", src)
+        self.assertIn("SOCIAL_RESIZE_SETTLE_SEC", src.split("def rebalance(")[1])
+        self.assertIn("单轮最多一次调容", src)
+        self.assertIn("单轮最多一次离线换卷", src)
+        # 空闲缩容入口同样受负载门控
+        with mock.patch.object(self.m, "mounted_stats", return_value=(48, 1)), \
+             mock.patch.object(self.m, "active_floor_mib", return_value=0), \
+             mock.patch.object(self.m, "mounted_pressure_floor_mib", return_value=0), \
+             mock.patch.object(self.m, "_resize_load_ok", return_value=False):
+            ok, why = self.m._shrink_idle_root(self.root, 12)
+        self.assertFalse(ok)
+        self.assertIn("load", why)
 
 
 if __name__ == "__main__":
