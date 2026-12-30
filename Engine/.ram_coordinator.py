@@ -52,12 +52,18 @@ def _load_mod(name, filename):
 
 
 def _cached_mod(name, filename):
-    """模块级缓存：daemon 每轮都 _parts()/_social()/_load_mod(tier)，进程内源码不变，
-    重复 exec_module 每轮多 3 次完整加载。缓存按 name 复用同一模块实例。"""
-    mod = _MOD_CACHE.get(name)
+    """模块级缓存：按源码 mtime 失效，常驻协调器更新代码后自动热加载，无需重启。"""
+    p = os.path.join(HERE, filename)
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        mt = 0.0
+    key = (name, mt)
+    mod = _MOD_CACHE.get(key)
     if mod is None:
         mod = _load_mod(name, filename)
-        _MOD_CACHE[name] = mod
+        _MOD_CACHE.clear()
+        _MOD_CACHE[key] = mod
     return mod
 
 
