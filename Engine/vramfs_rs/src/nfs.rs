@@ -513,12 +513,58 @@ impl Handler {
                     }
                 }
             }
-            11 | 15 => {
-                // MKNOD / LINK unsupported
+            11 => {
+                // MKNOD unsupported
                 let fh = r.opaque()?;
                 let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
                 put_u32(out, NFSERR_NOTSUPP);
                 v.wcc(store, ino, None, out);
+            }
+            15 => {
+                // LINK：file fh / dir fh / name → 同一 inode 新增目录项（硬链接）
+                let ffh = r.opaque()?;
+                let dfh = r.opaque()?;
+                let name = r.opaque()?;
+                let fraw = fh_ino(ffh);
+                let draw = fh_ino(dfh);
+                let f_ino = fraw.filter(|i| v.nodes.contains_key(i));
+                let d_ino = draw.filter(|i| v.nodes.get(i).map(|n| n.kind == Kind::Dir).unwrap_or(false));
+                let (f_ino, d_ino) = match (f_ino, d_ino) {
+                    (Some(a), Some(b)) => (a, b),
+                    (None, _) => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
+                        return Ok(());
+                    }
+                    (_, None) => {
+                        put_u32(out, NFSERR_NOTDIR);
+                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
+                        return Ok(());
+                    }
+                };
+                match v.link(f_ino, d_ino, name) {
+                    Ok(()) => {
+                        put_u32(out, NFS_OK);
+                        v.post_attr(store, Some(f_ino), out);
+                        v.wcc(store, Some(d_ino), None, out);
+                    }
+                    Err("exist") => {
+                        put_u32(out, NFSERR_EXIST);
+                        v.wcc(store, Some(d_ino), None, out);
+                    }
+                    Err("isdir") => {
+                        put_u32(out, NFSERR_ISDIR);
+                        v.wcc(store, Some(d_ino), None, out);
+                    }
+                    Err("notdir") => {
+                        put_u32(out, NFSERR_NOTDIR);
+                        v.wcc(store, Some(d_ino), None, out);
+                    }
+                    Err(_) => {
+                        put_u32(out, NFSERR_INVAL);
+                        v.wcc(store, Some(d_ino), None, out);
+                    }
+                }
             }
             12 | 13 => {
                 // REMOVE / RMDIR

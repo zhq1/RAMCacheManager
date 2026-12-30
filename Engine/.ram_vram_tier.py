@@ -26,6 +26,7 @@
   - 其它软链（例如既有的内存盘纳管、应用自身软链）一律跳过，不抢占、不改写。
 """
 import argparse
+import fcntl
 import importlib.util
 import hashlib
 import json
@@ -74,8 +75,8 @@ BUILD_VRAM_CAP_RATIO = 0.70    # 构建缓存单元在显存中的占比上限�
 # cargo 会直接报错拒绝编译。这类高频写目录绝不进显存；显存放不下时按需适度回退内存盘，
 # 空闲/内存紧张时缩容释放（显存→大体积冷构建；内存盘→高速热构建；物理盘兜底）。
 LOCAL_FS_BUILD_TOKENS = ("/incremental/",)
-RAM_BUILD_SHARE = 0.35         # 显存放不下时，热构建回退内存盘最多占物理可用内存比例
-RAM_BUILD_MAX_MIB = 1792.0     # 热构建回退内存盘总量上限（避免长期占用过多真实内存）
+RAM_BUILD_SHARE = 0.12         # 显存放不下时，热构建回退内存盘最多占物理可用内存比例（少用真实内存，防 swap）
+RAM_BUILD_MAX_MIB = 512.0      # 热构建回退内存盘总量上限（避免长期占用过多真实内存）
 RAM_BUILD_GROW_STEP_MIB = 256  # 内存盘按需扩容步进（大步进减少换卷复制次数）
 RAM_BUILD_GROW_MAX_MIB = 1792.0  # 热构建按需扩容后单卷容量上限
 RAM_BUILD_MEM_HEADROOM_MIB = 1024.0  # 扩容后至少保留的物理可用内存余量
@@ -1260,6 +1261,104 @@ def _path_open_busy(path, timeout=6.0):
     return bool((r.stdout or "").strip())
 
 
+def _managed_ancestor(path):
+    """返回路径上方的受管层软链祖先（如 target/debug/build 软链内的子单元）。"""
+    try:
+        cur = os.path.dirname(os.path.abspath(str(path or "")))
+    except Exception:
+        return None
+    for _ in range(16):
+        if not cur or cur == os.path.dirname(cur):
+            break
+        try:
+            if os.path.islink(cur) and _managed_root(cur):
+                return cur
+        except OSError:
+            pass
+        cur = os.path.dirname(cur)
+    return None
+
+
+_VRAM_POSIX_CACHE = {"ts": 0.0, "ok": False, "mnt": ""}
+
+
+def _vram_posix_ok(now=None, refresh=False):
+    """显存卷是否支持编译所需的本地文件锁与硬链接（locallocks 挂载 + NFSv3 LINK）。
+
+    支持后增量编译/构建缓存可优先落显存（容量大）；不支持时回退内存盘。
+    结果按挂载点缓存 120s，挂载切换自动重探。
+    """
+    now = time.time() if now is None else now
+    mnt = vram_mnt()
+    c = _VRAM_POSIX_CACHE
+    if not refresh and c.get("mnt") == mnt and now - float(c.get("ts") or 0.0) < 120.0:
+        return bool(c.get("ok"))
+    ok = False
+    probe = os.path.join(mnt, ".wb_posix_probe_%d" % os.getpid())
+    try:
+        if os.path.isdir(mnt):
+            os.makedirs(probe, exist_ok=True)
+            lp = os.path.join(probe, "lock")
+            with open(lp, "w") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            src = os.path.join(probe, "a")
+            with open(src, "w") as f:
+                f.write("x")
+            os.link(src, os.path.join(probe, "b"))
+            ok = True
+    except Exception:
+        ok = False
+    finally:
+        try:
+            shutil.rmtree(probe, ignore_errors=True)
+        except Exception:
+            pass
+    c.update({"ts": now, "ok": ok, "mnt": mnt})
+    return ok
+
+
+def _target_tier_of(target):
+    """目标真实路径属于哪个受管层（vram/ram/None）；不要求路径本身是软链。"""
+    try:
+        rp = os.path.realpath(str(target or ""))
+    except OSError:
+        return None
+    if not rp:
+        return None
+    vroot = os.path.join(os.path.realpath(vram_mnt()), VRAM_DIR)
+    if rp == vroot or rp.startswith(vroot + os.sep):
+        return "vram"
+    for vp, _ in _ram_volumes():
+        rroot = os.path.join(os.path.realpath(vp), RAM_DIR)
+        if rp == rroot or rp.startswith(rroot + os.sep):
+            return "ram"
+    return None
+
+
+def _release_managed_copy(path, key, tier):
+    """可重建的增量编译会话缓存：直接释放易失副本并重建空物理目录。
+
+    增量会话缓存由工具链自动重建；整目录回写会一次性向 SSD 写入~1GB，
+    因此释放旧副本（0 写盘），后续按文件级差异化仅承接热文件。
+    """
+    try:
+        target = os.path.realpath(path) if os.path.islink(path) else ""
+    except OSError:
+        target = ""
+    try:
+        if os.path.islink(path):
+            os.unlink(path)
+        elif os.path.isdir(path):
+            return True
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return False
+    if target and _target_tier_of(target) == tier:
+        _remove_tree(target, rounds=25)
+    return True
+
+
 def build_ram_budget_mib(now=None):
     """热构建回退内存盘实时预算：内存紧张/swap 危险时为 0；显存放不下才适度用内存。"""
     if ram_pressure(now):
@@ -1401,6 +1500,95 @@ def _ensure_build_ram_capacity(need_mib, now, dry_run=False):
         return max(0.0, free2 - _volume_reserve_mib(free2))
     except Exception:
         return avail
+
+
+def _vol_key_for_target(target, idx):
+    """把易失层目标路径映射回所属内存卷 key（用于释放构建缓存后及时缩容还内存）。"""
+    try:
+        rp = os.path.realpath(target)
+    except OSError:
+        return None
+    for k, rec in (idx.get("volumes") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        m = rec.get("mount") or ""
+        if not m:
+            continue
+        try:
+            mr = os.path.realpath(m)
+        except OSError:
+            continue
+        if rp == mr or rp.startswith(mr + os.sep):
+            return k
+    return None
+
+
+def shrink_freed_ram_volumes(keys, now=None, dry_run=False):
+    """构建缓存从内存盘释放后，若卷低利用则立即缩容（还真实内存，防 swap）。"""
+    keys = [k for k in (keys or []) if k]
+    if not keys:
+        return []
+    out = []
+    try:
+        max_load = float(os.environ.get("WB_RAM_POOL_RESIZE_MAX_LOAD") or max(4.0, (os.cpu_count() or 4) * 1.5))
+        try:
+            load = os.getloadavg()[0]
+        except OSError:
+            load = 0.0
+        if load >= max_load:
+            return out
+    except Exception:
+        pass
+    try:
+        pm = _load_pm()
+        idx = pm.load_index()
+    except Exception:
+        return out
+    for key in keys:
+        rec = (idx.get("volumes") or {}).get(key)
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        mnt = rec.get("mount") or ""
+        if not mnt:
+            continue
+        try:
+            if not pm.is_mounted(mnt):
+                continue
+            size = float(rec.get("size_mib") or 0.0)
+            free = float(pm.free_mib(mnt))
+        except Exception:
+            continue
+        if size <= RAM_VOL_MIN_KEEP_MIB or size < 128.0:
+            continue
+        used = max(0.0, size - free)
+        if used / size >= 0.25:
+            continue
+        busy = getattr(pm, "_volume_busy", None)
+        if callable(busy):
+            try:
+                if busy(mnt):
+                    continue
+            except Exception:
+                continue
+        target = int(max(RAM_VOL_MIN_KEEP_MIB,
+                         math.ceil((used * 1.5 + 32.0) / 64.0) * 64.0))
+        if target >= size / 1.4:
+            continue
+        if dry_run:
+            out.append({"key": key, "from": size, "to": target, "used_mib": round(used, 2)})
+            continue
+        try:
+            r = pm.resize_volume(key, target, idx)
+        except Exception as e:
+            r = {"ok": False, "error": repr(e)}
+        ok = bool(isinstance(r, dict) and r.get("ok"))
+        item = {"key": key, "from": size, "to": target, "used_mib": round(used, 2), "ok": ok}
+        if ok:
+            _repair_resize_index(pm, key, mnt)
+        else:
+            item["error"] = str((r or {}).get("error") or "")[:120]
+        out.append(item)
+    return out
 
 
 def shrink_idle_ram_volumes(now=None, dry_run=False, min_size_mib=None):
@@ -2988,6 +3176,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         if isinstance(e, dict) and e.get("tier") == "vram"
         and ("构建" in str(e.get("category") or "") or e.get("auto")))
     processed = 0
+    freed_ram_vols = set()
+    legacy_restored = 0
     for ent in cands:
         key, cat, p = ent["key"], ent["category"], ent["path"]
         is_auto = bool(ent.get("auto"))
@@ -3057,6 +3247,69 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     size_mib = real_size / 1048576.0
             heat = update_learn(learn, p, prof, now)
             build_like = is_auto and ("构建" in cat or _build_context(key, p, is_auto))
+            if build_like:
+                # 构建/编译缓存统一走文件级差异化（.ram_build_hotfiles）：
+                # 固定文件留物理盘、只把热写文件放进显存/内存盘并按差异回写；
+                # 不再整目录搬运，避免固定资源也长期占用显存/真实内存。
+                why_f = "文件级差异化：固定文件留物理盘，热写文件按需进显存/内存盘"
+                kv_f = _kv(key, "disk", why_f, prof, heat, is_auto)
+                if not is_link:
+                    _record(entries, key, p, cat, "disk", "", "file_level", kv_f)
+                    continue
+                if mroot in ("vram", "ram"):
+                    # 旧版整目录搬运的构建缓存：迁回物理盘，后续交由文件级差异化
+                    if not dry_run and _path_open_busy(p):
+                        _record(entries, key, p, cat, mroot,
+                                os.path.realpath(p) if is_link else "",
+                                "legacy_build_busy",
+                                _kv(key, mroot, "旧版整目录构建缓存待迁回物理盘（编译进行中，稍后处理）",
+                                    prof, heat, is_auto))
+                        continue
+                    if dry_run:
+                        actions.append((key, "legacy->disk", "plan"))
+                        _record(entries, key, p, cat, "disk", "", "file_level", kv_f)
+                        continue
+                    pending_meta = _kv(key, mroot, "旧版整目录构建缓存待迁回物理盘（稍后处理）",
+                                       prof, heat, is_auto)
+                    if _managed_ancestor(p):
+                        # 祖先目录本身是受管软链（嵌套）：等祖先迁回物理盘后再处理子单元，避免在显存目录里操作
+                        _record(entries, key, p, cat, mroot,
+                                os.path.realpath(p) if is_link else "", "legacy_build_pending",
+                                pending_meta)
+                        continue
+                    if not _needs_local_fs(p) and legacy_restored >= 1:
+                        # 大体积固定产物每次最多迁回一个，避免瞬时大量写真实盘
+                        _record(entries, key, p, cat, mroot,
+                                os.path.realpath(p) if is_link else "", "legacy_build_pending",
+                                pending_meta)
+                        continue
+                    try:
+                        old_target = os.path.realpath(p) if is_link else ""
+                    except OSError:
+                        old_target = ""
+                    if _needs_local_fs(p):
+                        ok = _release_managed_copy(p, key, mroot)
+                        how = "discard_rebuildable"
+                    else:
+                        ok = _restore_to_physical(p, key, mroot)
+                        how = "restore"
+                        legacy_restored += 1
+                    if ok:
+                        if mroot == "ram" and old_target:
+                            try:
+                                pm_i = _load_pm().load_index()
+                                vk = _vol_key_for_target(old_target, pm_i)
+                                if vk:
+                                    freed_ram_vols.add(vk)
+                            except Exception:
+                                pass
+                        _record(entries, key, p, cat, "disk", "", "file_level_demoted", kv_f)
+                        actions.append((key, "legacy->disk", how))
+                        note_skip(key, p, cat, size_mib,
+                                  "旧版整目录构建缓存迁回物理盘，改文件级差异化", prof, heat, is_auto)
+                    else:
+                        errors.append((key, "旧版构建缓存迁回物理盘失败"))
+                    continue
             if not is_link and build_like and _contains_managed_link(p):
                 why_c = "包含已纳管子目录，按子单元分别调度"
                 _record(entries, key, p, cat, "disk", "", "container_skip",
@@ -3064,7 +3317,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 note_skip(key, p, cat, size_mib, why_c, prof, heat, is_auto)
                 continue
             local_fs = (not is_link) and build_like and (
-                _needs_local_fs(p) or _dir_contains_local_build(p))
+                _needs_local_fs(p) or _dir_contains_local_build(p)) and not _vram_posix_ok(now)
             build_budget = BUILD_VRAM_CAP_RATIO * max(vram_cap_mib(), float((_status_cached(now) or {}).get("quota_mib") or 0.0))
             vram_left_eff = vram_left
             if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
@@ -3260,6 +3513,18 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     _ensure_physical(p)
             except Exception:
                 pass
+
+    # 2c) 释放构建缓存后的内存卷立即缩容：真实内存还回系统，避免空占 1GB+ 导致 swap
+    if freed_ram_vols:
+        try:
+            for item in shrink_freed_ram_volumes(sorted(freed_ram_vols), now=now, dry_run=dry_run):
+                if item.get("ok") or dry_run:
+                    actions.append((item["key"], "ram_shrink",
+                                    "%d->%dMiB" % (item["from"], item["to"])))
+                else:
+                    errors.append((item["key"], "缩容失败 %s" % item.get("error", "")))
+        except Exception as e:
+            errors.append(("ram_shrink", repr(e)))
 
     # 3) LRU 淘汰：显存占用逼近配额时把最久未用的受管项迁回内存盘（受内存盘预算约束）
     evicted = []

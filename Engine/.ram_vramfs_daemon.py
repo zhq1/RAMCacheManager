@@ -279,9 +279,13 @@ class VramfsDaemon(object):
             os.makedirs(self.mount_point, exist_ok=True)
             # noatime/nodiratime/actimeo=2 减少元数据回写与属性缓存抖动；
             # hard + timeo=100(10s) + retrans=5 覆盖批量迁移尖峰，避免「服务器连接已中断」。
-            base = ("vers=3,proto=tcp,mountport=%d,port=%d,nolocks,"
-                    "hard,timeo=100,retrans=5,"
-                    "noatime,nodiratime,actimeo=2" % (self.mount_port, self.nfs_port))
+            # locallocks：NFSv2/v3 在客户端本地完成文件锁（服务端同为本机，语义等价）。
+            # rustc/cargo 增量编译对输出目录做 flock/lockf，nolocks 会直接 ENOTSUP 报错
+            # "filesystem does not appear to support locking"，导致编译缓存无法落显存卷。
+            # 若内核/环境不接受 locallocks 参数，回退 nolocks 保证仍可挂载。
+            base_fmt = ("vers=3,proto=tcp,mountport=%d,port=%d,%s,"
+                        "hard,timeo=100,retrans=5,"
+                        "noatime,nodiratime,actimeo=2")
             # Rust 数据面支持 1MiB rsize/wsize（单次 RPC 覆盖整 slab，合并 DMA 收益最大）；
             # 若内核拒绝大传输参数则回退 256KiB，保证任何环境都能挂载。
             if self.use_rust():
@@ -289,19 +293,22 @@ class VramfsDaemon(object):
             else:
                 sizes = ("rsize=262144,wsize=262144",)
             last_err = ""
-            for sz in sizes:
-                opts = base + "," + sz
-                r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
-                                   capture_output=True, text=True, timeout=25)
-                if r.returncode != 0:
-                    last_err = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
-                    continue
-                time.sleep(0.15)
-                if self.is_mounted():
-                    self.mount_error = ""
-                    self.log("显存卷已挂载 rsize/wsize=%s" % sz.split(",")[0].split("=")[1])
-                    return True
-                last_err = "mount_nfs 返回成功但挂载点未出现"
+            for lockmode in ("locallocks", "nolocks"):
+                base = base_fmt % (self.mount_port, self.nfs_port, lockmode)
+                for sz in sizes:
+                    opts = base + "," + sz
+                    r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
+                                       capture_output=True, text=True, timeout=25)
+                    if r.returncode != 0:
+                        last_err = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
+                        continue
+                    time.sleep(0.15)
+                    if self.is_mounted():
+                        self.mount_error = ""
+                        self.mount_lockmode = lockmode
+                        self.log("显存卷已挂载 rsize/wsize=%s %s" % (sz.split(",")[0].split("=")[1], lockmode))
+                        return True
+                    last_err = "mount_nfs 返回成功但挂载点未出现"
             self.mount_error = last_err
             return False
         except Exception as e:

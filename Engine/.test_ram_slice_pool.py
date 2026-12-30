@@ -271,6 +271,35 @@ class SlicePoolTests(unittest.TestCase):
             p3 = SP.plan(idx, "shared", 48)  # 差 24 >= 16：缩 1
             self.assertEqual(p3["shrink_slices"], 1)
 
+    def test_s15_stale_learned_waterline_capped_by_actual_usage(self):
+        """S15：历史 p90 滞后（旧整目录缓存 1087MiB）时，slice 目标按实际占用封顶，不造空 slice。"""
+        self.assertEqual(SP.effective_target_mib({"p90": 1087, "peak": 1089, "samples": 83},
+                                                 [{"is_base": True, "used_mib": 1.7}]), 32.0)
+        # 样本不足但存在已创建的空 slice 时，也按现实占用回收
+        self.assertEqual(SP.effective_target_mib({"p90": 1087, "peak": 1089, "samples": 2},
+                                                 [{"is_base": True, "used_mib": 1.7},
+                                                  {"is_base": False, "used_mib": 1.7}]), 32.0)
+        # 现实占用真的很高时，尊重历史目标
+        self.assertEqual(SP.effective_target_mib({"p90": 1087, "peak": 1089, "samples": 83},
+                                                 [{"is_base": True, "used_mib": 900.0}]), 1376.0)
+
+    def test_s16_reconcile_reclaims_empty_ghost_slices(self):
+        """S16：策略切换后空置 slice 被回收，不再空占真实内存。"""
+        st = {}
+        idx = self.idx
+        for i in range(3):
+            k = "s_system_%d" % i
+            dest = os.path.join(self.tmp, k)
+            os.makedirs(dest, exist_ok=True)
+            idx["volumes"][k] = {"key": k, "status": "active", "size_mib": 32, "mount": dest}
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 32.0)), \
+                mock.patch.object(SP, "_busy", return_value=False):
+            pm = FakePM(idx)
+            rep = SP.reconcile(idx, {"part:system": {"p90": 900, "peak": 950, "samples": 83}},
+                               apply=True, now=1000.0, state=st, pm=pm, load_avg=1.0)
+        self.assertTrue(rep["actions"])
+        self.assertEqual(pm.detached, ["s_system_0", "s_system_1", "s_system_2"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

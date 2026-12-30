@@ -259,11 +259,12 @@ class S3HotPolicyTests(unittest.TestCase):
         self.assertEqual(layer, "vram")
         self.assertEqual(root, self.m.vram_root())
 
-    def test_h14_hot_small_file_embedded_into_ram_with_baseline(self):
-        """H14：高频写小文件落内存盘，物理基线保留且软链可读。"""
+    def test_h14_hot_file_prefers_vram_falls_back_ram_with_baseline(self):
+        """H14：编译热产物优先显存；显存不可用时回退内存盘，物理基线保留且软链可读。"""
         ramvol = self.ramvol
         p = self._artifact("hot.rlib", writes=3)
-        rep = self.m.tick(home=self.home, ram_volumes=[(ramvol, 128.0)])
+        with mock.patch.object(self.m, "vram_active", return_value=False):
+            rep = self.m.tick(home=self.home, ram_volumes=[(ramvol, 128.0)])
         self.assertTrue(any(a[1] == "embed" and a[2] == "ok" for a in rep["actions"]))
         self.assertEqual(rep["layer"], "ram")
         self.assertTrue(os.path.islink(p))
@@ -272,6 +273,13 @@ class S3HotPolicyTests(unittest.TestCase):
         st = self.m.load_state(self.state)
         self.assertEqual(st["files"][p]["layer"], "ram")
         self.assertTrue(st["files"][p]["vram"].startswith(ramvol))
+        # 显存可用时优先显存
+        self.m.flush_all()
+        p2 = self._artifact("hot2.rlib", writes=3)
+        rep2 = self.m.tick(home=self.home, ram_volumes=[(ramvol, 128.0)])
+        st2 = self.m.load_state(self.state)
+        self.assertEqual(st2["files"][p2]["layer"], "vram")
+        self.assertEqual(rep2["layers"]["vram"]["files"], 1)
 
     def test_h15_hot_limits_shrink_with_volume(self):
         """H15：热文件上限按目标卷净余收口（小卷/大卷逐实例）。"""
@@ -282,15 +290,25 @@ class S3HotPolicyTests(unittest.TestCase):
         _, vram_mib = self.m.hot_limits(self.m.vram_root(), "vram")
         self.assertEqual(vram_mib, self.m.MAX_HOT_MIB)
 
-    def test_h16_ram_layer_unavailable_skips_embed(self):
-        """H16：内存盘热层不可用时跳过嵌入，原文件仍可用。"""
+    def test_h16_ram_layer_unavailable_falls_back_or_skips(self):
+        """H16：内存盘热层不可用→回退显存层；两层都不可用才跳过嵌入（原文件始终可用）。"""
         missing = os.path.join(self.root, "nonexistent", self.m.HOT_DIR)
         p = self._artifact("cold.rlib", writes=3)
         with mock.patch.object(self.m, "hot_root", return_value=(missing, "ram")):
             rep = self.m.tick(home=self.home)
-        self.assertFalse(any(a[1] == "embed" for a in rep["actions"]))
-        self.assertFalse(os.path.islink(p))
+        # 显存层可用：小文件回退进显存，不破坏原文件语义
+        self.assertTrue(any(a[1] == "embed" and a[2] == "ok" for a in rep["actions"]))
+        self.assertTrue(os.path.islink(p))
         self.assertEqual(open(p, "rb").read(), b"build-v1")
+        self.m.flush_all()
+        # 两层都不可用：跳过嵌入，原文件仍为真实物理文件
+        p2 = self._artifact("cold2.rlib", writes=3)
+        with mock.patch.object(self.m, "hot_root", return_value=(missing, "ram")), \
+                mock.patch.object(self.m, "vram_active", return_value=False):
+            rep2 = self.m.tick(home=self.home)
+        self.assertFalse(any(a[1] == "embed" for a in rep2["actions"]))
+        self.assertFalse(os.path.islink(p2))
+        self.assertEqual(open(p2, "rb").read(), b"build-v1")
 
     def test_t4_01_flush_all_forces_diff_writeback(self):
         """T4-01：关机 --flush 无视空闲时间，强制回写差异文件。"""
@@ -350,16 +368,13 @@ class S3HotPolicyTests(unittest.TestCase):
 
 
     def test_h17_layer_for_each_size_and_heat(self):
-        """H17：分层判定逐实例：小体积高频写→内存盘，其余→显存优先。"""
+        """H17：编译产物分层逐实例：任意体积/热度均优先显存（显存不足再由上层回退内存盘）。"""
         hot = {"writes": 3, "last_write": time.time()}
-        self.assertEqual(self.m.layer_for(8.0, hot), "ram")
-        self.assertEqual(self.m.layer_for(32.0, hot), "ram")
-        self.assertEqual(self.m.layer_for(40.0, hot), "vram")
-        self.assertEqual(self.m.layer_for(200.0, None), "vram")
-        self.assertEqual(self.m.layer_for(8.0, None), "vram")
+        for sz, rec in ((8.0, hot), (32.0, hot), (40.0, hot), (200.0, None), (8.0, None)):
+            self.assertEqual(self.m.layer_for(sz, rec), "vram")
 
     def test_h18_target_layer_root_priority_and_fallback(self):
-        """H18：优先显存/小体积内存盘、显存不可用回退、两层不可用不嵌入逐实例。"""
+        """H18：优先显存→显存不可用回退内存盘→两层不可用不嵌入逐实例。"""
         hot = {"writes": 3, "last_write": time.time()}
         ramv = [(self.ramvol, 128.0)]
         with mock.patch.object(self.m, "vram_active", return_value=True):
@@ -367,8 +382,8 @@ class S3HotPolicyTests(unittest.TestCase):
             self.assertTrue(ok); self.assertEqual(lay, "vram")
             self.assertEqual(root, self.m.vram_root())
             root, lay, ok = self.m.target_layer_root(8.0, hot, ramv)
-            self.assertTrue(ok); self.assertEqual(lay, "ram")
-            self.assertEqual(root, os.path.join(self.ramvol, self.m.HOT_DIR))
+            self.assertTrue(ok); self.assertEqual(lay, "vram")
+            self.assertEqual(root, self.m.vram_root())
         with mock.patch.object(self.m, "vram_active", return_value=False):
             root, lay, ok = self.m.target_layer_root(200.0, hot, ramv)
             self.assertTrue(ok); self.assertEqual(lay, "ram")
@@ -386,6 +401,104 @@ class S3HotPolicyTests(unittest.TestCase):
         self.assertEqual(open(unchanged, "rb").read(), b"build-v1")
         self.assertTrue(os.path.islink(changed))
         self.assertEqual(open(changed, "rb").read(), b"build-v1")
+
+
+class BuildHotfilesV2Tests(unittest.TestCase):
+    """V2：递归发现、增量会话大文件热判据、rename 覆盖重嵌入、显存锁/硬链接能力门控。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_bh2_", dir="/tmp")
+        self.home = os.path.join(self.root, "home")
+        self.vram = os.path.join(self.root, "vram")
+        self.state = os.path.join(self.root, "state.json")
+        self.proj = os.path.join(self.home, "AnyProj", "target", "debug")
+        self.build = os.path.join(self.proj, "incremental", "crate-abc", "s-sess")
+        os.makedirs(self.build)
+        os.makedirs(os.path.join(self.vram, ".placeholder"))
+        self.m = load()
+        self.ramvol = os.path.join(self.root, "hot_io")
+        os.makedirs(os.path.join(self.ramvol, self.m.HOT_DIR))
+        self.m.RAM_HOME = self.root
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_BUILD_HOT_STATE"] = self.state
+        with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "heartbeat": time.time()}, f)
+
+    def tearDown(self):
+        os.environ.pop("WB_VRAM_MNT", None)
+        os.environ.pop("WB_BUILD_HOT_STATE", None)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _sparse(self, rel, mib):
+        p = os.path.join(self.build, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.truncate(int(mib * 1048576))
+        return p
+
+    def test_v2_01_recursive_nested_session_files_embedded_to_vram(self):
+        """V2-01：incremental/<crate>/s-*/ 深层大文件（刚写入）不依赖顶层 listdir，直接进显存。"""
+        p = self._sparse("dep-graph.bin", 12)
+        rep = self.m.tick(home=self.home, ram_volumes=[(self.ramvol, 64.0)])
+        self.assertTrue(any(a[0] == p and a[1] == "embed" and a[2] == "ok" for a in rep["actions"]),
+                        rep["actions"])
+        self.assertTrue(os.path.islink(p))
+        self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
+        self.assertEqual(rep["layers"]["vram"]["files"], 1)
+
+    def test_v2_02_small_cold_single_write_stays_disk(self):
+        """V2-02：仅写一次的小文件（<热阈值）留物理盘，不建软链。"""
+        p = self._sparse("tiny.o", 0.01)
+        rep = self.m.tick(home=self.home, ram_volumes=[(self.ramvol, 64.0)])
+        self.assertFalse(os.path.islink(p))
+        self.assertEqual(rep["hot_files"], 0)
+
+    def test_v2_03_rename_over_symlink_reembeds(self):
+        """V2-03：编译工具 rename 覆盖软链（变回真实文件）→ 下一轮自动重新嵌入。"""
+        p = self._sparse("query-cache.bin", 10)
+        self.m.tick(home=self.home, ram_volumes=[(self.ramvol, 64.0)])
+        self.assertTrue(os.path.islink(p))
+        # 模拟 rename 覆盖：删除软链后写入真实文件
+        os.unlink(p)
+        with open(p, "wb") as f:
+            f.write(b"new-session-bytes")
+        rep = self.m.tick(home=self.home, ram_volumes=[(self.ramvol, 64.0)])
+        self.assertTrue(any(a[1] == "reembed" for a in rep["actions"]), rep["actions"])
+        self.assertTrue(os.path.islink(p))
+        self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
+
+    def test_v2_04_vram_requires_posix_ops(self):
+        """V2-04：显存不支持锁/硬链接时（nolocks 挂载），大文件自动回退内存盘而非显存。"""
+        p = self._sparse("dep-graph2.bin", 10)
+        with mock.patch.object(self.m, "vram_posix_ok", return_value=False):
+            root, lay, ok = self.m.target_layer_root(10.0, {"writes": 3, "last_write": time.time()},
+                                                     [(self.ramvol, 64.0)])
+        self.assertTrue(ok)
+        self.assertEqual(lay, "ram")
+        with mock.patch.object(self.m, "vram_posix_ok", return_value=True):
+            root, lay, ok = self.m.target_layer_root(10.0, {"writes": 3, "last_write": time.time()},
+                                                     [(self.ramvol, 64.0)])
+        self.assertEqual(lay, "vram")
+        self.assertTrue(os.path.isdir(os.path.dirname(p)))
+
+    def test_v2_05_ram_embedded_file_migrates_to_vram_zero_disk_write(self):
+        """V2-05：显存具备 POSIX 能力后，内存盘热文件在线迁往显存，软链内容不变。"""
+        p = self._sparse("session.bin", 6)
+        with mock.patch.object(self.m, "vram_active", return_value=False):
+            rep = self.m.tick(home=self.home, ram_volumes=[(self.ramvol, 64.0)])
+        self.assertTrue(any(a[1] == "embed" and a[2] == "ok" for a in rep["actions"]))
+        self.assertTrue(os.path.islink(p))
+        old_real = os.path.realpath(p)
+        self.assertTrue(old_real.startswith(os.path.realpath(self.ramvol)))
+        st = self.m.load_state(self.state)
+        rec = st["files"][p]
+        ok, why = self.m.migrate_to_vram(p, rec, dry_run=False)
+        self.assertTrue(ok, why)
+        self.assertEqual(rec["layer"], "vram")
+        self.assertEqual(open(p, "rb").read(16), b"\0" * 16)
+        self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
+        self.assertFalse(os.path.exists(old_real), "内存盘旧副本已释放")
 
 
 if __name__ == "__main__":

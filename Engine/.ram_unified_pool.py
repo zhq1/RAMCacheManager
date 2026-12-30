@@ -163,10 +163,25 @@ def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
         if cur <= 0:
             continue
         rec = (learned or {}).get(key) or {}
+        age = float(v.get("quiet_age_sec", quiet_age_sec))
+        if int(rec.get("samples") or 0) < MIN_SAMPLES:
+            # 样本不足兜底：策略切换/文件级差异化后卷可能长期极低利用，
+            # 不能因「学习未满」一直空占几百 MiB 真实内存并推高 swap。
+            if cur >= 128.0 and cur > 0 and used / cur < 0.25 and age >= quiet_age_sec:
+                target = min(cur, float(_round_up_step(max(MIN_VOLUME_MIB,
+                                                           used * 1.5 + 32.0), 64)))
+                if target < cur / SHRINK_TRIGGER_RATIO:
+                    out.append({
+                        "key": key, "short": short, "mount": v.get("mount") or "",
+                        "current_mib": round(cur, 1), "target_mib": round(target, 1),
+                        "used_mib": round(used, 2), "p90_mib": rec.get("p90"),
+                        "peak_mib": rec.get("peak"), "samples": rec.get("samples"),
+                        "reason": "低利用即时缩容（当前 %.1f/%.1f MiB，静默 %.0fs）" % (used, cur, age),
+                    })
+            continue
         target = target_size_mib(rec, cur, used_mib=used)
         if target >= cur / SHRINK_TRIGGER_RATIO:
             continue
-        age = float(v.get("quiet_age_sec", quiet_age_sec))
         if age < quiet_age_sec:
             continue
         out.append({

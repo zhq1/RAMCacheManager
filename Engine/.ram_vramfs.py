@@ -10,7 +10,7 @@
   - 显存易失：服务退出/休眠即丢，因此只适合缓存/临时数据，不做持久化。
 
 挂载建议（macOS，loopback 不走物理网卡；mount_nfs 需管理员权限）：
-  /sbin/mount_nfs -o vers=3,proto=tcp,mountport=30491,port=30490,nolocks,rsize=1048576,wsize=1048576 127.0.0.1:/ <挂载点>
+  /sbin/mount_nfs -o vers=3,proto=tcp,mountport=30491,port=30490,locallocks,rsize=1048576,wsize=1048576 127.0.0.1:/ <挂载点>
   默认不要加 noac：属性缓存打开后 stat 命中约 0.01ms；去掉 noac 后小文件创建写约 0.6ms（保留 noac 约 1.5ms）。
 
 安全边界：

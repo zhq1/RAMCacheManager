@@ -290,6 +290,21 @@ class CoordTests(unittest.TestCase):
         shared["ratio"] = shared["used_mib"] / 60.0
         self.assertLess(m.donor_capacity(shared), 15.0)
 
+    def test_c12_regime_drop_resets_stale_learning_window(self):
+        """C12：整目录缓存改为文件级差异化后，水位持续骤降→快速收敛历史窗口，避免空占内存。"""
+        m = self.m
+        v = self._vol("part:hot_io", os.path.join(self.tmp, "hot_io"), 256, 254)  # used 2
+        st = {"borrows": {}, "history": {}, "learned": {}}
+        st["history"]["part:hot_io"] = [1087.0] * 40
+        st["learned"]["part:hot_io"] = {"p90": 1087.0, "peak": 1089.0, "samples": 40}
+        m.record_samples([v], st, 1000.0)
+        self.assertEqual(st["regime_drop"]["part:hot_io"], 1)
+        m.record_samples([v], st, 1400.0)
+        self.assertEqual(st["regime_drop"]["part:hot_io"], 0)
+        rec = st["learned"]["part:hot_io"]
+        self.assertLessEqual(rec["p90"], 2.0)
+        self.assertEqual(rec["samples"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

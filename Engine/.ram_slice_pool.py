@@ -9,6 +9,7 @@
 """
 import argparse
 import json
+import math
 import os
 import shutil
 import time
@@ -175,6 +176,25 @@ def _target_mib(learned_rec):
     return float(int((base + STEP_MIB - 1) // STEP_MIB) * STEP_MIB)
 
 
+def _actual_need_mib(lv_members):
+    """按当前实际占用 + 合理增长余量给出容量上限，防止过期历史水位凭空造空 slice 空占内存。"""
+    used = sum(max(0.0, float(m.get("used_mib") or 0.0)) for m in (lv_members or []))
+    return float(max(32.0, int(math.ceil((used * 1.5 + 24.0) / 8.0) * 8)))
+
+
+def effective_target_mib(learned_rec, lv_members):
+    """历史目标上限与现实占用双约束：历史未收敛时也不放任空 slice 长期占内存。"""
+    want = _target_mib(learned_rec)
+    real = _actual_need_mib(lv_members)
+    if want > 0:
+        return min(want, real)
+    # 样本不足但已存在空置 slice（例如旧版整目录缓存迁移后的残留）：按现实占用回收
+    non_base = [m for m in (lv_members or []) if not m.get("is_base")]
+    if non_base:
+        return real
+    return 0.0
+
+
 def next_slice_index(idx, logical):
     n = 0
     for k in ((idx or {}).get("volumes") or {}):
@@ -307,7 +327,7 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
     actions = []
     view = logical_view(idx)
     for lv in view:
-        want = _target_mib(learned.get("part:" + lv))
+        want = effective_target_mib(learned.get("part:" + lv), view[lv]["slices"])
         if want <= 0:
             continue
         if now - float(last.get(lv, 0) or 0) < COOLDOWN_SEC:

@@ -195,7 +195,8 @@ class BuildRamTests(unittest.TestCase):
             f.write(b"1" * (40 << 20))
         return tgt, unit
 
-    def test_08_enforce_places_incremental_in_ram_not_vram(self):
+    def test_08_enforce_build_caches_use_file_level_not_whole_dir(self):
+        """08：构建/增量目录不再整目录搬进显存或内存盘，统一交给文件级差异化（磁盘保持真实目录）。"""
         m = self.m
         self._status()
         tgt, unit = self._mk_incremental_project()
@@ -204,50 +205,57 @@ class BuildRamTests(unittest.TestCase):
         os.environ["WB_VRAM_TIER_DISCOVER_TTL"] = "0"
         os.environ["WB_VRAM_TIER_BUILD_SPLIT_MIB"] = "1"
         os.environ["WB_VRAM_TIER_BUILD_UNIT_MAX_MIB"] = "30"
-        os.environ["WB_VRAM_TIER_RAM_BUILD_MAX_MIB"] = "20"
         stub_soc = {"candidates": 0, "placed": 0, "demand_mib": 0.0,
                     "actions": [], "errors": [], "skipped": []}
-        with mock.patch.object(m, "_ensure_build_ram_capacity", return_value=100.0), \
-                mock.patch.object(m, "_path_open_busy", return_value=False), \
+        with mock.patch.object(m, "_path_open_busy", return_value=False), \
                 mock.patch.object(m, "social_enforce", return_value=stub_soc), \
                 mock.patch.object(m, "shrink_idle_ram_volumes", return_value=[]):
             rep = m.enforce(dry_run=False)
-            # 父容器 target 因预算放不下留物理盘
-            self.assertFalse(os.path.islink(tgt))
-            # 增量编译单元进入内存盘而非显存（整目录改链）
-            inc = os.path.join(tgt, "debug", "incremental")
-            self.assertTrue(os.path.islink(inc))
-            real = os.path.realpath(inc)
-            self.assertTrue(real.startswith(os.path.realpath(self.ram)), real)
-            self.assertTrue(os.path.isfile(os.path.join(real, "wb-1", "dep-graph.bin")))
-            acts = [a[0] + ":" + a[1] for a in rep["actions"]]
-            self.assertTrue(any("disk->ram" in a for a in acts), acts)
-            self.assertFalse(any("disk->vram" in a for a in acts), acts)
-            # 再次轮询：含受管子目录的父容器标记 container_skip，不重复搬运
-            rep2 = m.enforce(dry_run=False)
-            reasons = " ".join(str(s.get("reason") or "") for s in rep2["skipped"])
-            self.assertIn("子目录", reasons)
-
-    def test_09_enforce_busy_incremental_stays_disk(self):
-        m = self.m
-        self._status()
-        tgt, unit = self._mk_incremental_project()
-        os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "0"
-        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
-        os.environ["WB_VRAM_TIER_DISCOVER_TTL"] = "0"
-        os.environ["WB_VRAM_TIER_BUILD_SPLIT_MIB"] = "1"
-        os.environ["WB_VRAM_TIER_BUILD_UNIT_MAX_MIB"] = "30"
-        os.environ["WB_VRAM_TIER_RAM_BUILD_MAX_MIB"] = "20"
-        stub_soc = {"candidates": 0, "placed": 0, "demand_mib": 0.0,
-                    "actions": [], "errors": [], "skipped": []}
-        with mock.patch.object(m, "_ensure_build_ram_capacity", return_value=100.0), \
-                mock.patch.object(m, "_path_open_busy", return_value=True), \
-                mock.patch.object(m, "social_enforce", return_value=stub_soc), \
-                mock.patch.object(m, "shrink_idle_ram_volumes", return_value=[]):
-            rep = m.enforce(dry_run=False)
+        # 目录层级：不建任何软链，数据留在物理盘（固定文件不占显存/内存盘）
+        self.assertFalse(os.path.islink(tgt))
+        self.assertFalse(os.path.islink(os.path.join(tgt, "debug", "incremental")))
         self.assertFalse(os.path.islink(unit))
-        reasons = " ".join(str(s.get("reason") or "") for s in rep["skipped"])
-        self.assertIn("句柄", reasons)
+        self.assertTrue(os.path.isfile(os.path.join(unit, "dep-graph.bin")))
+        acts = [a[0] + ":" + a[1] for a in rep["actions"]]
+        self.assertFalse(any("disk->ram" in a or "disk->vram" in a for a in acts), acts)
+        fl = [e for e in rep["entries"].values() if e.get("status") == "file_level"]
+        self.assertTrue(fl, rep["entries"].keys())
+        self.assertTrue(any(os.path.abspath(e.get("path", "")) in (os.path.abspath(tgt),
+                                                                  os.path.abspath(unit))
+                            for e in fl))
+
+    def test_09_legacy_incremental_managed_copy_released_zero_write(self):
+        """09：旧版已整目录搬进内存盘的增量缓存→释放易失副本并重建空物理目录（0 回写）。"""
+        m = self.m
+        tgt, unit = self._mk_incremental_project()
+        # 模拟旧版：真实目录被搬到 ram/_vramfb/auto_x，原路径为软链
+        mangled = os.path.join(self.ram, "_vramfb", "auto_x")
+        os.makedirs(os.path.dirname(mangled), exist_ok=True)
+        shutil.move(unit, mangled)
+        os.symlink(mangled, unit)
+        self.assertTrue(os.path.islink(unit))
+        with mock.patch.object(m, "_managed_root", return_value="ram"):
+            ok = m._release_managed_copy(unit, "auto_x", "ram")
+        self.assertTrue(ok)
+        self.assertFalse(os.path.islink(unit))
+        self.assertTrue(os.path.isdir(unit))
+        self.assertEqual(os.listdir(unit), [])
+        self.assertFalse(os.path.exists(mangled))
+
+    def test_10_vram_posix_capability_probe(self):
+        """10：显存卷锁/硬链接能力探测（本地测试目录可用；目录不存在时返回 False）。"""
+        m = self.m
+        self.assertTrue(m._vram_posix_ok(time.time(), refresh=True))
+        os.environ["WB_VRAM_MNT"] = os.path.join(self.root, "no_such_vram")
+        self.assertFalse(m._vram_posix_ok(time.time(), refresh=True))
+        os.environ["WB_VRAM_MNT"] = self.vram
+
+    def test_11_vram_lock_capable_allows_build_local_fs_marker(self):
+        """11：显存支持锁/硬链接时，_needs_local_fs 不再强制排除显存（由文件级差异化决定）。"""
+        m = self.m
+        os.environ["WB_VRAM_MNT"] = self.vram
+        self.assertTrue(m._vram_posix_ok(time.time(), refresh=True))
+        self.assertTrue(m._needs_local_fs("/x/target/debug/incremental/wb-1"))
 
 
 if __name__ == "__main__":

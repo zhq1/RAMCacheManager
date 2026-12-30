@@ -3,22 +3,27 @@
 
 规则（不绑定项目名/软件名/账户，按结构发现 + 内容签名）：
   1. 固定文件、源码、配置、PERSIST/READONLY 文件一律留物理盘；
-  2. 文件差异化：仅「写入频繁（内容已变更）」的可重建编译产物复制到易失层，
-     未变更文件始终直接从物理盘读；原物理文件 rename 为 `.wb_baseline`
-     保留基线（0 写盘），原路径改为指向易失层的软链；
-  3. 分层：读写要求大且体积小（≤32MiB）→ 内存盘优先；其余（含大体积低频）
-     → 显存盘优先；任一层不可用时自动回退另一层，两层均不可用则不嵌入；
-  4. 频繁编译期间差异持续留易失层，不写物理盘；
+  2. 文件差异化：仅「写入频繁（内容已变更）或刚被大量写入」的可重建编译产物
+     复制到易失层，未变更文件始终直接从物理盘读；原物理文件 rename 为
+     `.wb_baseline` 保留基线（0 写盘），原路径改为指向易失层的软链；
+  3. 分层：编译产物（含增量会话/构建单元）一律优先显存盘（固定文件留硬盘、
+     热点进显存）；显存不可用或余量不足时才回退内存盘；两层均不可用则不嵌入；
+  4. 频繁编译期间差异持续留易失层，不写物理盘；编译工具若用 rename 覆盖软链
+     （变成真实文件），下一轮自动重新嵌入（reembed），不丢写入热点；
   5. 连续 IDLE_FLUSH_SEC 无写入或关机 --flush 时，仅把与物理基线内容不同的
      文件写回硬盘供下次编译使用；内容相同的只清理易失副本（0 写盘）；
   6. 易失层丢失/软链悬空时自愈回退物理基线（rename，0 写盘）；
-  7. 分层总限额与单轮限额防止批量占锁引发 NFS 慢 RPC 转圈。
+  7. 分层总限额（显存按剩余配额收口）与单轮限额防止批量占锁引发 NFS 慢 RPC 转圈；
+  8. 显存卷需要支持本地文件锁（locallocks）与硬链接（NFSv3 LINK）才能承载
+     编译缓存，否则自动回退内存盘/物理盘，不破坏编译。
 
 用法：
   .ram_build_hotfiles.py --tick [--home PATH] [--vram-root PATH]
+  .ram_build_hotfiles.py --flush
   .ram_build_hotfiles.py --status
 """
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -31,15 +36,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 
-# 阈值：写入 3 次以上且 10 分钟内活跃视为热文件；30 分钟无写入才回写差异
-HOT_WRITE_COUNT = int(os.environ.get("WB_BUILD_HOT_WRITES", "3"))
-HOT_WINDOW_SEC = float(os.environ.get("WB_BUILD_HOT_WINDOW", "600"))
+# 阈值：写入 2 次以上且 15 分钟内活跃视为热文件；大文件刚被写入（增量会话 dep-graph 等）
+# 单次观测即可视为热；30 分钟无写入才回写差异
+HOT_WRITE_COUNT = int(os.environ.get("WB_BUILD_HOT_WRITES", "2"))
+HOT_WINDOW_SEC = float(os.environ.get("WB_BUILD_HOT_WINDOW", "900"))
+HOT_RECENT_SEC = float(os.environ.get("WB_BUILD_HOT_RECENT", "180"))
+HOT_RECENT_MIN_MIB = float(os.environ.get("WB_BUILD_HOT_RECENT_MIN_MIB", "4"))
 IDLE_FLUSH_SEC = float(os.environ.get("WB_BUILD_IDLE_FLUSH", "1800"))
+ACTIVE_WINDOW_SEC = 120.0
 # 显存限额与单轮限额（防 NFS 全局锁长时占用）
-MAX_HOT_FILES = 200
-MAX_HOT_MIB = 256.0
-TICK_MAX_FILES = 60
-TICK_MAX_MIB = 32.0
+MAX_HOT_FILES = int(os.environ.get("WB_BUILD_HOT_MAX_FILES", "2000"))
+MAX_HOT_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_MIB", "768"))
+MAX_FILE_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_FILE_MIB", "128"))
+TICK_MAX_FILES = int(os.environ.get("WB_BUILD_HOT_TICK_FILES", "200"))
+TICK_MAX_MIB = float(os.environ.get("WB_BUILD_HOT_TICK_MIB", "128"))
 BASENAME_SUFFIX = ".wb_baseline"
 HOT_DIR = "_build_hot"
 HOT_VOL_NAME = "hot_io"         # 专用高频写内存卷；无此卷时选净余最大的内存卷
@@ -49,7 +59,7 @@ LARGE_COLD_MIN_MIB = 128.0      # 「读写小且体积大」下限：大体积�
 # 通用构建输出目录名与项目根名（不含任何用户名/程序名）
 PROJ_ROOTS = ("WorkBuddy", "Projects", "Developer", "code", "src", "workspace")
 BUILD_DIR_NAMES = ("target", "build", "dist", "deriveddata", "DerivedData",
-                   ".next", ".turbo", "out", "incremental", "deps")
+                   ".next", ".turbo", "out", "incremental", "deps", "__pycache__")
 SKIP_NAMES = frozenset((".git", ".Trash", ".TemporaryItems", ".fseventsd",
                         "node_modules", "Library", "Applications", "Desktop",
                         "Documents", "Downloads", "Movies", "Music", "Pictures"))
@@ -65,6 +75,10 @@ PROTECTED_SUFFIXES = (".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".s
                       ".sqlite", ".db", ".keychain", ".pem", ".p12", ".env")
 PROTECTED_PARTS = ("/.git/", "/node_modules/", "/src/", "/source/", "/config/")
 
+_IMPORTANCE_CACHE = {"ts": 0.0, "mod": None}
+_TIER_CACHE = {}
+_VRAM_POSIX = {"ts": 0.0, "ok": False, "mnt": ""}
+
 
 def _load_mod(name, filename):
     p = os.path.join(HERE, filename)
@@ -75,26 +89,76 @@ def _load_mod(name, filename):
 
 
 def _importance():
+    mod = _IMPORTANCE_CACHE.get("mod")
+    if mod is not None:
+        return mod
     try:
-        return _load_mod("wb_build_hot_importance", ".ram_importance.py")
+        mod = _load_mod("wb_build_hot_importance", ".ram_importance.py")
+        _IMPORTANCE_CACHE["mod"] = mod
+        _IMPORTANCE_CACHE["ts"] = time.time()
+        return mod
     except Exception:
         return None
 
 
+def vram_mnt():
+    return os.environ.get("WB_VRAM_MNT", "/Volumes/RAMCacheVRAM")
+
+
 def vram_root():
-    return os.path.join(os.environ.get("WB_VRAM_MNT", "/Volumes/RAMCacheVRAM"), HOT_DIR)
+    return os.path.join(vram_mnt(), HOT_DIR)
+
+
+def vram_posix_ok(now=None, refresh=False):
+    """显存卷是否支持编译缓存所需的文件锁与硬链接（需 locallocks 挂载 + LINK 支持）。
+
+    服务端与客户端同机，locallocks 语义等价；result 缓存 120s，挂载变化自动重探。
+    """
+    now = time.time() if now is None else now
+    mnt = vram_mnt()
+    c = _VRAM_POSIX
+    if not refresh and c.get("mnt") == mnt and now - float(c.get("ts") or 0.0) < 120.0:
+        return bool(c.get("ok"))
+    ok = False
+    probe = os.path.join(mnt, ".wb_hot_posix_%d" % os.getpid())
+    try:
+        if os.path.isdir(mnt):
+            os.makedirs(probe, exist_ok=True)
+            lp = os.path.join(probe, "lock")
+            with open(lp, "w") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            src = os.path.join(probe, "a")
+            with open(src, "w") as f:
+                f.write("x")
+            os.link(src, os.path.join(probe, "b"))
+            ok = True
+    except Exception:
+        ok = False
+    finally:
+        try:
+            shutil.rmtree(probe, ignore_errors=True)
+        except Exception:
+            pass
+    c.update({"ts": now, "ok": ok, "mnt": mnt})
+    return ok
 
 
 def hot_root(ram_volumes=None):
-    """高频写小文件目标层：优先专用 hot_io 卷，其次净余最大的内存卷；无内存卷才回退显存。
+    """内存盘热层根（专用 hot_io 优先，其次净余最大的内存卷；无内存卷才用显存）。
 
-    返回 (root, layer)，layer 为 'ram' 或 'vram'。内存盘优先避开 NFS 全局锁争用，
-    同时保证断电/重启后由物理基线 rename 恢复，重要差异由 --flush 回写。
+    构建文件分层由 target_layer_root 决定：优先显存（现支持 locallocks + NFSv3 LINK），
+    显存不可用/余量不足才回退本函数返回的内存盘热层。
     """
     if ram_volumes is None:
         try:
-            tier = _load_mod("wb_build_hot_tier", ".ram_vram_tier.py")
-            ram_volumes = tier._ram_volumes()
+            tp = os.path.join(HERE, ".ram_vram_tier.py")
+            mt = os.path.getmtime(tp)
+            tc = _TIER_CACHE.get("mod")
+            if tc is None or tc[0] != mt:
+                tc = (mt, _load_mod("wb_build_hot_tier", ".ram_vram_tier.py"))
+                _TIER_CACHE["mod"] = tc
+            ram_volumes = tc[1]._ram_volumes()
         except Exception:
             ram_volumes = []
     preferred = None
@@ -112,9 +176,11 @@ def hot_root(ram_volumes=None):
 
 
 def layer_for(size_mib, rec=None):
-    """文件差异化分层：读写大且体积小→内存盘；其余（含大体积低频）→显存优先。"""
-    if size_mib <= SMALL_HOT_MAX_MIB and rec is not None and is_hot(rec):
-        return "ram"
+    """文件差异化分层：编译产物优先显存（固定文件留硬盘，热点进显存）。
+
+    显存不可用/余量不足时由 target_layer_root 回退内存盘；
+    内存盘优先留给「浏览器缓存等小体积高频写」的非构建资源（由 tier 放置层处理）。
+    """
     return "vram"
 
 
@@ -122,12 +188,19 @@ def target_layer_root(size_mib, rec=None, ram_volumes=None):
     """按体积×写强度选目标层并返回 (root, layer, available)；优先显存，小体积高频写优先内存盘。
 
     任一层不可用时回退另一层；两层均不可用则不嵌入，原物理文件保持可直接读写。
+    显存层需通过文件锁/硬链接探测（locallocks + NFSv3 LINK），避免破坏编译。
     """
     want = layer_for(size_mib, rec)
     rr, rl = hot_root(ram_volumes)
     ram_root = rr if rl == "ram" else None
     vr = vram_root()
-    vram_ok = vram_active(vr)
+    vram_ok = False
+    if vram_active(vr):
+        p = os.path.dirname(vr)
+        if _is_vram_root(vr) and p == vram_mnt().rstrip(os.sep):
+            vram_ok = vram_posix_ok()
+        else:
+            vram_ok = True  # 测试夹具/自定义 vram 根：本地文件系统直接可用
     ram_ready = bool(ram_root and os.path.isdir(os.path.dirname(ram_root)))
     if want == "vram":
         if vram_ok:
@@ -145,7 +218,7 @@ def target_layer_root(size_mib, rec=None, ram_volumes=None):
 def _is_vram_root(root):
     """判断显式 vroot 是否位于显存挂载点下（兼容测试夹具自定义子目录）。"""
     vr = vram_root()
-    mnt = os.environ.get("WB_VRAM_MNT", "/Volumes/RAMCacheVRAM").rstrip(os.sep)
+    mnt = vram_mnt().rstrip(os.sep)
     return (root == vr or root.startswith(vr + os.sep)
             or root == mnt or root.startswith(mnt + os.sep))
 
@@ -170,6 +243,18 @@ def hot_limits(root, layer=None):
             max_mib = min(max_mib, max(0.0, avail * 0.6))
         except OSError:
             pass
+    else:
+        # 显存层：按当前配额余量收口，给社交缓存/预留在显存卷留出空间
+        try:
+            with open(os.path.join(RAM_HOME, "vramfs_status.json"), encoding="utf-8") as f:
+                d = json.load(f)
+            quota = float(d.get("quota_mib") or 0.0)
+            used = float(d.get("used_mib") or 0.0)
+            if quota > 0:
+                room = max(0.0, quota * 0.92 - used - 48.0)
+                max_mib = min(max_mib, room)
+        except (OSError, ValueError, TypeError):
+            pass
     return MAX_HOT_FILES, max_mib
 
 
@@ -185,7 +270,8 @@ def vram_active(vroot=None):
     vroot = vroot or vram_root()
     stp = os.path.join(RAM_HOME, "vramfs_status.json")
     try:
-        d = json.load(open(stp, encoding="utf-8"))
+        with open(stp, encoding="utf-8") as f:
+            d = json.load(f)
         hb = float(d.get("heartbeat") or 0)
         if not d.get("daemon") or not d.get("enabled") or not d.get("mounted"):
             return False
@@ -196,10 +282,61 @@ def vram_active(vroot=None):
     return os.path.isdir(os.path.dirname(vroot))
 
 
+def migrate_to_vram(path, rec, used_vram=0.0, count_vram=0, dry_run=False):
+    """把已从内存盘嵌入的热文件迁到显存层（RAM→VRAM 内存拷贝，0 物理盘写）。
+
+    仅当显存具备锁/硬链接能力且未超限；通过临时软链原子替换原软链，
+    失败时原软链与内存副本保持可用。
+    """
+    if not isinstance(rec, dict) or rec.get("layer") != "ram":
+        return False, "not_ram"
+    src = rec.get("vram") or ""
+    if not os.path.isfile(src):
+        return False, "source_missing"
+    vr = vram_root()
+    root, lay, ok = target_layer_root(0.0, rec)
+    if not ok or lay != "vram":
+        return False, "vram_unavailable"
+    dst = vram_path_for(path, vr)
+    lim_files, lim_mib = hot_limits(vr, "vram")
+    size_mib = float(rec.get("size") or 0) / 1048576.0
+    if count_vram >= lim_files or used_vram + size_mib > lim_mib:
+        return False, "vram_limit"
+    if dry_run:
+        return True, "dry_run"
+    tmp = path + ".wb_relink_%d" % os.getpid()
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(dst, tmp)
+        os.replace(tmp, path)
+        rec["vram"] = dst
+        rec["layer"] = "vram"
+        try:
+            os.unlink(src)
+        except OSError:
+            pass
+        return True, "ram->vram"
+    except Exception as e:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        return False, repr(e)
+
+
 def load_state(path=None):
     try:
-        d = json.load(open(path or state_path(), encoding="utf-8"))
-        return d if isinstance(d, dict) else {"files": {}}
+        with open(path or state_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return {"files": {}}
+        if not isinstance(d.get("files"), dict):
+            d["files"] = {}
+        return d
     except (OSError, ValueError):
         return {"files": {}}
 
@@ -217,10 +354,24 @@ def save_state(d, path=None):
         return False
 
 
+_DISCOVER_CACHE = {}
+
+
 def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
-    """通用发现构建输出目录：扫描 home 下任意项目根，按 BUILD_DIR_NAMES 结构识别，0 硬编码项目名。"""
+    """通用发现构建输出目录：扫描 home 下任意项目根，按 BUILD_DIR_NAMES 结构识别，0 硬编码项目名。
+
+    目录发现结果按 (home, extra_roots) 缓存 45s（可调 WB_BUILD_HOT_DISCOVER_TTL），
+    避免每 15s 全量遍历 home 造成持续 CPU 占用。
+    """
     home = os.path.abspath(home or HOME)
-    roots = [home] + [os.path.abspath(r) for r in (extra_roots or [])]
+    extra = tuple(os.path.abspath(r) for r in (extra_roots or []) if os.path.isdir(r))
+    ttl = float(os.environ.get("WB_BUILD_HOT_DISCOVER_TTL", "45"))
+    ckey = (home, extra, max_depth, max_dirs)
+    now = time.time()
+    hit = _DISCOVER_CACHE.get(ckey)
+    if hit and ttl > 0 and now - hit[0] < ttl:
+        return list(hit[1])
+    roots = [home] + list(extra)
     out = []
     seen = set()
     for root in roots:
@@ -233,6 +384,7 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
                 dns[:] = []
                 continue
             dns[:] = [d for d in dns if d not in SKIP_NAMES
+                      and not os.path.islink(os.path.join(dp, d))
                       and (not d.startswith(".") or d in BUILD_DIR_NAMES)
                       and not d.endswith(BASENAME_SUFFIX)
                       and not d.endswith(".wb_direct_bak")
@@ -241,7 +393,10 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
             if base in BUILD_DIR_NAMES and dp not in seen:
                 seen.add(dp)
                 out.append(dp)
-    return sorted(out)
+    out = sorted(out)
+    if ttl > 0:
+        _DISCOVER_CACHE[ckey] = (now, list(out))
+    return out
 
 
 def is_build_artifact(path, imp=None):
@@ -253,20 +408,14 @@ def is_build_artifact(path, imp=None):
         return False
     if low.endswith(PROTECTED_SUFFIXES):
         return False
-    if not (low.endswith(ARTIFACT_SUFFIXES) or any(part in low for part in ARTIFACT_PARTS)):
+    suffix_ok = low.endswith(ARTIFACT_SUFFIXES)
+    if not (suffix_ok or any(part in low for part in ARTIFACT_PARTS)):
         return False
     if os.path.islink(path):
         return False
-    if imp is not None:
-        try:
-            kind = imp.sniff(path)
-            _score, tier, _why = imp.score_file(os.path.basename(path), kind, path)
-            # 扩展名白名单已证明是可重建产物：只拒绝 PERSIST 内容（数据库/凭据/状态），
-            # 不拒绝 READONLY（.d/.rmeta/.tsbuildinfo 等可能是文本内容）。
-            if tier == "PERSIST" or kind in ("sqlite", "mmkv", "plist"):
-                return False
-        except OSError:
-            return False
+    # 不再逐个打开文件嗅探内容：构建目录内后缀白名单/构建路径特征已足够判定为可重建产物，
+    # 源码/配置/数据库/凭据/备份文件已由上面的路径与后缀规则一票否决；
+    # 数千文件逐个 open 在安全扫描/沙箱下耗时可达数秒，会拖慢 15s 周期调度。
     return True
 
 
@@ -331,11 +480,18 @@ def record_writes(state, path, now=None, st=None, added_bytes=0):
 
 
 def is_hot(rec, now=None):
+    """热文件判定：观测到多次改写，或大文件刚被写入（如增量编译会话的核心缓存）。"""
     now = time.time() if now is None else now
     if not isinstance(rec, dict):
         return False
-    return (int(rec.get("writes") or 0) >= HOT_WRITE_COUNT
-            and now - float(rec.get("last_write") or 0) <= HOT_WINDOW_SEC)
+    writes = int(rec.get("writes") or 0)
+    age = now - float(rec.get("last_write") or 0)
+    if writes >= HOT_WRITE_COUNT and age <= HOT_WINDOW_SEC:
+        return True
+    if (float(rec.get("size") or 0) >= HOT_RECENT_MIN_MIB * 1048576.0
+            and age <= HOT_RECENT_SEC):
+        return True
+    return False
 
 
 def is_idle(rec, now=None, idle_sec=IDLE_FLUSH_SEC):
@@ -388,8 +544,10 @@ def embed(path, rec, vroot=None, dry_run=False, layer=None):
         return False, repr(e)
     rec["vram"] = target
     rec["baseline"] = baseline
+    rec["root"] = vroot
     if layer:
         rec["layer"] = layer
+    rec["embedded_at"] = time.time()
     return True, "ok"
 
 
@@ -403,7 +561,8 @@ def flush(path, rec, dry_run=False):
         if dry_run:
             return True, "same_dry_run"
         try:
-            os.unlink(path) if os.path.islink(path) else None
+            if os.path.islink(path):
+                os.unlink(path)
             os.rename(baseline, path)
             os.unlink(target)
         except OSError as e:
@@ -415,7 +574,8 @@ def flush(path, rec, dry_run=False):
     try:
         shutil.copy2(target, tmp)
         os.replace(tmp, baseline)
-        os.unlink(path) if os.path.islink(path) else None
+        if os.path.islink(path):
+            os.unlink(path)
         os.rename(baseline, path)
         os.unlink(target)
     except OSError as e:
@@ -435,7 +595,8 @@ def restore_on_missing(path, rec):
         return True, "already_physical"
     if not os.path.isfile(baseline):
         try:
-            os.unlink(path)
+            if os.path.islink(path):
+                os.unlink(path)
         except OSError:
             pass
         return False, "no_baseline"
@@ -448,10 +609,89 @@ def restore_on_missing(path, rec):
         return False, repr(e)
 
 
+# ---------- 递归发现候选产物 ----------
+
+def _dedupe_roots(roots):
+    """去掉被其它根包含的子根（如 target 与 target/debug/incremental 同时发现），避免重复扫描。"""
+    out = []
+    for r in sorted(set(os.path.abspath(x) for x in (roots or []) if x), key=len):
+        if any(r == p or r.startswith(p + os.sep) for p in out):
+            continue
+        out.append(r)
+    return out
+
+
+def _skip_dir_name(name):
+    return (name in SKIP_NAMES or name.startswith(".")
+            or name.endswith(BASENAME_SUFFIX) or name.endswith(".wb_direct_bak")
+            or name.endswith(".wb_tier_bak") or name.endswith(".wb_tier_restore"))
+
+
+def iter_build_artifacts(roots, max_files=4000, imp=None, seen_out=None):
+    """递归枚举构建目录内的可重建产物（跳过软链目录/受管层/备份目录），产出 (path, stat)。"""
+    count = 0
+    for root in roots:
+        if count >= max_files:
+            break
+        if not root or not os.path.isdir(root) or os.path.islink(root):
+            continue
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            if count >= max_files:
+                break
+            keep = []
+            for d in dns:
+                s = os.path.join(dp, d)
+                if _skip_dir_name(d) or os.path.islink(s):
+                    continue
+                keep.append(d)
+            dns[:] = keep
+            for fn in fns:
+                if count >= max_files:
+                    break
+                if fn.endswith(BASENAME_SUFFIX) or ".wb_" in fn:
+                    continue
+                p = os.path.join(dp, fn)
+                if os.path.islink(p):
+                    continue
+                if not is_build_artifact(p, imp=imp):
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                count += 1
+                if seen_out is not None:
+                    seen_out.add(p)
+                yield p, st
+
+
+def _refresh_embedded(rec, target, now):
+    """已嵌入文件内容是否被改写（直接更新记录，不产生旁路 key）。
+
+    内容变化发生在活跃窗口内（上次写入 ≤2 分钟）→ 刷新活跃时间，持续编译不回写；
+    已空闲很久后才发现变化 → 保留原空闲计时，让本轮按差异回写落盘。
+    """
+    try:
+        st = os.stat(target)
+    except OSError:
+        return False
+    sig = list(_sig(st))
+    prev = rec.get("sig") or [rec.get("size", 0), rec.get("mtime_ns", 0)]
+    if sig != list(prev):
+        last = float(rec.get("last_write") or 0)
+        rec["writes"] = int(rec.get("writes") or 0) + 1
+        if now - last <= ACTIVE_WINDOW_SEC:
+            rec["last_write"] = now
+        rec["size"], rec["mtime_ns"], rec["sig"] = sig[0], sig[1], sig
+        return True
+    return False
+
+
 def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state_file=None,
-         imp=None, max_scan_files=2000, ram_volumes=None):
+         imp=None, max_scan_files=4000, ram_volumes=None):
     """一轮文件级差异化调度。返回摘要 dict。绝不抛出。"""
     now = time.time() if now is None else now
+    explicit_vroot = vroot is not None
     if vroot is None:
         vroot, layer = hot_root(ram_volumes)
     else:
@@ -461,13 +701,14 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     files = state["files"]
     imp = imp if imp is not None else _importance()
     active = hot_active(vroot, layer)
-    max_files, max_mib = hot_limits(vroot, layer)
     actions = []
     errors = []
     tick_files = 0
     tick_mib = 0.0
+    used = {"ram": 0.0, "vram": 0.0}
+    count = {"ram": 0, "vram": 0}
 
-    # 1) 已嵌入文件的自愈与差异回写
+    # 1) 已嵌入文件的自愈、重嵌入与差异回写
     for path, rec in list(files.items()):
         if not isinstance(rec, dict):
             files.pop(path, None)
@@ -475,83 +716,111 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         if not rec.get("vram"):
             continue  # 尚未嵌入：仅累计写入热度，不能清除记录
         target = rec["vram"]
-        if os.path.islink(path) and not os.path.exists(path):
-            ok, why = restore_on_missing(path, rec)
-            (actions if ok else errors).append((path, "restore", why))
+        lay = rec.get("layer") or ("vram" if _is_vram_root(target) else "ram")
+        if os.path.islink(path):
+            if not os.path.exists(path):
+                # 易失副本丢失/悬空：物理基线 rename 回原路径（0 写盘）
+                ok, why = restore_on_missing(path, rec)
+                (actions if ok else errors).append((path, "restore", why))
+                files.pop(path, None)
+                continue
+            if lay in used:
+                used[lay] += float(rec.get("size") or 0) / 1048576.0
+                count[lay] += 1
+            # 文件正在被编译写入：刷新活跃时间，活跃期间绝不回写
+            _refresh_embedded(rec, target, now)
+            # 显存已具备本地锁/硬链接能力时，把旧版落在内存盘的副本迁往显存，释放真实内存
+            if lay == "ram" and used["vram"] <= MAX_HOT_MIB and count["vram"] <= MAX_HOT_FILES:
+                ok_m, why_m = migrate_to_vram(path, rec, used["vram"], count["vram"], dry_run=dry_run)
+                if ok_m and not dry_run:
+                    used["ram"] = max(0.0, used["ram"] - float(rec.get("size") or 0) / 1048576.0)
+                    count["ram"] = max(0, count["ram"] - 1)
+                    used["vram"] += float(rec.get("size") or 0) / 1048576.0
+                    count["vram"] += 1
+                    actions.append((path, "migrate", why_m))
+                    continue
+            if not is_idle(rec, now):
+                continue
+            if dry_run:
+                actions.append((path, "flush", "dry_run"))
+                continue
+            ok, why = flush(path, rec, dry_run=False)
+            (actions if ok else errors).append((path, "flush", why))
             files.pop(path, None)
+            if lay in used:
+                used[lay] = max(0.0, used[lay] - float(rec.get("size") or 0) / 1048576.0)
+                count[lay] = max(0, count[lay] - 1)
             continue
-        if not os.path.islink(path):
-            files.pop(path, None)
-            continue
-        # 文件正在被编译写入：刷新活跃时间，活跃期间绝不回写
-        if record_writes(state, target, now=now):
-            continue
-        if not is_idle(rec, now):
-            continue
-        if dry_run:
-            actions.append((path, "flush", "dry_run"))
-            continue
-        ok, why = flush(path, rec, dry_run=False)
-        (actions if ok else errors).append((path, "flush", why))
+        # 路径不再是软链：编译工具以 rename 覆盖了软链（变成真实物理文件）
+        if os.path.isfile(path) and os.path.isfile(rec.get("baseline") or (path + BASENAME_SUFFIX)):
+            root = rec.get("root") or (vroot if explicit_vroot else None)
+            if root and hot_active(root, lay):
+                ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
+                (actions if ok else errors).append((path, "reembed", why))
+                if ok and not dry_run:
+                    try:
+                        st = os.stat(path)
+                        rec["size"], rec["mtime_ns"], rec["sig"] = st.st_size, st.st_mtime_ns, list(_sig(st))
+                    except OSError:
+                        pass
+                if ok:
+                    if lay in used:
+                        used[lay] += float(rec.get("size") or 0) / 1048576.0
+                        count[lay] += 1
+                    continue
+        # 无法重嵌入：以物理文件为准，结束追踪
         files.pop(path, None)
 
-    # 2) 文件差异化：仅「变更过」的热产物进易失层，未变更文件始终从物理盘读；
-    #    小体积高频写→内存盘，其余（大体积/低频）→显存优先。
-    used = {"ram": 0.0, "vram": 0.0}
-    count = {"ram": 0, "vram": 0}
-    for path, rec in files.items():
-        if not isinstance(rec, dict) or not rec.get("vram"):
-            continue
-        lay = rec.get("layer") or ("vram" if _is_vram_root(rec["vram"]) else "ram")
-        if lay in used:
-            used[lay] += float(rec.get("size") or 0) / 1048576.0
-            count[lay] += 1
+    # 2) 文件差异化：仅「变更过/刚写入」的热产物进易失层，未变更文件始终从物理盘读；
+    #    小体积高频写→内存盘，其余（大体积/增量会话）→显存优先。
     scanned = 0
-    for bdir in discover_build_dirs(home=home, extra_roots=extra_roots):
-        if scanned >= max_scan_files:
-            break
-        if not os.path.isdir(bdir):
-            continue
-        try:
-            names = os.listdir(bdir)
-        except OSError:
-            continue
-        for name in names:
-            p = os.path.join(bdir, name)
-            if not os.path.isfile(p) or os.path.islink(p):
-                continue
+    seen = set()
+    try:
+        roots = _dedupe_roots(discover_build_dirs(home=home, extra_roots=extra_roots))
+        for path, st in iter_build_artifacts(roots, max_files=max_scan_files, imp=imp, seen_out=seen):
             scanned += 1
-            if scanned > max_scan_files:
-                break
-            if not is_build_artifact(p, imp=imp):
+            rec0 = files.get(path)
+            if isinstance(rec0, dict) and rec0.get("vram"):
                 continue
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            changed = record_writes(state, p, now=now, st=st)
-            rec = files.get(p)
+            record_writes(state, path, now=now, st=st)
+            rec = files.get(path)
             if not is_hot(rec, now):
                 continue
             size_mib = st.st_size / 1048576.0
-            if vroot is not None:
-                root, layer, available = vroot, layer, active
-            else:
-                root, layer, available = target_layer_root(size_mib, rec, ram_volumes)
-            if not available or layer == "none":
+            if size_mib <= 0 or size_mib > MAX_FILE_MIB:
                 continue
-            lay_files, lay_mib = hot_limits(root, layer)
-            if count[layer] >= lay_files or used[layer] + size_mib > lay_mib:
+            if explicit_vroot:
+                root, lay, available = vroot, layer, active
+            else:
+                root, lay, available = target_layer_root(size_mib, rec, ram_volumes)
+            if not available or lay == "none" or not root:
+                continue
+            lay_files, lay_mib = hot_limits(root, lay)
+            if count[lay] >= lay_files or used[lay] + size_mib > lay_mib:
                 continue
             if tick_files >= TICK_MAX_FILES or tick_mib + size_mib > TICK_MAX_MIB:
                 continue
-            ok, why = embed(p, rec, vroot=root, dry_run=dry_run, layer=layer)
-            (actions if ok else errors).append((p, "embed", why))
+            ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
+            (actions if ok else errors).append((path, "embed", why))
             if ok and not dry_run:
-                count[layer] += 1
-                used[layer] += size_mib
+                count[lay] += 1
+                used[lay] += size_mib
                 tick_files += 1
                 tick_mib += size_mib
+    except Exception as e:
+        errors.append(("scan", repr(e)))
+
+    # 3) 清理陈旧记录（未嵌入且 24h 未再被扫到 / 文件已不存在），避免状态无限膨胀
+    stale_cut = now - 86400.0
+    for path in list(files.keys()):
+        rec = files.get(path)
+        if not isinstance(rec, dict):
+            files.pop(path, None)
+            continue
+        if rec.get("vram"):
+            continue
+        if path not in seen or float(rec.get("last_write") or 0) < stale_cut:
+            files.pop(path, None)
 
     hot_count = count["ram"] + count["vram"]
     hot_used = used["ram"] + used["vram"]
@@ -560,7 +829,8 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     return {"ts": now, "active": active, "layer": layer,
             "layers": {"ram": {"files": count["ram"], "mib": round(used["ram"], 2)},
                        "vram": {"files": count["vram"], "mib": round(used["vram"], 2)}},
-            "hot_files": hot_count, "hot_mib": round(hot_used, 2), "actions": actions,
+            "hot_files": hot_count, "hot_mib": round(hot_used, 2),
+            "scanned": scanned, "actions": actions,
             "errors": errors, "state": st_path}
 
 

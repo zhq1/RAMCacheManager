@@ -45,6 +45,8 @@ pub struct Node {
     pub chunks: Vec<Option<u64>>,
     pub size: u64,
     pub target: Vec<u8>,
+    /// 非目录节点的硬链接计数；目录仍由 children 动态计算
+    pub nlink: u32,
 }
 
 impl Node {
@@ -110,6 +112,7 @@ impl Vfs {
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
+            nlink: 1,
         };
         let mut nodes = HashMap::new();
         nodes.insert(1, root);
@@ -137,7 +140,7 @@ impl VfsInner {
                 .filter(|&&c| self.nodes.get(&c).map(|x| x.kind == Kind::Dir).unwrap_or(false))
                 .count() as u32
         } else {
-            1
+            n.nlink.max(1)
         };
         let (size, used): (u64, u64) = match n.kind {
             Kind::Symlink => (n.target.len() as u64, n.target.len() as u64),
@@ -253,6 +256,7 @@ impl VfsInner {
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
+            nlink: 1,
         };
         self.nodes.insert(ino, node);
         if let Some(d) = self.nodes.get_mut(&parent) {
@@ -277,6 +281,24 @@ impl VfsInner {
                 return Err("notempty");
             }
         }
+        // 硬链接：还有其它目录项指向同一 inode 时只摘除目录项并递减 nlink，不释放数据块
+        if kind != Kind::Dir {
+            let remaining = match self.nodes.get_mut(&ino) {
+                Some(n) => {
+                    n.nlink = n.nlink.saturating_sub(1);
+                    n.ctime = now_time();
+                    n.nlink
+                }
+                None => 0,
+            };
+            if let Some(d) = self.nodes.get_mut(&dir) {
+                d.children.remove(name);
+                d.touch();
+            }
+            if remaining > 0 {
+                return Ok(());
+            }
+        }
         let chunks: Vec<u64> = match self.nodes.get_mut(&ino) {
             Some(n) => {
                 if n.kind == Kind::File {
@@ -294,6 +316,39 @@ impl VfsInner {
         }
         for c in chunks {
             store.free_slot(c);
+        }
+        Ok(())
+    }
+
+    /// 同一文件系统内创建硬链接：目录 dir 下新增 name 指向现有非目录 inode src_ino。
+    pub fn link(&mut self, src_ino: u64, dir: u64, name: &[u8]) -> Result<(), &'static str> {
+        if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) || name.is_empty() {
+            return Err("badname");
+        }
+        let d_kind = match self.nodes.get(&dir) {
+            Some(d) => d.kind,
+            None => return Err("noent"),
+        };
+        if d_kind != Kind::Dir {
+            return Err("notdir");
+        }
+        let s_kind = match self.nodes.get(&src_ino) {
+            Some(n) => n.kind,
+            None => return Err("noent"),
+        };
+        if s_kind == Kind::Dir {
+            return Err("isdir");
+        }
+        if self.nodes.get(&dir).map(|d| d.children.contains_key(name)).unwrap_or(false) {
+            return Err("exist");
+        }
+        if let Some(n) = self.nodes.get_mut(&src_ino) {
+            n.nlink = n.nlink.saturating_add(1);
+            n.ctime = now_time();
+        }
+        if let Some(d) = self.nodes.get_mut(&dir) {
+            d.children.insert(name.to_vec(), src_ino);
+            d.touch();
         }
         Ok(())
     }

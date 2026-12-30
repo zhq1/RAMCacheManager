@@ -205,10 +205,14 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
     if auto_mnt and auto_mnt != mnt:
         _run(["/sbin/umount", auto_mnt], timeout=10)
     rc, _, err = _run(["/sbin/mount", "-t", "hfs", "-o", "nobrowse,noowners", dev, mnt], timeout=15)
-    if rc != 0:
+    if rc != 0 or not is_mounted(mnt):
         # 部分环境 eraseVolume 后已挂好且 umount 失败：尝试在线 remount
         rc2, _, _ = _run(["/sbin/mount", "-u", "-o", "nobrowse,noowners", mnt], timeout=10)
-        if rc2 != 0 and not is_mounted(mnt):
+        if not is_mounted(mnt):
+            # 关键校验：未真正挂到目标挂载点时绝不返回成功，否则调用方会把数据写进物理目录
+            auto2 = _mounted_of_dev(dev)
+            if auto2 and auto2 != mnt:
+                _run(["/sbin/umount", auto2], timeout=10)
             _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
             return {"ok": False, "error": "mount failed: %s" % (err or "").strip()[:160]}
     rec = {"key": key, "dev": dev, "mount": mnt, "size_mib": size,
@@ -754,6 +758,10 @@ def resize_volume(key, new_size_mib, idx=None):
     new.update({"status": "staging", "resize_of": key, "app": old.get("app") or key})
     save_index(idx)
     old_mnt, new_mnt = old["mount"], new["mount"]
+    if not is_mounted(new_mnt):
+        # 临时卷未落在预期挂载点：立即回收，绝不在物理目录里复制数据
+        _discard_resize_volume(new, idx, tmp_key)
+        return {"ok": False, "error": "resize staging not mounted: %s" % new_mnt, "key": key}
     try:
         for entry in os.listdir(old_mnt):
             if entry in _FS_NOISE:

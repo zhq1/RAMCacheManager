@@ -261,6 +261,20 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertEqual(rep["executed"], [])
         pm_mod.resize_volume.assert_not_called()
 
+    def test_u25_low_utilization_shrink_without_full_samples(self):
+        """U25：策略切换后样本未满但卷长期低利用，也允许即时缩容还真实内存。"""
+        vol = {"key": "part:hot_io", "short": "hot_io", "mount": "/tmp/hot_io",
+               "size_mib": 256.0, "used_mib": 6.0, "quiet_age_sec": 900.0, "eligible": True}
+        got = U.shrink_candidates([vol], {"part:hot_io": {"samples": 3, "p90": 89.0}},
+                                  quiet_age_sec=300.0)
+        self.assertEqual(len(got), 1, got)
+        self.assertEqual(got[0]["target_mib"], 64.0)
+        # 高利用或静默不足不得缩容
+        vol2 = dict(vol, used_mib=180.0)
+        self.assertEqual(U.shrink_candidates([vol2], {}, quiet_age_sec=300.0), [])
+        vol3 = dict(vol, quiet_age_sec=10.0)
+        self.assertEqual(U.shrink_candidates([vol3], {}, quiet_age_sec=300.0), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

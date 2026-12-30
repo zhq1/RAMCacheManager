@@ -34,6 +34,11 @@ MIN_MOVE_MIB = float(os.environ.get("WB_RAM_COORD_MIN_MOVE_MIB", "0.5"))
 SAMPLE_INTERVAL = float(os.environ.get("WB_RAM_COORD_SAMPLE_INTERVAL", "300"))
 PURGE_TRASH = os.environ.get("WB_RAM_COORD_TRASH", "1") != "0"
 LEARN_MAX_SAMPLES = int(os.environ.get("WB_RAM_COORD_LEARN_SAMPLES", "288"))
+# 决策窗口：按最近 24 次采样（默认 2 小时）自学习，避免策略切换后 24h 历史长期滞后；
+# 若出现持续性水位骤降（新策略/新缓存布局），2 次确认后重置窗口快速收敛。
+LEARN_RECENT_SAMPLES = int(os.environ.get("WB_RAM_COORD_LEARN_RECENT", "24"))
+LEARN_REGIME_DROP_RATIO = float(os.environ.get("WB_RAM_COORD_REGIME_DROP_RATIO", "0.35"))
+LEARN_REGIME_CONFIRM = int(os.environ.get("WB_RAM_COORD_REGIME_CONFIRM", "2"))
 BORROW_DIR = "_cross_borrow"
 EXCLUDE_PARTS = frozenset((
     "db_storage", "config", "nt_db", "app_data", "business", "account",
@@ -182,26 +187,44 @@ def _p90(values):
 
 
 def record_samples(vols, st, now):
-    """后台学习：采样各卷自身占用，p90 × 1.15 作为下次挂载/扩容默认容量。"""
+    """后台学习：采样各卷自身占用，p90 × 1.15 作为下次挂载/扩容默认容量。
+
+    保留 LEARN_MAX_SAMPLES 条长历史供审计，但决策只取最近 LEARN_RECENT_SAMPLES 条；
+    当调度策略切换导致水位持续骤降（如整目录缓存改为文件级差异化），
+    确认 LEARN_REGIME_CONFIRM 次后收缩历史窗口，避免旧水位空占真实内存/触发 swap。
+    """
     last = float(st.get("last_sample", 0))
     if now - last < SAMPLE_INTERVAL:
         return False
     hist = st.setdefault("history", {})
     learned = st.setdefault("learned", {})
+    regime = st.setdefault("regime_drop", {})
     for v in vols:
         own = round(_own_used_mib(v), 2)
-        arr = hist.setdefault(v["key"], [])
+        key = v["key"]
+        arr = hist.setdefault(key, [])
+        p90_long = _p90(arr) if arr else 0.0
+        if arr and p90_long > 8.0 and own < p90_long * LEARN_REGIME_DROP_RATIO:
+            n = int(regime.get(key) or 0) + 1
+            regime[key] = n
+            if n >= LEARN_REGIME_CONFIRM:
+                # 策略切换确认：清空过期高水位，从当前样本重新累积学习窗口
+                del arr[:]
+                regime[key] = 0
+        else:
+            regime[key] = 0
         arr.append(own)
         if len(arr) > LEARN_MAX_SAMPLES:
             del arr[:-LEARN_MAX_SAMPLES]
-        p90 = _p90(arr)
-        peak = max(arr)
+        window = arr[-max(1, LEARN_RECENT_SAMPLES):]
+        p90 = _p90(window)
+        peak = max(window)
         target = max(1.0 if peak < 2 else 2.0, p90 * 1.15)
         cap = max(1.0, float(v.get("size_mib", target)))
-        learned[v["key"]] = {
+        learned[key] = {
             "mib": round(min(cap, target), 1),
             "p90": round(p90, 2), "peak": round(peak, 2),
-            "samples": len(arr), "updated": now,
+            "samples": len(window), "updated": now,
         }
     st["last_sample"] = now
     return True
@@ -495,6 +518,9 @@ def daemon(interval=60):
         signal.signal(s, lambda *_: running.__setitem__(0, False))
     last_full = 0.0
     last_purge = 0.0
+    last_hot = 0.0
+    hot_roots = []
+    hot_interval = max(4.0, float(os.environ.get("WB_BUILD_HOT_INTERVAL", "8")))
     while running[0]:
         now = time.time()
         if now - last_purge >= 15:
@@ -523,13 +549,15 @@ def daemon(interval=60):
                     _tier_mod.enforce()
                 except Exception as e:
                     sys.stderr.write("[coordinator] vram_tier: %s\n" % e)
-                # 编译热文件差异化显存调度：高频写入产物进显存，空闲后仅回写差异
-                try:
-                    _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
-                    _hot_mod.tick(now=now, extra_roots=hot_roots)
-                except Exception as e:
-                    sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
             last_full = now
+        # 编译热文件差异化：比整轮调度更密（默认 15s），编译进行中及时把热写文件接进显存/内存盘
+        if os.environ.get("WB_RAM_VRAM_TIER", "1") != "0" and now - last_hot >= hot_interval:
+            try:
+                _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
+                _hot_mod.tick(now=now, extra_roots=hot_roots)
+            except Exception as e:
+                sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
+            last_hot = now
         for _ in range(1):
             if not running[0]:
                 break

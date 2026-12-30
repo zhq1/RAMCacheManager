@@ -1378,11 +1378,11 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
              mock.patch.object(t, "_migrate_real_to",
                                side_effect=lambda *a, **kw: (order.append("migrate"), (True, ""))[1]):
             rep = t.enforce(now=time.time())
-        self.assertEqual(order[:2], ["social", "migrate"])
+        self.assertEqual(order, ["social"], "构建目录不再整目录搬运（文件级差异化由 hotfiles 承接）")
         self.assertEqual(rep["vram_active"], True)
-        # 冷构建因显存余量不足不得进入显存
         st = json.load(open(t.state_path(), encoding="utf-8"))
-        self.assertNotEqual(st["entries"].get("auto_build_unit", {}).get("tier"), "vram")
+        self.assertEqual(st["entries"].get("auto_build_unit", {}).get("tier"), "disk")
+        self.assertEqual(st["entries"].get("auto_build_unit", {}).get("status"), "file_level")
 
     def test_p2_a_build_vram_cap_ratio_blocks_new_unit(self):
         """P2-a：构建已占 ≥70% 显存上限时，新构建单元不进显存（为社交留余量）。"""
@@ -1403,8 +1403,8 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
         self.assertNotIn("vram", tiers, tiers)
 
-    def test_p2_b_build_uses_vram_first(self):
-        """P2-b：构建缓存默认优先显存（占比上限内），文件差异化仅对变更文件建软链。"""
+    def test_p2_b_build_file_level_no_whole_dir_copy(self):
+        """P2-b：构建缓存不做整目录搬运；固定文件留物理盘，热点文件由文件级差异化进显存。"""
         t = self._tier()
         bp = self._mkbuild("unit3", mib=10)
         ent = {"key": "auto_build_ok", "category": "自动发现·冷构建单元",
@@ -1414,10 +1414,11 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
              mock.patch.object(t, "candidate_entries", return_value=[ent]), \
              mock.patch.object(t, "_migrate_real_to", return_value=(True, "")) as mig:
             t.enforce(now=time.time())
-        tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
-        self.assertIn("vram", tiers, tiers)
+        self.assertEqual(mig.call_args_list, [], "构建目录不整目录复制")
+        self.assertFalse(os.path.islink(bp))
         st = json.load(open(t.state_path(), encoding="utf-8"))
-        self.assertEqual(st["entries"]["auto_build_ok"]["tier"], "vram")
+        self.assertEqual(st["entries"]["auto_build_ok"]["tier"], "disk")
+        self.assertEqual(st["entries"]["auto_build_ok"]["status"], "file_level")
 
     def test_p3_a_social_budget_decremented_between_candidates(self):
         """P3-a：两个各 70MiB 候选、余量 120MiB → 仅第一个入显存，第二个跳过不 ENOSPC。"""
@@ -1469,41 +1470,41 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         return phys, {"path": phys, "category": "自动发现·冷构建单元", "tier": "vram",
                       "bytes": mib * 1048576, "auto": True, "last_used": last_used}
 
-    def test_p4_a_existing_vram_build_demoted_to_ram_with_data(self):
-        """P4-a：构建超出显存占比上限时，已驻留项降层内存盘且数据保留，不阻塞程序。"""
+    def test_p4_a_legacy_vram_build_restored_to_disk_with_data(self):
+        """P4-a：旧版整目录进显存的构建项迁回物理盘且数据保留，不阻塞程序。"""
         t = self._tier()
-        t.BUILD_VRAM_CAP_RATIO = 0.1  # quota 128 → 上限 12.8MiB，40MiB 项触发降层
-        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
-        try:
-            phys, ent = self._vram_build_entry(t, "build_old", 40, time.time() - 7200)
-            with open(t.state_path(), "w", encoding="utf-8") as f:
-                json.dump({"entries": {"build_old": ent}}, f)
-            with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
-                                    "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
-                 mock.patch.object(t, "candidate_entries", return_value=[]):
-                rep = t.enforce(now=time.time())
-            self.assertIn(("build_old", "vram->ram", "ok"), rep["actions"])
-            st = json.load(open(t.state_path(), encoding="utf-8"))
-            self.assertEqual(st["entries"]["build_old"]["tier"], "ram")
-            self.assertTrue(os.path.isfile(os.path.join(phys, "chunk.bin")))
-            self.assertEqual(open(os.path.join(phys, "chunk.bin"), "rb").read(), b"build-data" * 1024)
-        finally:
-            os.environ.pop("WB_VRAM_TIER_RAM_BUDGET_MIB", None)
+        phys, ent = self._vram_build_entry(t, "build_old", 40, time.time() - 7200)
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {"build_old": ent}}, f)
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[]), \
+             mock.patch.object(t, "_path_open_busy", return_value=False):
+            rep = t.enforce(now=time.time())
+        self.assertIn(("build_old", "legacy->disk", "restore"), rep["actions"])
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_old"]["tier"], "disk")
+        self.assertEqual(st["entries"]["build_old"]["status"], "file_level_demoted")
+        self.assertFalse(os.path.islink(phys))
+        self.assertTrue(os.path.isfile(os.path.join(phys, "chunk.bin")))
+        self.assertEqual(open(os.path.join(phys, "chunk.bin"), "rb").read(), b"build-data" * 1024)
 
-    def test_p4_b_build_stays_in_vram_under_cap(self):
-        """P4-b：构建占比低于上限时留在显存（优先显存，回归）。"""
+    def test_p4_b_legacy_vram_build_also_returns_to_disk(self):
+        """P4-b：固定构建产物即使显存有余量也回物理盘（不长期占用显存），热文件另由文件级差异承接。"""
         t = self._tier()
         phys, ent = self._vram_build_entry(t, "build_small", 40, time.time() - 7200)
         with open(t.state_path(), "w", encoding="utf-8") as f:
             json.dump({"entries": {"build_small": ent}}, f)
         with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
                                 "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
-             mock.patch.object(t, "candidate_entries", return_value=[]):
+             mock.patch.object(t, "candidate_entries", return_value=[]), \
+             mock.patch.object(t, "_path_open_busy", return_value=False):
             rep = t.enforce(now=time.time())
-        self.assertFalse(any("build_cap" in str(a) for a in rep["actions"]))
-        self.assertTrue(os.path.islink(phys))
+        self.assertIn(("build_small", "legacy->disk", "restore"), rep["actions"])
+        self.assertFalse(os.path.islink(phys))
         st = json.load(open(t.state_path(), encoding="utf-8"))
-        self.assertEqual(st["entries"]["build_small"]["tier"], "vram")
+        self.assertEqual(st["entries"]["build_small"]["tier"], "disk")
+        self.assertEqual(st["entries"]["build_small"]["status"], "file_level_demoted")
 
     def test_p5_a_restore_to_physical_clears_large_old_vram_target(self):
         """P5-a：恢复物理目录后旧显存目标（>40 文件）彻底清空，无空间泄漏。"""
@@ -1634,14 +1635,15 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
 
     def test_q1_c_target_for_picks_volume_by_size(self):
         """Q1-c：_target_for 按体积选择装得下的内存卷，超限时回退共享根。"""
-        vols = dict(self.t._ram_volumes())
-        small = self.t._target_for("small_item", "ram", 5.0)
-        self.assertTrue(small.startswith(self.vols[0] + os.sep))
-        big = self.t._target_for("big_item", "ram", 200.0)
-        self.assertTrue(any(big.startswith(v + os.sep) for v in self.vols))
-        avail = max(vols.values())
-        huge = self.t._target_for("huge_item", "ram", avail + 999.0)
-        self.assertEqual(huge, os.path.join(self.t.ram_mnt(), self.t.RAM_DIR, "huge_item"))
+        # 测试目录位于真实 APFS 卷，后台写入会改变 statvfs 余量；用确定性余量桩隔离
+        fake_vols = [(self.vols[0], 1000.0), (self.vols[1], 200.0), (self.vols[2], 100.0)]
+        with mock.patch.object(self.t, "_ram_volumes", return_value=fake_vols):
+            small = self.t._target_for("small_item", "ram", 5.0)
+            self.assertTrue(small.startswith(self.vols[0] + os.sep))
+            big = self.t._target_for("big_item", "ram", 200.0)
+            self.assertTrue(any(big.startswith(v + os.sep) for v in self.vols))
+            huge = self.t._target_for("huge_item", "ram", 2000.0)
+            self.assertEqual(huge, os.path.join(self.t.ram_mnt(), self.t.RAM_DIR, "huge_item"))
 
     def test_q1_d_managed_root_recognizes_all_ram_volumes(self):
         """Q1-d：_managed_root 识别任意内存卷下的 _vramfb 软链。"""
@@ -2191,25 +2193,27 @@ class BuildHotWriteStabilityTests(unittest.TestCase):
             json.dump({"entries": {key: ent}}, f)
         return phys, target
 
-    def test_b1_vram_build_not_double_counted_demoted(self):
-        """B1：495MiB 构建单元单独未超 928MiB 占比上限，不得被重复计数误判降层。"""
+    def test_b1_legacy_vram_build_restored_to_disk_file_level(self):
+        """B1：旧版整目录进显存的构建单元迁回物理盘（数据保留），改由文件级差异化承接热写。"""
         t = self._tier()
         now = time.time()
         phys, _ = self._vram_build_entry(t, "build_big", 495.0, now - 7200)
         with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
              mock.patch.object(t, "candidate_entries", return_value=[]), \
              mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "_path_open_busy", return_value=False), \
              mock.patch.object(t, "analyze_dir",
                                return_value=self._profile(495.0, now - 7200)):
             rep = t.enforce(now=now)
-        self.assertFalse(any("vram->disk" in str(a) for a in rep["actions"]), rep["actions"])
-        self.assertTrue(os.path.islink(phys))
+        self.assertIn(("build_big", "legacy->disk", "restore"), rep["actions"])
+        self.assertFalse(os.path.islink(phys))
         self.assertEqual(open(os.path.join(phys, "chunk.bin"), "rb").read(), b"build-data")
         st = json.load(open(t.state_path(), encoding="utf-8"))
-        self.assertEqual(st["entries"]["build_big"]["tier"], "vram")
+        self.assertEqual(st["entries"]["build_big"]["tier"], "disk")
+        self.assertEqual(st["entries"]["build_big"]["status"], "file_level_demoted")
 
-    def test_b2_active_build_over_cap_kept_in_vram_no_ssd_write(self):
-        """B2：活跃写入（目录 mtime 新鲜）且超占比的构建单元暂留显存，不整目录回写 SSD。"""
+    def test_b2_busy_legacy_build_kept_in_vram_no_ssd_write(self):
+        """B2：编译占用中（有打开句柄）的旧版构建单元暂留显存，不整目录回写 SSD，空闲后再迁。"""
         t = self._tier()
         now = time.time()
         phys, _ = self._vram_build_entry(t, "build_hot", 2000.0, now)
@@ -2217,30 +2221,26 @@ class BuildHotWriteStabilityTests(unittest.TestCase):
         with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
              mock.patch.object(t, "candidate_entries", return_value=[]), \
              mock.patch.object(t, "reclaim_vram_orphans", return_value=[]), \
+             mock.patch.object(t, "_path_open_busy", return_value=True), \
              mock.patch.object(t, "_restore_to_physical",
                                side_effect=lambda *a, **k: restore_calls.append(a) or True), \
              mock.patch.object(t, "analyze_dir",
                                return_value=self._profile(2000.0, now)):
             rep = t.enforce(now=now)
-        self.assertEqual(restore_calls, [], "活跃构建禁止整目录回写物理盘")
+        self.assertEqual(restore_calls, [], "编译占用中禁止整目录回写物理盘")
         self.assertTrue(os.path.islink(phys))
-        self.assertFalse(any("vram->disk" in str(a) for a in rep["actions"]))
         st = json.load(open(t.state_path(), encoding="utf-8"))
         self.assertEqual(st["entries"]["build_hot"]["tier"], "vram")
-        self.assertEqual(st["entries"]["build_hot"]["status"], "active_hold_vram")
+        self.assertEqual(st["entries"]["build_hot"]["status"], "legacy_build_busy")
 
-    def test_b3_fresh_dir_mtime_blocks_migration_even_if_files_old(self):
-        """B3：文件 mtime 较旧（copy2 保留 mtime）但目录 mtime 新鲜＝仍活跃，禁止迁入显存。"""
+    def test_b3_build_dir_never_whole_dir_migrated(self):
+        """B3：构建目录不再整目录迁入显存/内存盘，无论新旧都记为 file_level 交由文件级差异化。"""
         t = self._tier()
         now = time.time()
         bp = os.path.join(self.home, "build_unit")
         os.makedirs(bp, exist_ok=True)
         with open(os.path.join(bp, "chunk.bin"), "wb") as f:
             f.write(b"x" * 1024)
-        # 目录 mtime 保持 now（新鲜），文件 profile newest 故意设为旧值
-        for root, _, fns in os.walk(bp):
-            for fn in fns:
-                os.utime(os.path.join(root, fn), (now - 7200, now - 7200))
         mig = []
         ent = {"key": "auto_build_mt", "category": "自动发现·冷构建单元", "path": bp, "auto": True}
         with mock.patch.object(t, "social_enforce", return_value=self._empty_social()), \
@@ -2249,15 +2249,16 @@ class BuildHotWriteStabilityTests(unittest.TestCase):
              mock.patch.object(t, "analyze_dir", return_value=self._profile(1.0, now - 7200)), \
              mock.patch.object(t, "_migrate_real_to",
                                side_effect=lambda *a, **k: mig.append(a) or (True, "ok")):
-            rep = t.enforce(now=now)
-        self.assertEqual(mig, [], "目录 mtime 新鲜时不得迁移")
+            t.enforce(now=now)
+        self.assertEqual(mig, [], "构建目录不整目录搬运")
         self.assertFalse(os.path.islink(bp))
         st = json.load(open(t.state_path(), encoding="utf-8"))
         self.assertEqual(st["entries"]["auto_build_mt"]["tier"], "disk")
-        self.assertIn("活跃", st["entries"]["auto_build_mt"].get("reason", ""))
+        self.assertEqual(st["entries"]["auto_build_mt"]["status"], "file_level")
+        self.assertIn("文件级差异化", st["entries"]["auto_build_mt"].get("reason", ""))
 
-    def test_b4_demoted_build_cooldown_prevents_repromote(self):
-        """B4：刚降层的构建单元在冷却期内不再次升层；冷却结束后允许迁入。"""
+    def test_b4_legacy_build_stays_file_level_no_repromote(self):
+        """B4：即便旧状态标记 last_demoted/disk，构建目录也保持 file_level，不再整目录升层搬运。"""
         t = self._tier()
         now = time.time()
         bp = os.path.join(self.home, "build_demoted")
@@ -2281,15 +2282,11 @@ class BuildHotWriteStabilityTests(unittest.TestCase):
              mock.patch.object(t, "analyze_dir", return_value=self._profile(0.1, old)), \
              mock.patch.object(t, "_migrate_real_to",
                                side_effect=lambda *a, **k: mig.append(a) or (True, "ok")):
-            rep = t.enforce(now=now)
-            self.assertEqual(mig, [], "冷却期内禁止再次升层")
-            st = json.load(open(t.state_path(), encoding="utf-8"))
-            self.assertEqual(st["entries"]["auto_build_cd"]["tier"], "disk")
-            self.assertIn("冷却", st["entries"]["auto_build_cd"].get("reason", ""))
-            with mock.patch.dict(os.environ, {"WB_VRAM_TIER_DEMOTE_HOLD_SEC": "0"}):
-                rep2 = t.enforce(now=now)
-        self.assertEqual(len(mig), 1, "冷却结束后应允许升层")
-        self.assertTrue(any("disk->vram" in str(a) for a in rep2["actions"]))
+            t.enforce(now=now)
+        self.assertEqual(mig, [], "构建目录不整目录搬运")
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["auto_build_cd"]["tier"], "disk")
+        self.assertEqual(st["entries"]["auto_build_cd"]["status"], "file_level")
 
     def test_b5_cleanup_backups_removes_duplicate_and_recovers_missing(self):
         """B5：主路径可用时删除 .wb_tier_bak 重复副本；主路径缺失时从备份回滚恢复并清理条目。"""
