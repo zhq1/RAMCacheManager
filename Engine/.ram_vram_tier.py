@@ -169,6 +169,47 @@ def ram_mnt():
     return os.environ.get("WB_RAM_MNT") or os.environ.get("WB_VRAM_TIER_RAM_MNT") or DEFAULT_RAM_MNT
 
 
+def _ram_volumes():
+    """枚举本系统真实挂载的全部内存盘卷（排除显存卷与易失日志专用卷）。
+
+    返回按「共享卷优先、可用空间降序」排列的 [(path, avail_mib), ...]。
+    仅认 hfs + local + nodev 且挂载点位于共享卷或 RAM_HOME 下的内存卷，
+    绝不把真实 SSD 计入内存盘预算。测试模式可用 WB_VRAM_TIER_RAM_VOLUMES 覆盖。
+    """
+    override = os.environ.get("WB_VRAM_TIER_RAM_VOLUMES")
+    if override:
+        out = []
+        for part in override.split(":"):
+            q = part.strip()
+            if q and os.path.isdir(q):
+                out.append((q, _fs_avail_mib(q)))
+        return out
+    primary = os.path.realpath(ram_mnt())
+    if os.environ.get("WB_VRAM_TIER_TEST_MOUNT") == "1":
+        return [(ram_mnt(), _fs_avail_mib(ram_mnt()))] if _real_mounted(ram_mnt()) else []
+    try:
+        text = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        text = ""
+    home = os.path.realpath(ram_home())
+    vols = []
+    for line in text.splitlines():
+        if "(hfs, local, nodev" not in line:
+            continue
+        m = re.search(r" on (.+?) \(hfs", line)
+        if not m:
+            continue
+        path = m.group(1)
+        rp = os.path.realpath(path)
+        if "WBVolatileLogs" in rp:
+            continue  # 易失日志专用卷，避免冷构建/缓存挤掉日志
+        if rp != primary and not (rp.startswith(home + os.sep) and "Partitions" in rp):
+            continue
+        vols.append((path, _fs_avail_mib(path)))
+    vols.sort(key=lambda x: (0 if os.path.realpath(x[0]) == primary else 1, -x[1]))
+    return vols
+
+
 def status_path():
     return os.environ.get("WB_VRAM_TIER_STATUS") or os.path.join(ram_home(), "vramfs_status.json")
 
@@ -358,11 +399,12 @@ def ram_budget_mib(now=None):
             return max(0.0, float(override))
         except ValueError:
             pass
-    if not _real_mounted(ram_mnt()):
+    vols = _ram_volumes()
+    if not vols:
         return 0.0
     share = _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE)
     mem_budget = max(0.0, mem_avail_mib(now) * share)
-    fs_budget = max(0.0, _fs_avail_mib(ram_mnt()) - RAM_RESERVE_MIB)
+    fs_budget = sum(max(0.0, avail - RAM_RESERVE_MIB) for _, avail in vols)
     return min(mem_budget, fs_budget)
 
 
@@ -372,7 +414,8 @@ def ram_pressure(now=None):
         return ram_budget_mib(now) <= 0.0
     if mem_avail_mib(now) < MEM_LOW_MIB:
         return True
-    return _real_mounted(ram_mnt()) and _fs_avail_mib(ram_mnt()) <= RAM_RESERVE_MIB
+    vols = _ram_volumes()
+    return bool(vols) and sum(max(0.0, avail - RAM_RESERVE_MIB) for _, avail in vols) <= 0.0
 
 
 def is_sensitive(path):
@@ -619,6 +662,18 @@ def auto_key(path):
     return "auto_%s_%s" % (base, h)
 
 
+BACKUP_SUFFIXES = (".wb_direct_bak", ".wb_tier_bak", ".wb_direct_tmp",
+                   ".tier_tmp", ".wb_tier_restore")
+
+
+def _is_backup_path(path):
+    """排除本系统回滚备份/临时位，避免把 .wb_tier_bak 当成冷构建单元重复迁移。"""
+    low = (path or "").replace("\\", "/").lower()
+    segs = low.split("/")
+    return any(any(segs[i].endswith(sfx) for sfx in BACKUP_SUFFIXES)
+               for i in range(len(segs)))
+
+
 def discover(now=None, force=False):
     """自动发现可纳入的缓存/构建目录；结果缓存到 vram_tier_discovered.json。"""
     now = time.time() if now is None else now
@@ -641,6 +696,9 @@ def discover(now=None, force=False):
     def _add(p, cat, min_b=None):
         ap = os.path.abspath(p)
         if ap in seen or os.path.islink(ap) or not os.path.isdir(ap):
+            return
+        if _is_backup_path(ap):
+            skipped["backup"] = skipped.get("backup", 0) + 1
             return
         if is_sensitive(ap):
             skipped["sensitive"] += 1
@@ -882,17 +940,25 @@ def _managed_root(path):
     except OSError:
         return None
     vroot = os.path.join(os.path.realpath(vram_mnt()), VRAM_DIR)
-    rroot = os.path.join(os.path.realpath(ram_mnt()), RAM_DIR)
     if rp == vroot or rp.startswith(vroot + os.sep):
         return "vram"
-    if rp == rroot or rp.startswith(rroot + os.sep):
-        return "ram"
+    for vp, _ in _ram_volumes():
+        rroot = os.path.join(os.path.realpath(vp), RAM_DIR)
+        if rp == rroot or rp.startswith(rroot + os.sep):
+            return "ram"
     return None
 
 
-def _target_for(key, tier):
+def _target_for(key, tier, size_mib=0.0):
     if tier == "vram":
         return os.path.join(vram_mnt(), VRAM_DIR, key)
+    vols = _ram_volumes()
+    need = max(0.0, float(size_mib or 0.0))
+    if need > 0:
+        vols.sort(key=lambda x: -x[1])
+    for vp, avail in vols:
+        if avail - RAM_RESERVE_MIB >= need:
+            return os.path.join(vp, RAM_DIR, key)
     return os.path.join(ram_mnt(), RAM_DIR, key)
 
 
@@ -1073,9 +1139,9 @@ def _repoint(path, target):
         return False
 
 
-def _migrate_real_to(src, tier, key):
+def _migrate_real_to(src, tier, key, size_mib=0.0):
     """首次纳管：把真实目录迁到指定层的管理根并改为软链。失败回滚物理目录。"""
-    target = _target_for(key, tier)
+    target = _target_for(key, tier, size_mib)
     if os.path.islink(src):
         return False, "源已是软链"
     if not os.path.isdir(src):
@@ -2215,7 +2281,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                             size_mib = _dir_size(p) / 1048576.0
                             ram_used += size_mib
                             ram_room = max(0.0, ram_room - size_mib)
-                            _record(entries, key, p, cat, "ram", _target_for(key, "ram"), "fallback_ram")
+                            _record(entries, key, p, cat, "ram", os.path.realpath(p) if is_link else _target_for(key, "ram"), "fallback_ram")
                             actions.append((key, "vram->ram", why))
                         else:
                             errors.append((key, why))
@@ -2289,7 +2355,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                         actions.append((key, "disk->ram", "plan"))
                         note_skip(key, p, cat, size_mib, "dry-run 计划进内存盘", prof, heat, is_auto)
                         continue
-                    ok, why = _migrate_real_to(p, "ram", key)
+                    ok, why = _migrate_real_to(p, "ram", key, size_mib)
                     if ok:
                         ram_used += size_mib
                         ram_room = max(0.0, ram_room - size_mib)
@@ -2299,7 +2365,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                             status = "hot_ram"
                         else:
                             status = "fallback_ram_full"
-                        _record(entries, key, p, cat, "ram", _target_for(key, "ram"), status, meta)
+                        _record(entries, key, p, cat, "ram", os.path.realpath(p) if is_link else _target_for(key, "ram"), status, meta)
                         actions.append((key, "disk->ram", "ok"))
                     else:
                         errors.append((key, why))
@@ -2330,7 +2396,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                             ram_used += size_mib
                             ram_room = max(0.0, ram_room - size_mib)
                             stt = "realtime_ram_demoted" if prof.get("realtime") else "hot_ram_demoted"
-                            _record(entries, key, p, cat, "ram", _target_for(key, "ram"), stt, meta)
+                            _record(entries, key, p, cat, "ram", os.path.realpath(p) if is_link else _target_for(key, "ram"), stt, meta)
                             actions.append((key, "vram->ram", "ok"))
                         else:
                             errors.append((key, why))
@@ -2531,7 +2597,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             "vram_cap_mib": round(vram_cap_mib(), 1),
             "ram_budget_mib": round(ram_budget, 1),
             "ram_used_mib": round(ram_used, 1),
-            "ram_fs_avail_mib": round(_fs_avail_mib(ram_mnt()), 1) if ram_ok else 0.0,
+            "ram_fs_avail_mib": round(sum(a for _, a in _ram_volumes()), 1) if ram_ok else 0.0,
+            "ram_volumes": [{"path": vp, "avail_mib": round(a, 1)} for vp, a in _ram_volumes()],
             "mem_avail_mib": round(mem_avail_mib(now), 1),
             "ram_pressure": bool(pressure),
             "ram_share": _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE),

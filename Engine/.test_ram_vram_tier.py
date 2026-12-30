@@ -1549,5 +1549,143 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         return m
 
 
+
+
+class RamVolumeAndDiagnosticsTests(unittest.TestCase):
+    """Q1–Q3：内存卷全量纳管、备份目录排除、开机累计口径分离。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb_vt_vols_")
+        self.vols = [os.path.join(self.root, "v%d" % i) for i in range(3)]
+        for v in self.vols:
+            os.makedirs(os.path.join(v, "_vramfb"), exist_ok=True)
+        self.state = os.path.join(self.root, "state")
+        os.makedirs(self.state, exist_ok=True)
+        self.vram = os.path.join(self.root, "vram")
+        os.makedirs(self.vram, exist_ok=True)
+        os.environ["WB_RAM_HOME"] = self.state
+        os.environ["WB_VRAM_MNT"] = self.vram
+        os.environ["WB_RAM_MNT"] = self.vols[0]
+        os.environ["WB_VRAM_TIER_RAM_VOLUMES"] = ":".join(self.vols)
+        os.environ["WB_VRAM_TIER_TEST_MOUNT"] = "1"
+        os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
+        os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
+        os.environ["WB_VRAM_TIER_SOCIAL"] = "0"
+        self.t = self._tier()
+        self._fill(self.vols[0], 20)
+        self._fill(self.vols[1], 90)
+        self._fill(self.vols[2], 91)
+        with open(os.environ["WB_VRAM_TIER_STATUS"], "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 64.0, "used_mib": 0.0, "hard_limit_mib": 64.0,
+                       "updated": time.time(), "heartbeat": time.time()}, f)
+
+    def tearDown(self):
+        for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_RAM_VOLUMES",
+                  "WB_VRAM_TIER_TEST_MOUNT", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
+                  "WB_VRAM_TIER_SOCIAL", "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_BUILD_SPLIT_MIB", "WB_SOCIAL_HOME"):
+            os.environ.pop(k, None)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @staticmethod
+    def _fill(path, mib):
+        fp = os.path.join(path, "fill.bin")
+        with open(fp, "wb") as f:
+            f.write(b"\0" * (mib * 1024 * 1024))
+
+    @staticmethod
+    def _tier():
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_vram_tier.py")
+        spec = importlib.util.spec_from_file_location("wb_vram_tier_vols", p)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def test_q1_a_ram_volumes_enumerates_all(self):
+        """Q1-a：_ram_volumes 枚举覆盖环境变量指定的全部内存卷。"""
+        vols = self.t._ram_volumes()
+        self.assertEqual([os.path.realpath(v) for v, _ in vols],
+                         [os.path.realpath(v) for v in self.vols])
+
+    def test_q1_b_ram_budget_sums_all_volumes(self):
+        """Q1-b：ram_budget_mib 汇总所有卷余量（每卷扣 16MiB 保留）。"""
+        # 三个卷各 1073741824 bytes (1024MiB) 临时文件系统，实际占用由 fill 决定
+        avail = [a for _, a in self.t._ram_volumes()]
+        expect = sum(max(0.0, a - self.t.RAM_RESERVE_MIB) for a in avail)
+        self.assertGreater(expect, 100.0)
+        with mock.patch.object(self.t, "mem_avail_mib", return_value=1000000.0):
+            self.assertAlmostEqual(self.t.ram_budget_mib(), expect, delta=1.0)
+
+    def test_q1_c_target_for_picks_volume_by_size(self):
+        """Q1-c：_target_for 按体积选择装得下的内存卷，超限时回退共享根。"""
+        vols = dict(self.t._ram_volumes())
+        small = self.t._target_for("small_item", "ram", 5.0)
+        self.assertTrue(small.startswith(self.vols[0] + os.sep))
+        big = self.t._target_for("big_item", "ram", 200.0)
+        self.assertTrue(any(big.startswith(v + os.sep) for v in self.vols))
+        avail = max(vols.values())
+        huge = self.t._target_for("huge_item", "ram", avail + 999.0)
+        self.assertEqual(huge, os.path.join(self.t.ram_mnt(), self.t.RAM_DIR, "huge_item"))
+
+    def test_q1_d_managed_root_recognizes_all_ram_volumes(self):
+        """Q1-d：_managed_root 识别任意内存卷下的 _vramfb 软链。"""
+        for v in self.vols:
+            link = os.path.join(self.root, "link_" + os.path.basename(v))
+            target = os.path.join(v, self.t.RAM_DIR, "item")
+            os.makedirs(target, exist_ok=True)
+            os.symlink(target, link)
+            self.assertEqual(self.t._managed_root(link), "ram")
+
+    def test_q1_e_ram_pressure_per_volume(self):
+        """Q1-e：多卷总余量不足才判压力。"""
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 20.0), (self.vols[1], 90.0)]):
+            self.assertFalse(self.t.ram_pressure())
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 5.0), (self.vols[1], 8.0)]):
+            self.assertTrue(self.t.ram_pressure())
+
+    def test_q2_a_discover_excludes_backup_dirs(self):
+        """Q2-a：自动发现排除 .wb_tier_bak / .wb_direct_bak 等回滚备份。"""
+        proj = os.path.join(self.root, "WorkBuddy", "demo")
+        real = os.path.join(proj, "target", "debug", "build", "real_unit")
+        bak = os.path.join(proj, "target", "debug", "build", "real_unit.wb_tier_bak")
+        for p in (real, bak):
+            os.makedirs(p, exist_ok=True)
+            with open(os.path.join(p, "chunk.bin"), "wb") as f:
+                f.write(b"x" * (20 * 1024 * 1024))
+            old = time.time() - 3600
+            os.utime(os.path.join(p, "chunk.bin"), (old, old))
+        os.environ["WB_SOCIAL_HOME"] = self.root
+        os.environ["WB_VRAM_TIER_DISCOVER_TTL"] = "0"
+        os.environ["WB_VRAM_TIER_BUILD_SPLIT_MIB"] = "1"
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "0"
+        real_size = lambda p, limit=1 << 34: (20 * 1048576) if p in (real, bak) else (700 * 1048576)
+        with mock.patch.object(self.t, "_scan_home", return_value=self.root), \
+             mock.patch.object(self.t, "_dir_size", side_effect=real_size):
+            disc = self.t.discover(force=True)
+        paths = [it["path"] for it in disc["items"]]
+        self.assertIn(real, paths)
+        self.assertFalse(any(p.endswith((".wb_tier_bak", ".wb_direct_bak")) for p in paths))
+        self.assertGreater(disc["skipped"].get("backup", 0), 0)
+
+    def test_q3_a_physical_summary_exposes_since_boot_write(self):
+        """Q3-a：physical_kernel_summary 暴露本次开机读/写，与当日累计分离。"""
+        sp = importlib.util.spec_from_file_location("wb_io_diag",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_io.py"))
+        io = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(io)
+        rec = {"ok": True, "day": time.strftime("%F"), "boot_today": True,
+               "boot_ts": io._boot_time(), "ts": time.time(),
+               "read_bytes": 10 * 1048576, "write_bytes": 984 * 1048576,
+               "today_read_mib": 80000.0, "today_write_mib": 50303.0,
+               "read_rate_mibps": 1.0, "write_rate_mibps": 0.5,
+               "disks": 1, "source": "ioreg-phys-kernel"}
+        with mock.patch.object(io, "_read_runtime_json", return_value=rec),              mock.patch.object(io, "_phys_same_boot", return_value=True):
+            d = io.physical_kernel_summary()
+        self.assertEqual(d["since_boot_write_mib"], 984.0)
+        self.assertEqual(d["since_boot_read_mib"], 10.0)
+        self.assertEqual(d["today_write_mib"], 50303.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

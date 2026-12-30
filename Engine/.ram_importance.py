@@ -121,7 +121,10 @@ MEDIA_KINDS = frozenset(("image", "video", "audio", "riff"))
 SKIP_DIRS = frozenset((
     ".TemporaryItems", ".Trashes", ".fseventsd", ".DS_Store", ".git",
     "node_modules", "__pycache__", ".Spotlight-V100", ".wb_direct_bak",
+    ".wb_tier_bak", ".wb_direct_tmp", ".tier_tmp", ".wb_tier_restore",
 ))
+BACKUP_SUFFIXES = (".wb_direct_bak", ".wb_tier_bak", ".wb_direct_tmp",
+                   ".tier_tmp", ".wb_tier_restore")
 # 扫描入口上限（避免全盘遍历，保证守护 tick 轻量）
 HOME_SCAN_ROOTS = (
     ("containers", os.path.join("Library", "Containers")),
@@ -399,7 +402,7 @@ def _walk_for_candidates(cur, tag, owner, rel, depth, max_depth, out, seen):
         return
     for ent in entries:
         name = ent.name
-        if name in SKIP_DIRS or name.startswith("."):
+        if name in SKIP_DIRS or name.startswith(".") or name.endswith(BACKUP_SUFFIXES):
             continue
         low = name.lower()
         is_regen = low in REGENERABLE_DIRS

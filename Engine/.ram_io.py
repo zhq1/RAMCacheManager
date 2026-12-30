@@ -708,6 +708,12 @@ def physical_kernel_summary(now=None):
         "write_rate_mibps": float(d.get("write_rate_mibps", 0) or 0) if fresh else 0.0,
         "boot_today": bool(d.get("boot_today")), "ts": float(d.get("ts", 0) or 0),
         "fresh": fresh, "source": str(d.get("source", "ioreg-phys-kernel")),
+        # 本次开机累计（与当日累计区分：同日重启后 today_* 会接续重启前数据，
+        # 面板若只看 today_* 容易误判为「刚开机就写了几十 GiB」）
+        "since_boot_read_mib": round(int(d.get("read_bytes", 0) or 0) / 1048576.0, 2)
+        if _phys_same_boot(d, _boot_time()) else 0.0,
+        "since_boot_write_mib": round(int(d.get("write_bytes", 0) or 0) / 1048576.0, 2)
+        if _phys_same_boot(d, _boot_time()) else 0.0,
     }
 
 
