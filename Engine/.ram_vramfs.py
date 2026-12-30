@@ -290,6 +290,8 @@ class VramStore(object):
             raise RuntimeError("clCreateCommandQueue failed: %d" % err.value)
         self._lock = threading.RLock()
         self._bufs = {}
+        self._refs = {}
+        self._pending_free = set()
         self._next_idx = 0
         self._used_bytes = 0
         # 两个主机侧 pinned 暂存块（CL_MEM_ALLOC_HOST_PTR 映射一次长期复用）：
@@ -346,6 +348,7 @@ class VramStore(object):
                                              self.chunk_bytes, None, ctypes.byref(err))
             self._check(err.value, "clCreateBuffer")
             self._bufs[idx] = buf
+            self._refs[idx] = 0
             self._used_bytes += self.chunk_bytes
         # 新块清零，保证稀疏文件读回 0（pinned 全零块 DMA，免 pageable 拷贝）。
         # zero=False 仅由 Vfs.write 在「整块将被立即完整覆盖」时传：省掉一次 1MiB DMA，写吞吐约 +40%。
@@ -353,13 +356,42 @@ class VramStore(object):
             self._write_zero(buf)
         return idx
 
-    def free(self, idx):
-        """立即 clReleaseMemObject 归还驱动/系统；不再池化缓存，避免文件删除后仍占着显存。"""
+    def _actual_free(self, idx):
+        buf = self._bufs.pop(idx, None)
+        if buf is not None:
+            self._used_bytes -= self.chunk_bytes
+            self.cl.lib.clReleaseMemObject(buf)
+        self._refs.pop(idx, None)
+        self._pending_free.discard(idx)
+
+    def pin(self, idx):
+        """锁外 DMA 期间固定块生命周期，防止并发 unlink/truncate 提前释放 cl_mem。"""
         with self._lock:
-            buf = self._bufs.pop(idx, None)
-            if buf is not None:
-                self._used_bytes -= self.chunk_bytes
-                self.cl.lib.clReleaseMemObject(buf)
+            if idx not in self._bufs or idx in self._pending_free:
+                return False
+            self._refs[idx] = int(self._refs.get(idx, 0)) + 1
+            return True
+
+    def unpin(self, idx):
+        with self._lock:
+            n = int(self._refs.get(idx, 0)) - 1
+            if n > 0:
+                self._refs[idx] = n
+                return
+            if idx in self._pending_free:
+                self._actual_free(idx)
+            else:
+                self._refs.pop(idx, None)
+
+    def free(self, idx):
+        """释放块；若锁外 DMA 正持有引用则延迟到最后一个 unpin 再 clReleaseMemObject。"""
+        with self._lock:
+            if idx not in self._bufs:
+                return
+            if int(self._refs.get(idx, 0)) > 0:
+                self._pending_free.add(idx)
+                return
+            self._actual_free(idx)
 
     def set_quota(self, max_bytes):
         """动态调整配额（<= 设备硬上限，且不低于当前已占用块数*块大小）。"""
@@ -427,6 +459,8 @@ class VramStore(object):
             for buf in self._bufs.values():
                 self.cl.lib.clReleaseMemObject(buf)
             self._bufs.clear()
+            self._refs.clear()
+            self._pending_free.clear()
             self._used_bytes = 0
             if self.queue:
                 self.cl.lib.clReleaseCommandQueue(self.queue)
@@ -458,6 +492,8 @@ class HostStore(object):
         self.max_bytes = int(max_bytes)
         self.max_chunks = max(1, self.max_bytes // self.chunk_bytes)
         self._bufs = {}
+        self._refs = {}
+        self._pending_free = set()
         self._next_idx = 0
         self._used_bytes = 0
         self._lock = threading.Lock()
@@ -469,14 +505,43 @@ class HostStore(object):
             idx = self._next_idx
             self._next_idx += 1
             self._bufs[idx] = bytearray(self.chunk_bytes)  # 主机内存本就零初始化，无需分支
+            self._refs[idx] = 0
             self._used_bytes += self.chunk_bytes
             return idx
 
-    def free(self, idx):
-        """立即删掉主机块（释放内存），与显存后端语义一致。"""
+    def _actual_free(self, idx):
+        if self._bufs.pop(idx, None) is not None:
+            self._used_bytes -= self.chunk_bytes
+        self._refs.pop(idx, None)
+        self._pending_free.discard(idx)
+
+    def pin(self, idx):
         with self._lock:
-            if self._bufs.pop(idx, None) is not None:
-                self._used_bytes -= self.chunk_bytes
+            if idx not in self._bufs or idx in self._pending_free:
+                return False
+            self._refs[idx] = int(self._refs.get(idx, 0)) + 1
+            return True
+
+    def unpin(self, idx):
+        with self._lock:
+            n = int(self._refs.get(idx, 0)) - 1
+            if n > 0:
+                self._refs[idx] = n
+                return
+            if idx in self._pending_free:
+                self._actual_free(idx)
+            else:
+                self._refs.pop(idx, None)
+
+    def free(self, idx):
+        """删掉主机块；锁外 DMA 持有引用时延迟到最后一个 unpin。"""
+        with self._lock:
+            if idx not in self._bufs:
+                return
+            if int(self._refs.get(idx, 0)) > 0:
+                self._pending_free.add(idx)
+                return
+            self._actual_free(idx)
 
     def set_quota(self, max_bytes):
         with self._lock:
@@ -487,14 +552,19 @@ class HostStore(object):
             return self.max_bytes
 
     def write(self, idx, off, data):
-        self._bufs[idx][off:off + len(data)] = data
+        with self._lock:
+            self._bufs[idx][off:off + len(data)] = data
 
     def read(self, idx, off, length):
-        return bytes(self._bufs[idx][off:off + length])
+        with self._lock:
+            return bytes(self._bufs[idx][off:off + length])
 
     def close(self):
-        self._bufs.clear()
-        self._used_bytes = 0
+        with self._lock:
+            self._bufs.clear()
+            self._refs.clear()
+            self._pending_free.clear()
+            self._used_bytes = 0
 
     @property
     def used_bytes(self):
@@ -715,6 +785,89 @@ class Vfs(object):
         self.counters["write_bytes"] += len(data)
         return len(data)
 
+    # --- 锁外数据路径：锁内仅做元数据与 chunk pin 快照，锁外做 OpenCL DMA ---
+    def begin_io_read(self, n, off, count):
+        """须在 vfs.lock 内调用；返回 (plan, pins, total)，并更新 atime 与统计。"""
+        if off >= n.size:
+            return None, [], 0
+        count = min(count, n.size - off)
+        plan = []
+        pins = []
+        cur = off
+        left = count
+        while left > 0:
+            idx, coff = divmod(cur, self.cb)
+            take = min(left, self.cb - coff)
+            blk = n.chunks[idx] if idx < len(n.chunks or []) else None
+            if blk is not None and self.store.pin(blk):
+                pins.append(blk)
+            plan.append((blk, coff, take))
+            cur += take
+            left -= take
+        n.atime = time.time()
+        self.counters["reads"] += 1
+        self.counters["read_bytes"] += count
+        return plan, pins, count
+
+    def finish_io_read(self, plan, pins, total):
+        """在 vfs.lock 外执行 store.read；无论成败都 unpin，避免泄漏显存块。"""
+        try:
+            if not plan or total <= 0:
+                return bytearray()
+            if len(plan) == 1 and plan[0][0] is not None:
+                blk, coff, take = plan[0]
+                return self.store.read(blk, coff, take)
+            out = bytearray(total)
+            pos = 0
+            for blk, coff, take in plan:
+                if blk is None:
+                    out[pos:pos + take] = b"\0" * take
+                else:
+                    out[pos:pos + take] = self.store.read(blk, coff, take)
+                pos += take
+            return out
+        finally:
+            for blk in pins:
+                self.store.unpin(blk)
+
+    def begin_io_write(self, n, off, data):
+        """须在 vfs.lock 内调用；分配 chunk 并 pin，返回 (plan, pins)。"""
+        if not data:
+            return [], []
+        pos = off
+        mv = memoryview(data)
+        i = 0
+        plan = []
+        pins = []
+        while i < len(data):
+            idx, coff = divmod(pos, self.cb)
+            take = min(len(data) - i, self.cb - coff)
+            fresh = idx >= len(n.chunks) or n.chunks[idx] is None
+            skip_zero = fresh and coff == 0 and take >= self.cb
+            blk = self._ensure_chunk(n, idx, zero=not skip_zero)
+            if self.store.pin(blk):
+                pins.append(blk)
+            plan.append((blk, coff, mv[i:i + take]))
+            pos += take
+            i += take
+        n.size = max(n.size, off + len(data))
+        n.touch()
+        self.counters["writes"] += 1
+        self.counters["write_bytes"] += len(data)
+        return plan, pins
+
+    def finish_io_write(self, plan, pins):
+        """在 vfs.lock 外执行 store.write；无论成败都 unpin。"""
+        try:
+            total = 0
+            for blk, coff, chunk in plan:
+                self.store.write(blk, coff, chunk)
+                total += len(chunk)
+            return total
+        finally:
+            for blk in pins:
+                self.store.unpin(blk)
+
     def truncate(self, n, new_size):
         new_size = max(0, int(new_size))
         nchunks = (new_size + self.cb - 1) // self.cb
@@ -821,9 +974,62 @@ class NfsHandler(object):
         if prog == PROG_NFS:
             if vers != 3:
                 return None, "PROG_MISMATCH"
+            # READ/WRITE 的 OpenCL DMA 移出全局锁：锁内只做元数据与 chunk pin，
+            # 锁外传数据，避免大块读写阻塞 LOOKUP/CREATE/GETATTR 引发 RPC 排队转圈。
+            if proc == 6:
+                return self._read_data(args), None
+            if proc == 7:
+                return self._write_data(args), None
             with self.lock:
                 return self.nfs(proc, args), None
         return None, "PROG_UNAVAIL"
+
+    def _read_data(self, a):
+        v = self.vfs
+        try:
+            fh, off = uopaque(a, 0)
+            roff, off = u64(a, off)
+            count, off = u32(a, off)
+            with self.lock:
+                n = v.get(fh)
+                if not n:
+                    return p32(NFSERR_NOENT) + v.post_attr(None)
+                if n.kind != "file":
+                    return p32(NFSERR_ISDIR) + v.post_attr(n)
+                plan, pins, total = v.begin_io_read(n, roff, min(count, 1 << 22))
+                attr = v.post_attr(n)
+                size = n.size
+            data = v.finish_io_read(plan, pins, total)
+            eof = 1 if roff + len(data) >= size else 0
+            hdr = p32(0) + attr + p32(len(data)) + p32(eof) + p32(len(data))
+            pad = pad4(len(data))
+            return [hdr, data, b"\0" * pad] if pad else [hdr, data]
+        except Exception:
+            return p32(NFSERR_IO) + v.post_attr(None)
+
+    def _write_data(self, a):
+        v = self.vfs
+        try:
+            fh, off = uopaque(a, 0)
+            woff, off = u64(a, off)
+            count, off = u32(a, off)
+            _stable, off = u32(a, off)
+            data, off = uopaque_view(a, off)
+            data = data[:count]
+            with self.lock:
+                n = v.get(fh)
+                if not n:
+                    return p32(NFSERR_NOENT) + v.wcc(None)
+                if n.kind != "file":
+                    return p32(NFSERR_ISDIR) + v.wcc(n)
+                plan, pins = v.begin_io_write(n, woff, data)
+                wcc = v.wcc(n)
+            written = v.finish_io_write(plan, pins)
+            return p32(0) + wcc + p32(written) + p32(2) + b"\0" * 8
+        except MemoryError:
+            return p32(NFSERR_NOSPC) + v.wcc(None)
+        except Exception:
+            return p32(NFSERR_IO) + v.wcc(None)
 
     def _cred_ids(self):
         """当前 RPC 调用者的 AUTH_UNIX 身份；缺省 (0, 0)。"""
