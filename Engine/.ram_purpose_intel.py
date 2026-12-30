@@ -17,8 +17,7 @@ import os
 import re
 import sys
 import time
-import urllib.parse
-import urllib.request
+import urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")

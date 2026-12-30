@@ -298,17 +298,6 @@ def _app_internal_paths(limit=12):
     return out
 
 
-def load_cached():
-    """只读缓存结果，不执行任何外部命令或目录扫描（供高频 --links 使用）。"""
-    try:
-        d = json.load(open(CACHE_FILE, encoding="utf-8"))
-        if isinstance(d.get("found"), list):
-            return d["found"]
-    except Exception:
-        pass
-    return []
-
-
 def discover(force=False, include_apps=True):
     now = time.time()
     if not force and os.path.isfile(CACHE_FILE):
@@ -319,7 +308,8 @@ def discover(force=False, include_apps=True):
         except Exception:
             pass
     found = []
-    seen = set()
+    rp_index = {}      # realpath -> found 下标（按路径去重）
+    name_index = {}    # name -> found 下标（按生成 key 去重，避免同 key 多次迁移）
     static = set()
     apps_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_apps.py")
     if os.path.isfile(apps_py):
@@ -340,15 +330,42 @@ def discover(force=False, include_apps=True):
         rp = os.path.realpath(item["path"])
         if rp in static or any(rp.startswith(s + os.sep) for s in static):
             continue
-        if rp in seen:
-            prev = next(x for x in found if os.path.realpath(x["path"]) == rp)
-            for v in item.get("verified_by", []):
-                if v not in prev["verified_by"]:
-                    prev["verified_by"].append(v)
+        name = item.get("name", "")
+        evid = list(item.get("verified_by") or ["known_path"])
+        conf = int(item.get("confidence") or len(evid))
+        if rp in rp_index:
+            prev = found[rp_index[rp]]
+            merged = list(prev.get("verified_by") or [])
+            for v in evid:
+                if v not in merged:
+                    merged.append(v)
+            prev["verified_by"] = merged
+            prev["confidence"] = max(int(prev.get("confidence") or 0), len(merged))
             continue
-        seen.add(rp)
-        item["verified_by"] = item.get("verified_by", ["known_path"])
-        item["confidence"] = len(item["verified_by"])
+        if name in name_index:
+            # 同 name 会生成同一迁移 key/dest：保留 confidence 更高者（相等保留先出现者），合并证据
+            i = name_index[name]
+            prev = found[i]
+            merged = list(prev.get("verified_by") or [])
+            for v in evid:
+                if v not in merged:
+                    merged.append(v)
+            prev_conf = int(prev.get("confidence") or len(prev.get("verified_by") or []))
+            if conf > prev_conf:
+                new_item = dict(item)
+                new_item["verified_by"] = merged
+                new_item["confidence"] = max(conf, len(merged))
+                found[i] = new_item
+                rp_index.pop(os.path.realpath(prev["path"]), None)
+                rp_index[rp] = i
+            else:
+                prev["verified_by"] = merged
+                prev["confidence"] = max(prev_conf, len(merged))
+            continue
+        item["verified_by"] = evid
+        item["confidence"] = max(conf, len(evid))
+        rp_index[rp] = len(found)
+        name_index[name] = len(found)
         found.append(item)
     try:
         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)

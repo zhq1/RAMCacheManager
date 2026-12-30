@@ -36,10 +36,14 @@ AUTO_SHRINK_HOLD_S = 30.0
 AUTO_SAMPLE_INTERVAL_S = 2.0
 AUTO_MAX_SAMPLES = 288
 # 配额变更迟滞：真实故障为 21:15–21:22 之间配额在 96/128/160 间每 1–3 秒来回抖动（60 次调配额）。
-# 两道闸门：① 任何变更距上次变更 ≥ AUTO_CHANGE_MIN_INTERVAL_S；② 缩容方向需连续 AUTO_SHRINK_CONFIRM 轮同向。
-# 扩容（占用逼近配额，防 ENOSPC）不受方向确认约束，但仍受最小间隔约束。
+# 两道闸门：① 任何变更距上次变更 ≥ AUTO_CHANGE_MIN_INTERVAL_S；
+# ② 方向确认：缩容需连续 AUTO_SHRINK_CONFIRM 轮同向；gate_quota 默认 growth_confirm=AUTO_SHRINK_CONFIRM
+# 保留双方向确认（V24 直接调用语义）；守护基于真实 p90/需求提出的扩容传 growth_confirm=AUTO_GROWTH_CONFIRM
+# （默认 1），仅受 120s 变更间隔闸门约束，秒级抖动同样被该间隔闸门拦下。
+# urgent（占用逼近配额，防 ENOSPC）绕过两道闸门。
 AUTO_CHANGE_MIN_INTERVAL_S = float(os.environ.get("WB_RAM_VRAM_CHANGE_MIN_INTERVAL_S", "120"))
 AUTO_SHRINK_CONFIRM = int(os.environ.get("WB_RAM_VRAM_SHRINK_CONFIRM", "3"))
+AUTO_GROWTH_CONFIRM = int(os.environ.get("WB_RAM_VRAM_GROWTH_CONFIRM", "1"))
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 
 
@@ -137,41 +141,54 @@ def plan_auto(state, used_mib, quota_mib, hard_mib, now, sample=True, demand_mib
     return new_q, st
 
 
-def gate_quota(new_q, old_q, state, now, urgent=False):
+def gate_quota(new_q, old_q, state, now, urgent=False, growth_confirm=None):
     """配额变更迟滞闸门（纯函数，可单测）。
 
     真实故障：vramfs_server.log 中 96/128/160 每 1–3 秒来回抖动，21:15–21:22 共 60 次调配额，
     服务反复 set_quota 造成显存块反复申请/释放。两道闸门（按序）：
-      ① 方向确认：缩容需连续 AUTO_SHRINK_CONFIRM 轮同向才允许；扩容/持平清零计数。
+      ① 方向确认：缩容需连续 AUTO_SHRINK_CONFIRM 轮同向；扩容需连续 growth_confirm 轮同向
+         （默认 AUTO_SHRINK_CONFIRM，保留双方向确认；守护基于真实 p90/需求扩容时传
+         AUTO_GROWTH_CONFIRM，默认 1，仅受间隔闸门约束），持平/反向清零两个计数。
       ② 变更间隔：距上次实际变更 < AUTO_CHANGE_MIN_INTERVAL_S 则本轮不变更。
-    两道闸门都按序通过才生效，因此「抖动」永远无法凑满连续同向轮次，秒级来回被彻底拦下。
+    两道闸门都按序通过才生效；守护扩容虽跳过方向确认，但 120s 间隔闸门同样拦下秒级来回抖动。
     urgent=True 表示占用已逼近配额（防 ENOSPC），此时跳过两道闸门立即生效。
     返回 (生效配额, 新状态)。
     """
     st = dict(state or {})
     old = int(old_q or 0)
     new = int(new_q or 0)
+    need = AUTO_SHRINK_CONFIRM if growth_confirm is None else int(growth_confirm)
     if new == old:
         st["shrink_streak"] = 0
+        st["growth_streak"] = 0
         st["last_quota_change"] = float(st.get("last_quota_change") or 0.0)
         return old, st
     if urgent:
         st["shrink_streak"] = 0
+        st["growth_streak"] = 0
         st["last_quota_change"] = float(now)
         return new, st
     streak = int(st.get("shrink_streak") or 0)
+    gstreak = int(st.get("growth_streak") or 0)
     if new < old:
         streak += 1
+        gstreak = 0
+        confirm = AUTO_SHRINK_CONFIRM
     else:
+        gstreak += 1
         streak = 0
-    if streak < AUTO_SHRINK_CONFIRM:
+        confirm = need
+    if (streak if new < old else gstreak) < confirm:
         st["shrink_streak"] = streak
+        st["growth_streak"] = gstreak
         return old, st
     last = float(st.get("last_quota_change") or 0.0)
     if last > 0.0 and float(now) - last < AUTO_CHANGE_MIN_INTERVAL_S:
         st["shrink_streak"] = streak
+        st["growth_streak"] = gstreak
         return old, st
     st["shrink_streak"] = 0
+    st["growth_streak"] = 0
     st["last_quota_change"] = float(now)
     return new, st
 
@@ -203,9 +220,7 @@ class VramfsDaemon(object):
         self.last_status_write = 0.0
         self.last_auto_sample = 0.0
         self.last_auto_persist = 0.0
-        # 配额变更迟滞状态：上次变更时刻 + 缩容方向连续轮次计数（持久化到 auto_path）
-        self.last_quota_change = 0.0
-        self.shrink_streak = 0
+        # 迟滞状态（last_quota_change / shrink_streak / growth_streak）统一保存在 self.auto_state
         self.mount_error = ""
         self.last_error = ""
         self.device_info = {}
@@ -580,18 +595,30 @@ class VramfsDaemon(object):
                 new_q, self.auto_state = plan_auto(
                     self.auto_state, used, self.quota_mib, hard_eff, now,
                     sample=True, demand_mib=demand)
-                # 迟滞闸门：占用已逼近配额（urgent）时跳过间隔/方向确认，避免写满 ENOSPC；
-                # 其余变更需距上次变更 ≥120s 且缩容方向连续 ≥3 轮，杜绝 96/128/160 秒级抖动。
+                # 迟滞闸门：urgent 跳过两道闸门防 ENOSPC；守护基于真实 p90/需求的扩容
+                # growth_confirm=AUTO_GROWTH_CONFIRM（默认 1）仅受 120s 变更间隔约束，
+                # 抖动由该间隔闸门拦下；其余变更仍需连续 ≥3 轮同向确认。
                 urgent = used >= AUTO_GROW_RATIO * old and new_q > old
+                growth_confirm = AUTO_GROWTH_CONFIRM if (
+                    new_q > old and (demand > 0 or float(self.auto_state.get("p90_mib") or 0) > 0)
+                ) else None
                 gated_q, self.auto_state = gate_quota(
-                    new_q, old, self.auto_state, now, urgent=urgent)
+                    new_q, old, self.auto_state, now, urgent=urgent,
+                    growth_confirm=growth_confirm)
                 self.quota_mib = gated_q
+                # 持久化与生效配额保持一致，避免 plan_auto 的提议值残留导致重启配额跳变
+                self.auto_state["quota_mib"] = gated_q
                 self.last_auto_sample = now
                 if gated_q != old:
                     self.log("自动配额 %d -> %d MiB (used=%.1f demand=%.1f p90=%.1f%s)" %
                              (old, gated_q, used, demand,
                               float(self.auto_state.get("p90_mib") or 0),
                               " urgent" if urgent else ""))
+                    # 立即落盘，消除 30s 崩溃窗口绕过间隔闸门导致重启配额跳变
+                    try:
+                        write_json_atomic(self.auto_path, self.auto_state)
+                    except OSError:
+                        pass
                 if now - self.last_auto_persist >= 30.0:
                     self.last_auto_persist = now
                     try:

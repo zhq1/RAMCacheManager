@@ -731,5 +731,61 @@ class TestPartitionSwitchCooldown(unittest.TestCase):
         self.assertEqual(left, "\n".join(lines[1:]) + "\n", left)
 
 
+class TestDevDedupRegression(unittest.TestCase):
+    """V33-1/2：Dev 发现按 name 去重与 _discovered_targets 单一 target 回归。"""
+
+    def test_v33_01_discover_dedups_same_name_keeps_higher_confidence(self):
+        """V33-1：同 name 双路径（conf 1 vs 2）→ 仅 1 项，选中高 confidence 且合并 verified_by。"""
+        tmp = tempfile.mkdtemp(prefix="wb_disc_dedup_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        p1 = os.path.join(tmp, "low", "Cache")
+        p2 = os.path.join(tmp, "high", "Cache")
+        os.makedirs(p1)
+        os.makedirs(p2)
+        spec = importlib.util.spec_from_file_location(
+            "wb_dev_discover_v33", os.path.join(ROOT, "Engine", ".ram_dev_discover.py"))
+        d = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(d)
+        d.CACHE_FILE = os.path.join(tmp, "dev_discovered.json")
+        d.TTL = 300
+        d._config_paths = lambda: []
+        d._env_paths = lambda: []
+        d._app_internal_paths = lambda: []
+        d.installed_app_candidates = lambda: []
+        d._catalog_paths = lambda: [
+            {"name": "dev/auto_app_dup", "path": p1, "confidence": 1, "verified_by": ["v1"]},
+            {"name": "dev/auto_app_dup", "path": p2, "confidence": 2, "verified_by": ["v2"]},
+        ]
+        found = d.discover(force=True, include_apps=False)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["path"], p2)
+        self.assertIn("v1", found[0]["verified_by"])
+        self.assertIn("v2", found[0]["verified_by"])
+
+    def test_v33_02_discovered_targets_single_target_for_duplicate_found(self):
+        """V33-2：_discovered_targets 读重复 found → 仅生成 1 个 target。"""
+        tmp = tempfile.mkdtemp(prefix="wb_disc_targets_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        p1 = os.path.join(tmp, "low", "Cache")
+        p2 = os.path.join(tmp, "high", "Cache")
+        os.makedirs(p1)
+        os.makedirs(p2)
+        cache = os.path.join(tmp, "dev_discovered.json")
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "found": [
+                {"name": "dev/auto_app_dup", "path": p1},
+                {"name": "dev/auto_app_dup", "path": p2},
+            ]}, f)
+        bak = os.environ.get("WB_RAM_DEV_DISCOVER_CACHE")
+        os.environ["WB_RAM_DEV_DISCOVER_CACHE"] = cache
+        self.addCleanup(lambda: os.environ.pop("WB_RAM_DEV_DISCOVER_CACHE", None)
+                        if bak is None else os.environ.__setitem__("WB_RAM_DEV_DISCOVER_CACHE", bak))
+        m = load_apps()
+        m.HOME = tmp
+        m.RAM_ROOT = os.path.join(tmp, "ram_apps")
+        targets = m._discovered_targets([])
+        self.assertEqual([t["name"] for t in targets], ["dev/auto_app_dup"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

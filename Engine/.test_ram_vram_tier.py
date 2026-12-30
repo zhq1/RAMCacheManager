@@ -646,6 +646,106 @@ class VramTierTests(unittest.TestCase):
             m.REPO_BUILD_ROOT = orig_root
 
 
+    # --- V34 显存统计口径与复制错误诊断逐实例回归 ---
+    def test_v34_01_vram_bytes_uses_status_data_mib_without_double_count(self):
+        """V34-1：status data_mib=708.311 且 entries vram=0 → 708.3；entries 更大时取 entries 不重复计量。"""
+        m = self.m
+        st = {"daemon": True, "enabled": True, "mounted": True, "quota_mib": 1024.0,
+              "used_mib": 0.0, "updated": time.time(), "heartbeat": time.time(),
+              "data_mib": 708.311}
+        with open(os.environ["WB_VRAM_TIER_STATUS"], "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        rep = m.enforce(dry_run=True)
+        self.assertEqual(rep["bytes_mib"]["vram"], 708.3)
+        self.assertEqual(rep["counts"]["vram"], 0)
+        # entries 已有更大值时取 entries，绝不叠加 status
+        with open(os.environ["WB_VRAM_TIER_STATE"], "w", encoding="utf-8") as f:
+            json.dump({"entries": {"big": {"tier": "vram", "bytes": 900 * 1048576,
+                                           "path": os.path.join(self.root, "missing_vram_entry")}}}, f)
+        rep2 = m.enforce(dry_run=True)
+        self.assertEqual(rep2["bytes_mib"]["vram"], 900.0)
+
+    def test_v34_02a_copy_contents_error_records_src_dst_and_exception(self):
+        """V34-2a：_copy_contents 抛出权限异常 → 记录源/目标路径与 <=200 字符异常摘要。"""
+        m = self.m
+        src = os.path.join(self.root, "src_copy")
+        dst = os.path.join(self.root, "vram", "social", "qq", "Cache.tier_tmp")
+        os.makedirs(src)
+        with open(os.path.join(src, "blob.bin"), "wb") as f:
+            f.write(b"x")
+        with mock.patch.object(m.shutil, "copy2",
+                               side_effect=PermissionError(13, "Permission denied", src)):
+            self.assertFalse(m._copy_contents(src, dst))
+        detail = m._last_copy_error()
+        self.assertIn(src, detail)
+        self.assertIn(dst, detail)
+        self.assertIn("PermissionError", detail)
+        self.assertLessEqual(len(detail), 200)
+
+    def test_v34_03_status_missing_or_corrupt_falls_back_to_zero(self):
+        """V34-3：vramfs_status.json 缺失/损坏 → bytes_mib.vram 回退 0，不抛异常。"""
+        m = self.m
+        status = os.environ["WB_VRAM_TIER_STATUS"]
+        if os.path.exists(status):
+            os.remove(status)
+        rep = m.enforce(dry_run=True)
+        self.assertEqual(rep["bytes_mib"]["vram"], 0.0)
+        with open(status, "w", encoding="utf-8") as f:
+            f.write("{not-valid-json")
+        rep2 = m.enforce(dry_run=True)
+        self.assertEqual(rep2["bytes_mib"]["vram"], 0.0)
+
+
+    # --- V37 第 2 轮长路径错误诊断与心跳新鲜度门控逐实例回归 ---
+    def test_v37_01_long_paths_error_summary_puts_exception_first(self):
+        """V37-1：两侧 150+ 字符长容器路径注入 PermissionError / ENOSPC → 异常类型与 errno 最前、总长 <=400。"""
+        m = self.m
+        tail = ("/Library/Containers/com.tencent.xinWeChat.inst/Data/Documents/"
+                "xwechat_files/wxid_abcdef123456/cache/2026-12/Sns/segment/part"
+                "/subdir/deep/nested/level")
+        rel_tail = tail.lstrip("/")
+        src = os.path.join(self.root, "home", rel_tail, "Cache")
+        dst = os.path.join(self.vram, "显存社交数据", "wechat-inst", rel_tail, "Cache.tier_tmp")
+        self.assertGreater(len(src), 150)
+        self.assertGreater(len(dst), 150)
+        os.makedirs(src, exist_ok=True)
+        with open(os.path.join(src, "blob.bin"), "wb") as f:
+            f.write(b"X" * 128)
+        for exc, prefix, errno in (
+            (PermissionError(13, "Permission denied"), "PermissionError", "13"),
+            (OSError(28, "No space left on device"), "OSError(28,", "28"),
+        ):
+            with self.subTest(exc=prefix):
+                with mock.patch.object(m.shutil, "copy2", side_effect=exc):
+                    self.assertFalse(m._copy_contents(src, dst))
+                detail = m._last_copy_error()
+                self.assertTrue(detail.startswith(prefix), detail)
+                self.assertIn(errno, detail)
+                self.assertIn("..." + src[-80:], detail)
+                self.assertIn("..." + dst[-80:], detail)
+                self.assertLessEqual(len(detail), 400)
+
+    def test_v37_03_status_heartbeat_freshness_gates_data_mib(self):
+        """V37-3：心跳过期 + data_mib=708 → bytes_mib.vram=0；心跳新鲜 → 708.3（V34-01 不退化）。"""
+        m = self.m
+        status = os.environ["WB_VRAM_TIER_STATUS"]
+        now = time.time()
+        stale = {"daemon": True, "enabled": True, "mounted": True, "quota_mib": 1024.0,
+                 "used_mib": 0.0, "updated": now - 120, "heartbeat": now - 120,
+                 "data_mib": 708.311}
+        with open(status, "w", encoding="utf-8") as f:
+            json.dump(stale, f)
+        os.utime(status, (now - 120, now - 120))
+        rep = m.enforce(dry_run=True, now=now)
+        self.assertEqual(rep["bytes_mib"]["vram"], 0.0)
+        fresh = dict(stale, updated=now, heartbeat=now)
+        with open(status, "w", encoding="utf-8") as f:
+            json.dump(fresh, f)
+        os.utime(status, (now, now))
+        rep2 = m.enforce(dry_run=True, now=now)
+        self.assertEqual(rep2["bytes_mib"]["vram"], 708.3)
+
+
 class VramSocialTierTests(unittest.TestCase):
     """T21–T24：QQ/微信缓存图片、朋友圈广告图、不重要日志入显存逐实例覆盖。"""
 
@@ -1048,6 +1148,66 @@ class VramSocialTierTests(unittest.TestCase):
         smap = json.load(open(t.social_map_path(), encoding="utf-8"))
         self.assertTrue(any(v.get("direct") and "HttpResource" in v.get("rel", "")
                             for v in smap.values() if isinstance(v, dict)))
+
+
+    def test_v34_02_copy_error_diagnostic_prefix(self):
+        """V34-2：_copy_contents 权限异常 → errors 含「复制到显存失败」前缀+源/目标路径+<=200 字符摘要。"""
+        t = self.tier
+        short = tempfile.mkdtemp(prefix="v", dir="/tmp")
+        self.addCleanup(shutil.rmtree, short, ignore_errors=True)
+        src = os.path.join(short, "s", "Cache")
+        vroot = os.path.join(short, "v")
+        os.makedirs(src)
+        with open(os.path.join(src, "blob.bin"), "wb") as f:
+            f.write(b"X" * 1024)
+        cand = {"path": src, "rkey": "qq", "rel": "Cache", "kind": "cache",
+                "key": "qq_cache", "category": "缓存", "root": None}
+        back = os.path.join(short, "b", "qq", "Cache")
+        stub = mock.Mock(roots=lambda: [], identity_running_map=lambda roots: {},
+                         is_linked=lambda src, rel: False,
+                         ram_of=lambda root, rel: src,
+                         backing_of=lambda root, rel: back)
+        real_copy2 = t.shutil.copy2
+
+        def deny(src_path, dst_path, *a, **kw):
+            if str(dst_path).startswith(vroot):
+                raise PermissionError(13, "Permission denied", src_path)
+            return real_copy2(src_path, dst_path, *a, **kw)
+
+        with mock.patch.object(t, "_tier_social_mod_cached", return_value=stub), \
+             mock.patch.object(t, "social_candidate_entries", return_value=[cand]), \
+             mock.patch.object(t, "social_vram_root", return_value=vroot), \
+             mock.patch.object(t.shutil, "copy2", side_effect=deny):
+            rep = t.social_enforce(dry_run=False, active=True)
+        errs = [msg for _, msg in rep["errors"] if msg.startswith("复制到显存失败 ")]
+        self.assertTrue(errs, rep["errors"])
+        detail = errs[0].split("复制到显存失败 ", 1)[1]
+        self.assertIn(src, detail)
+        self.assertIn(os.path.join(vroot, "qq", "Cache.tier_tmp"), detail)
+        self.assertIn("PermissionError", detail)
+        self.assertLessEqual(len(detail), 200)
+
+    def test_v37_02_real_long_container_paths_error_prefix_first(self):
+        """V37-2：真实长容器路径（两侧 150+ 字符）社交迁移失败 → errors 前缀 + 异常类型/errno 置顶、<=400。"""
+        t = self.tier
+        src = self.wx_pic
+        vroot = t.social_vram_root()
+        self.assertGreater(len(src), 150)
+        real_copy2 = t.shutil.copy2
+
+        def deny(src_path, dst_path, *a, **kw):
+            if str(dst_path).startswith(vroot):
+                raise OSError(28, "No space left on device")
+            return real_copy2(src_path, dst_path, *a, **kw)
+
+        with mock.patch.object(t.shutil, "copy2", side_effect=deny):
+            rep = t.social_enforce(dry_run=False, active=True)
+        errs = [msg for _, msg in rep["errors"] if msg.startswith("复制到显存失败 ")]
+        self.assertTrue(errs, rep["errors"])
+        detail = errs[0].split("复制到显存失败 ", 1)[1]
+        self.assertTrue(detail.startswith("OSError(28,"), detail)
+        self.assertIn("..." + src[-80:], detail)
+        self.assertLessEqual(len(detail), 400)
 
 
 if __name__ == "__main__":

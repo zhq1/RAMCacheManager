@@ -895,8 +895,31 @@ def _target_for(key, tier):
     return os.path.join(ram_mnt(), RAM_DIR, key)
 
 
+_COPY_LAST_ERROR = ""
+
+
+def _tail80(path):
+    """长路径仅保留尾部 80 字符，避免挤出异常类型与 errno。"""
+    s = str(path)
+    return ("..." + s[-80:]) if len(s) > 80 else s
+
+
+def _set_copy_error(e, src, dst):
+    """异常 %r 置于最前，src/dst 各留尾部 80 字符，总长上限 400。"""
+    global _COPY_LAST_ERROR
+    _COPY_LAST_ERROR = ("%r | src=%s dst=%s" % (e, _tail80(src), _tail80(dst)))[:400]
+    return _COPY_LAST_ERROR
+
+
+def _last_copy_error():
+    """返回最近一次复制失败的异常摘要与路径尾部（限 400 字符）。"""
+    return _COPY_LAST_ERROR[:400]
+
+
 def _copy_contents(src, dst):
     """把 src 目录内容复制到 dst（dst 已存在则合并）；返回是否成功。保留符号链接与 mtime。"""
+    global _COPY_LAST_ERROR
+    _COPY_LAST_ERROR = ""
     os.makedirs(dst, exist_ok=True)
     try:
         for entry in os.listdir(src):
@@ -917,6 +940,7 @@ def _copy_contents(src, dst):
                     shutil.copy2(s, d)
         return True
     except (OSError, shutil.Error) as e:
+        _set_copy_error(e, src, dst)
         log_line("copy %s -> %s failed: %r" % (src, dst, e))
         return False
 
@@ -1688,6 +1712,8 @@ def _social_copy_to(target, src, reuse=False):
     reuse=True 时若目标已存在且有数据（上次中断已复制完成），直接复用，
     避免重复复制与重复清理，实现中断后可幂等收敛。
     """
+    global _COPY_LAST_ERROR
+    _COPY_LAST_ERROR = ""
     if reuse and os.path.isdir(target) and not os.path.islink(target) and _target_has_data(target):
         return True
     tmp = target + ".tier_tmp"
@@ -1701,15 +1727,23 @@ def _social_copy_to(target, src, reuse=False):
                 tmp = cand
                 break
         else:
+            _COPY_LAST_ERROR = ("临时位清理失败 | tmp=%s" % _tail80(tmp))[:400]
+            log_line(_COPY_LAST_ERROR)
             return False
     if not _copy_contents(src, tmp):
         _remove_tree(tmp)
         return False
     if os.path.lexists(target):
         _remove_tree(target)
+        if os.path.lexists(target):
+            _COPY_LAST_ERROR = ("目标清理失败 | target=%s" % _tail80(target))[:400]
+            log_line(_COPY_LAST_ERROR)
+            return False
     try:
         os.rename(tmp, target)
-    except OSError:
+    except OSError as e:
+        _set_copy_error(e, tmp, target)
+        log_line(_COPY_LAST_ERROR)
         if not _copy_contents(tmp, target):
             _remove_tree(tmp)
             return False
@@ -1908,7 +1942,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 actions.append((key, "disk->vram(direct)", "plan"))
                 continue
             if not _social_copy_to(target, src, reuse=True):
-                errors.append((key, "复制到显存失败"))
+                errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
                 continue
             bak = src + ".wb_direct_bak"
             tmp = src + ".wb_direct_tmp"
@@ -2007,7 +2041,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         if not os.path.isdir(cur):
             continue
         if not _social_copy_to(target, cur):
-            errors.append((key, "复制到显存失败"))
+            errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
             continue
         backup = None
         try:
@@ -2362,6 +2396,16 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
         h = e.get("heat")
         if h in learn_counts:
             learn_counts[h] += 1
+    # 显存社交数据由 social 模块直接写入显存卷、不进入 entries；
+    # 仅显存激活时取 entries 汇总与守护 data_mib 的较大值，避免重复计量且真实显存用量不再误报 0。
+    data_mib = 0.0
+    if active:
+        try:
+            _sv = _status_cached(now)
+            data_mib = float(_sv.get("data_mib") or 0.0) if isinstance(_sv, dict) else 0.0
+        except (TypeError, ValueError):
+            data_mib = 0.0
+    tier_bytes["vram"] = max(tier_bytes["vram"], data_mib)
     learn_counts["realtime"] = sum(1 for e in entries.values()
                                    if isinstance(e, dict) and e.get("realtime"))
     disc = _load_json(discover_path(), {})

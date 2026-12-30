@@ -2326,5 +2326,198 @@ class PartitionTests(unittest.TestCase):
             self.m.RUN = orig_run
 
 
+    # --- V33-3/4/5 托管 dest 续传合并逐实例回归 ---
+    def _w(self, path, text, mtime):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_v33_03_do_migrate_resume_managed_dest_preserves_newer(self):
+        """V33-3：托管 dest 非空且条目与 src 匹配 → 续传成功；dest 较新保留、src 较新覆盖。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        base = time.time() - 2000.0
+        self._w(os.path.join(src, "dest_newer.txt"), "src_old", base + 50)
+        self._w(os.path.join(src, "src_newer.txt"), "src_new", base + 200)
+        self._w(os.path.join(src, "only_src.txt"), "from_src", base)
+        self._w(os.path.join(dest, "dest_newer.txt"), "dest_new", base + 200)
+        self._w(os.path.join(dest, "src_newer.txt"), "dest_old", base + 50)
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": src, "dest": dest, "vol_key": "qq"}
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self._tree(dest), {
+            "dest_newer.txt": "dest_new",
+            "src_newer.txt": "src_new",
+            "only_src.txt": "from_src",
+        })
+        self.assertTrue(os.path.islink(src))
+        self.assertEqual(os.readlink(src), dest)
+
+    def test_v33_04_do_migrate_rejects_unknown_foreign_file(self):
+        """V33-4：托管 dest 含未知外来文件 → 仍返回 destination not empty。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        base = time.time() - 2000.0
+        self._w(os.path.join(src, "a.txt"), "from_src", base)
+        self._w(os.path.join(dest, "a.txt"), "from_dest", base)
+        self._w(os.path.join(dest, "foreign.txt"), "user_data", base)
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": src, "dest": dest, "vol_key": "qq"}
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "destination not empty")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "foreign.txt")))
+        self.assertTrue(os.path.isdir(src))
+        self.assertFalse(os.path.islink(src))
+
+    def test_v33_05_move_linked_dir_resume_keeps_newer_and_relinks(self):
+        """V33-5：_move_linked_dir 托管 dest 续传 → 成功、较新 dest 保留且软链改指向 dest。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        rp = os.path.join(self.m.SHARED_MNT, key)
+        link = os.path.join(self.tmp, "src", "qq_caches_link")
+        base = time.time() - 2000.0
+        self._w(os.path.join(rp, "dest_newer.txt"), "src_old", base + 50)
+        self._w(os.path.join(rp, "rp_newer.txt"), "rp_new", base + 200)
+        self._w(os.path.join(dest, "dest_newer.txt"), "dest_new", base + 200)
+        self._w(os.path.join(dest, "rp_newer.txt"), "dest_old", base + 50)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(rp, link)
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": link, "dest": dest, "vol_key": "qq"}
+        t = {"key": key, "src": link, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._move_linked_dir(t, "qq", dest, rp, idx)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), dest)
+        self.assertEqual(self._tree(dest), {
+            "dest_newer.txt": "dest_new",
+            "rp_newer.txt": "rp_new",
+        })
+        self.assertEqual(os.listdir(rp), [])
+
+    # --- V36 第 2 轮安全续传逐实例回归 ---
+    def test_v36_01_type_mismatch_file_vs_dir_refuses_and_keeps_both(self):
+        """V36-1：file vs dir 类型不匹配 → _resumable_dest 拒绝续传，任一侧均不被删除。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        base = time.time() - 2000.0
+        self._w(os.path.join(src, "entry"), "src-file", base)
+        self._w(os.path.join(dest, "entry", "inner.txt"), "dest-dir-file", base)
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": src, "dest": dest, "vol_key": "qq"}
+        self.assertFalse(self.m._resumable_dest(dest, key, src, idx))
+        self.m._merge_move_preserve_newer(os.path.join(src, "entry"), os.path.join(dest, "entry"))
+        self.assertTrue(os.path.isfile(os.path.join(src, "entry")))
+        self.assertTrue(os.path.isdir(os.path.join(dest, "entry")))
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "destination not empty")
+        self.assertEqual(self._tree(src), {"entry": "src-file"})
+        self.assertEqual(self._tree(dest), {"entry/inner.txt": "dest-dir-file"})
+
+    def test_v36_02_type_mismatch_dir_vs_symlink_refuses_and_keeps_both(self):
+        """V36-2：dir vs symlink 类型不匹配 → _resumable_dest 拒绝续传，任一侧均不被删除。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        outside = os.path.join(self.tmp, "outside_link_target")
+        base = time.time() - 2000.0
+        self._w(os.path.join(src, "entry", "inner.txt"), "src-dir-file", base)
+        self._w(os.path.join(outside, "inside.txt"), "outside-file", base)
+        os.makedirs(dest, exist_ok=True)
+        os.symlink(outside, os.path.join(dest, "entry"))
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": src, "dest": dest, "vol_key": "qq"}
+        self.assertFalse(self.m._resumable_dest(dest, key, src, idx))
+        self.m._merge_move_preserve_newer(os.path.join(src, "entry"), os.path.join(dest, "entry"))
+        self.assertTrue(os.path.isdir(os.path.join(src, "entry")))
+        self.assertTrue(os.path.islink(os.path.join(dest, "entry")))
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "destination not empty")
+        self.assertEqual(self._tree(src), {"entry/inner.txt": "src-dir-file"})
+        self.assertTrue(os.path.isfile(os.path.join(outside, "inside.txt")))
+
+    def test_v36_03_unregistered_interrupted_first_migration_resumes(self):
+        """V36-3：未登记但位于 part_root() 下的中断首次迁移 dest（src 子集、无外来内容）→ 可续传。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        base = time.time() - 2000.0
+        self._w(os.path.join(src, "a.txt"), "src-a", base + 200)
+        self._w(os.path.join(src, "b.txt"), "src-b", base)
+        self._w(os.path.join(src, "sub", "c.txt"), "src-c", base)
+        self._w(os.path.join(dest, "a.txt"), "dest-a", base + 50)
+        idx = self.m.load_index()
+        self.assertNotIn(key, idx["targets"])
+        self.assertTrue(self.m._resumable_dest(dest, key, src, idx))
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self._tree(dest), {
+            "a.txt": "src-a", "b.txt": "src-b", "sub/c.txt": "src-c",
+        })
+        self.assertTrue(os.path.islink(src))
+        self.assertEqual(os.readlink(src), dest)
+
+    def test_v36_04_same_second_same_size_conflict_keeps_src_copy(self):
+        """V36-4：同秒同大小冲突 → src 保留为 *.conflict，不静默丢弃。"""
+        base = time.time() - 2000.0
+        src = os.path.join(self.tmp, "conflict_src")
+        dest = os.path.join(self.tmp, "conflict_dest")
+        sf = self._w(os.path.join(src, "c.txt"), "AAAA", base)
+        df = self._w(os.path.join(dest, "c.txt"), "BBBB", base)
+        self.m._merge_move_preserve_newer(sf, df)
+        self.assertTrue(os.path.isfile(df))
+        with open(df, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "BBBB")
+        conflict = sf + ".conflict"
+        self.assertTrue(os.path.isfile(conflict))
+        with open(conflict, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "AAAA")
+        self.assertFalse(os.path.lexists(sf))
+
+    def test_v36_05_symlink_target_mismatch_refuses_overwrite(self):
+        """V36-5：symlink 目标不同 → _resumable_dest 拒绝续传，双方软链不被覆盖。"""
+        v = self._make_vol("qq")
+        key = "qq_caches"
+        dest = os.path.join(v["mount"], key)
+        src = os.path.join(self.tmp, "src", key)
+        target_a = os.path.join(self.tmp, "target_a")
+        target_b = os.path.join(self.tmp, "target_b")
+        os.makedirs(target_a)
+        os.makedirs(target_b)
+        os.makedirs(src, exist_ok=True)
+        os.makedirs(dest, exist_ok=True)
+        os.symlink(target_a, os.path.join(src, "inner"))
+        os.symlink(target_b, os.path.join(dest, "inner"))
+        idx = self.m.load_index()
+        idx["targets"][key] = {"src": src, "dest": dest, "vol_key": "qq"}
+        self.assertFalse(self.m._resumable_dest(dest, key, src, idx))
+        t = {"key": key, "src": src, "backing": os.path.join(self.tmp, "backing", key), "app": "qq"}
+        r = self.m._do_migrate(t, "qq", dest, idx)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "destination not empty")
+        self.assertEqual(os.readlink(os.path.join(src, "inner")), target_a)
+        self.assertEqual(os.readlink(os.path.join(dest, "inner")), target_b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

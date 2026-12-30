@@ -314,54 +314,149 @@ smart_clean() {
   return 0
 }
 
-# 清理旧版布局残留：$MNT/Apps 下未被任何托管软链/目标引用的历史副本（迁到分区后遗留，
+# 清理旧版布局残留：$MNT/Apps 下确无引用且超过 24h 无写入的历史副本（迁到分区后遗留，
 # 曾占用共享卷约 49MiB 导致 80MiB 卷 100% 写满）。只删确实无人引用的普通目录，不碰软链与当前目标。
+# 活跃性保护（目录/子目录/文件/软链 lstat mtime）与托管键保护（配置/ram_apps 状态登记的键）避免误删活跃目录；
+# 判定与删除在同一 Python 子进程内完成，消除 plan→rm 的 TOCTOU。
 purge_legacy_shared_apps() {
-  local apps="$MNT/Apps" e base refs="" removed=0 freed_kb=0 kb
+  local apps="$MNT/Apps" out e removed=0 freed_kb=0 kb
   [ -d "$apps" ] || return 0
-  refs="$("$PY" -B - <<'PYREF' 2>/dev/null
-import json, os
+  out="$("$PY" -B - "$apps" <<'PYREF' 2>/dev/null
+import json, os, shutil, stat, sys, time
+apps = sys.argv[1]
 home = os.path.expanduser("~")
 ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
-out = []
+refs, keys = set(), set()
+idx, st = {}, {}
 try:
     idx = json.load(open(os.path.join(ram_home, "partition_index.json"), encoding="utf-8"))
-    for e in (idx.get("targets") or {}).values():
-        if isinstance(e, dict) and e.get("src"):
-            out.append(e["src"])
 except Exception:
     pass
 try:
     st = json.load(open(os.path.join(ram_home, "settings.json"), encoding="utf-8"))
-    for meta in (st.get("user_folders") or {}).values():
-        if isinstance(meta, dict) and meta.get("path"):
-            out.append(os.path.expanduser(str(meta["path"])))
 except Exception:
     pass
-for p in out:
+if isinstance(idx, dict):
+    target_map = idx.get("targets") if isinstance(idx.get("targets"), dict) else {}
+    keys.update(str(k) for k in target_map.keys())
+    for e in target_map.values():
+        if isinstance(e, dict) and e.get("src"):
+            p = os.path.expanduser(str(e["src"]))
+            if os.path.islink(p):
+                refs.add(os.path.realpath(p))
+            if e.get("dest"):
+                keys.add(os.path.basename(str(e["dest"])))
+if isinstance(st, dict):
+    uf = st.get("user_folders") if isinstance(st.get("user_folders"), dict) else {}
+    keys.update(str(k) for k in uf.keys())
+    for meta in uf.values():
+        if isinstance(meta, dict) and meta.get("path"):
+            p = os.path.expanduser(str(meta["path"]))
+            if os.path.islink(p):
+                refs.add(os.path.realpath(p))
+# ram_apps 状态中登记的活跃键（兼容中文日志目录与独立 state 文件）
+state_files = ["logs/ram_apps.state", "日志/ram_apps.state", "ram_apps_state.json"]
+env_state = os.environ.get("WB_RAM_APPS_STATE")
+if env_state:
+    state_files.insert(0, env_state)
+for rel in state_files:
     try:
-        if os.path.islink(p):
-            print(os.path.realpath(p))
+        d = json.load(open(rel if os.path.isabs(rel) else os.path.join(ram_home, rel), encoding="utf-8"))
+    except Exception:
+        continue
+    containers = [d] if isinstance(d, dict) else []
+    if isinstance(d, dict):
+        containers += [d.get(k) for k in ("targets", "links", "active", "apps", "volumes")]
+    for c in containers:
+        if isinstance(c, dict):
+            keys.update(str(k) for k in c.keys())
+            for v in c.values():
+                if isinstance(v, dict) and v.get("key"):
+                    keys.add(str(v["key"]))
+    if isinstance(d, dict):
+        for k in ("active_keys", "keys", "managed_keys"):
+            v = d.get(k)
+            if isinstance(v, (list, tuple, dict)):
+                keys.update(str(x) for x in v)
+    elif isinstance(d, list):
+        for x in d:
+            if isinstance(x, dict):
+                for k in ("key", "name", "id"):
+                    if x.get(k):
+                        keys.add(str(x[k]))
+cutoff = time.time() - 86400.0
+
+def recent(p):
+    try:
+        return os.lstat(p).st_mtime >= cutoff
     except OSError:
-        pass
+        return False
+
+def protected_base(base):
+    short = base
+    for prefix in ("user_auto_", "user_", "dev_auto_", "dev_"):
+        if short.startswith(prefix):
+            short = short[len(prefix):]
+            break
+    return (base in keys or short in keys or
+            ("user_auto_" + short) in keys or ("user_" + short) in keys)
+
+try:
+    names = sorted(os.listdir(apps))
+except OSError:
+    names = []
+for base in names:
+    e = os.path.join(apps, base)
+    try:
+        if os.path.islink(e) or not os.path.isdir(e):
+            continue
+        if os.path.realpath(e) in refs or protected_base(base):
+            continue
+        # 活跃性保护：目录自身、子目录、普通文件与符号链接的 lstat mtime 均在 24h 前才可回收
+        active, total = recent(e), 0
+        for dp, dirs, fn in os.walk(e, followlinks=False):
+            for d in dirs:
+                if recent(os.path.join(dp, d)):
+                    active = True
+                    break
+            if active:
+                break
+            for name in fn:
+                p = os.path.join(dp, name)
+                try:
+                    s = os.lstat(p)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode):
+                    total += s.st_size
+                if s.st_mtime >= cutoff:
+                    active = True
+                    break
+            if active:
+                break
+        if active:
+            continue
+        # 删除前同一进程内二次复核引用与托管键，随后立即删除（无 plan→rm 时间窗）
+        if os.path.islink(e) or not os.path.isdir(e) or os.path.realpath(e) in refs or protected_base(base):
+            continue
+        shutil.rmtree(e, ignore_errors=True)
+        if not os.path.lexists(e):
+            print("%d\t%s" % (total // 1024, e))
+    except OSError:
+        continue
 PYREF
 )"
-  for e in "$apps"/*; do
-    [ -e "$e" ] || continue
-    [ -L "$e" ] && continue
-    base="$(basename "$e")"
-    if printf '%s\n' "$refs" | grep -Fq -- "$(cd "$e" 2>/dev/null && pwd -P)"; then
-      continue
-    fi
-    kb="$(du -sk "$e" 2>/dev/null | awk '{print $1}')"
-    if /bin/rm -rf -- "$e" 2>/dev/null; then
+  if [ -n "$out" ]; then
+    while IFS=$'\t' read -r kb e; do
+      [ -n "$e" ] || continue
       removed=$((removed + 1))
       freed_kb=$((freed_kb + $(mib_or_zero "${kb:-0}")))
-    fi
-  done
+      log "清理旧版共享卷 Apps 残留：移除 ${e}，释放 $((kb / 1024)) MiB"
+    done <<< "$out"
+  fi
   rmdir "$apps" 2>/dev/null || true
   if [ "$removed" -gt 0 ]; then
-    log "清理旧版共享卷 Apps 残留：移除 ${removed} 个无引用目录，释放 $((freed_kb / 1024)) MiB"
+    log "清理旧版共享卷 Apps 残留：合计移除 ${removed} 个无引用目录，释放 $((freed_kb / 1024)) MiB"
   fi
   return 0
 }

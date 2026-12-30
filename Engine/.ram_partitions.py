@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -273,6 +274,114 @@ def _merge_move(src_path, dst_path):
     shutil.move(src_path, dst_path)
 
 
+def _resumable_dest(dest, tkey, src, idx):
+    """判断非空 dest 是否为本系统托管、且仅含 src 对应残留的中断迁移目录。
+
+    只要 dest 位于 part_root() 下、递归相对路径集合与类型均与 src 匹配（无未知外来内容），
+    即使尚未登记到 idx["targets"]（中断的首次迁移）也允许续传。
+    """
+    if not _under(dest, [part_root()]):
+        return False
+
+    def _subset(src_dir, dst_dir):
+        try:
+            src_names = set(os.listdir(src_dir))
+            dst_names = {n for n in os.listdir(dst_dir) if n not in _FS_NOISE}
+        except OSError:
+            return False
+        if not dst_names.issubset(src_names):
+            return False
+        for name in dst_names:
+            sp, dp = os.path.join(src_dir, name), os.path.join(dst_dir, name)
+            try:
+                ss, ds = os.lstat(sp), os.lstat(dp)
+            except OSError:
+                return False
+            sk, dk = stat.S_IFMT(ss.st_mode), stat.S_IFMT(ds.st_mode)
+            if sk != dk:
+                return False
+            if sk == stat.S_IFDIR:
+                if not _subset(sp, dp):
+                    return False
+            elif sk == stat.S_IFLNK:
+                try:
+                    if os.readlink(sp) != os.readlink(dp):
+                        return False
+                except OSError:
+                    return False
+        return True
+
+    return _subset(src, dest)
+
+
+def _merge_move_preserve_newer(src_path, dst_path):
+    """迁移续传合并：先校验类型，dest 更新者保留，同秒同大小保留两侧冲突副本。"""
+    if not os.path.lexists(src_path):
+        return
+    if not os.path.lexists(dst_path):
+        _merge_move(src_path, dst_path)
+        return
+    try:
+        ss, ds = os.lstat(src_path), os.lstat(dst_path)
+    except OSError:
+        return
+    sk, dk = stat.S_IFMT(ss.st_mode), stat.S_IFMT(ds.st_mode)
+    if sk != dk:
+        # 类型不匹配（dir/file/symlink）：绝不调用 rmtree/_merge_move 删除任一侧
+        return
+    if sk == stat.S_IFDIR:
+        try:
+            names = os.listdir(src_path)
+        except OSError:
+            return
+        for name in names:
+            if name in _FS_NOISE:
+                continue
+            _merge_move_preserve_newer(os.path.join(src_path, name),
+                                       os.path.join(dst_path, name))
+        try:
+            os.rmdir(src_path)
+        except OSError:
+            pass
+        return
+    # 叶子分支：仅处理同类型的普通文件或符号链接
+    if sk == stat.S_IFLNK:
+        try:
+            same_target = os.readlink(src_path) == os.readlink(dst_path)
+        except OSError:
+            return
+        if same_target:
+            try:
+                os.unlink(src_path)
+            except OSError:
+                pass
+            return
+        newer = ss.st_mtime > ds.st_mtime
+    else:
+        newer = (ss.st_mtime > ds.st_mtime or
+                 (ss.st_mtime == ds.st_mtime and ss.st_size > ds.st_size))
+    if ss.st_mtime == ds.st_mtime and ss.st_size == ds.st_size:
+        # 同秒同大小：保留两侧，将 src 移到同目录 *.conflict 副本，绝不静默删除
+        cand = src_path + ".conflict"
+        n = 1
+        while os.path.lexists(cand):
+            cand = "%s.conflict.%d" % (src_path, n)
+            n += 1
+        try:
+            shutil.move(src_path, cand)
+        except (OSError, shutil.Error):
+            pass
+        return
+    if newer:
+        _merge_move(src_path, dst_path)
+    else:
+        # dest 已是较新版本，仅清理 src 的旧副本
+        try:
+            os.unlink(src_path)
+        except OSError:
+            pass
+
+
 def _merge_copy(src_path, dst_path):
     """RAM→RAM 严格复制；任何文件失败都必须抛出，调用方不得卸载唯一完整副本。"""
     _merge_copy_inner(src_path, dst_path)
@@ -345,10 +454,15 @@ def _do_migrate(t, vol_key, dest, idx, src_override=None):
         return {"ok": False, "error": "source missing", "src": actual}
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     if os.path.isdir(dest) and os.listdir(dest):
-        return {"ok": False, "error": "destination not empty", "dest": dest}
-    os.makedirs(dest, exist_ok=True)
-    for entry in os.listdir(actual):
-        _merge_move(os.path.join(actual, entry), os.path.join(dest, entry))
+        if not _resumable_dest(dest, tkey, actual, idx):
+            return {"ok": False, "error": "destination not empty", "dest": dest}
+        # 托管目标中断迁移残留：逐 entry 续传合并且不覆盖 dest 中更新的文件
+        for entry in os.listdir(actual):
+            _merge_move_preserve_newer(os.path.join(actual, entry), os.path.join(dest, entry))
+    else:
+        os.makedirs(dest, exist_ok=True)
+        for entry in os.listdir(actual):
+            _merge_move(os.path.join(actual, entry), os.path.join(dest, entry))
     if os.path.isdir(actual) and not os.listdir(actual):
         try:
             os.rmdir(actual)
@@ -723,10 +837,14 @@ def _move_linked_dir(t, vol_key, dest, rp, idx):
         return {"ok": True, "already_linked": True, "src": src, "dest": dest, "vol_key": vol_key}
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     if os.path.isdir(dest) and os.listdir(dest):
-        return {"ok": False, "error": "destination not empty", "dest": dest}
-    os.makedirs(dest, exist_ok=True)
-    for entry in os.listdir(rp):
-        _merge_move(os.path.join(rp, entry), os.path.join(dest, entry))
+        if not _resumable_dest(dest, tkey, rp, idx):
+            return {"ok": False, "error": "destination not empty", "dest": dest}
+        for entry in os.listdir(rp):
+            _merge_move_preserve_newer(os.path.join(rp, entry), os.path.join(dest, entry))
+    else:
+        os.makedirs(dest, exist_ok=True)
+        for entry in os.listdir(rp):
+            _merge_move(os.path.join(rp, entry), os.path.join(dest, entry))
     _relink(src, dest)
     entry = {"src": src, "dest": dest, "vol_key": vol_key, "app_key": t.get("app") or vol_key,
              "name": t.get("name") or tkey, "size_mib": round(_tree_mib(dest), 2),

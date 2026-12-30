@@ -6590,7 +6590,7 @@ print("SHARED_METRICS_DEDUP_OK")
                        '.pickerStyle(.menu)',
                        'accessibilityIdentifier("procLiveMetricPicker")',
                        'accessibilityIdentifier("procLiveContext")',
-                       '内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写'):
+                       r'内核 ioreg \(cache.procLiveMetric == "physical" ? "物理盘" : "内存盘")真实写'):
             self.assertIn(needle, core, needle)
         picker = core.split('accessibilityIdentifier("procLiveMetricPicker")')[0]
         self.assertIn('Text("真实硬盘读写").tag("physical")', picker)
@@ -6842,8 +6842,8 @@ class TestVirtualMemoryCards(unittest.TestCase):
         card = src.split("private func heroCard(")[1].split("private func ")[0]
         # 统一图标磁贴四格：内存盘 / Swap / 物理内存 / 显存卷（含进度与状态）
         for needle in ("已用", "剩余", "总计 ", "Swap", "压缩 ", "占用", "内存盘",
-                       "读 \(fmtRate(m.swapReadRateMiBps))", "写 \(fmtRate(m.swapWriteRateMiBps))",
-                       "可用 \(fmtMiB(m.memAvailMiB)) / \(fmtMiB(m.physMiB))",
+                       r"读 \(fmtRate(m.swapReadRateMiBps))", r"写 \(fmtRate(m.swapWriteRateMiBps))",
+                       r"可用 \(fmtMiB(m.memAvailMiB)) / \(fmtMiB(m.physMiB))",
                        "MetricTile(", "heroTileMem", "heroTileSwap", "heroTilePhys", "heroTileVram",
                        "显存卷", "vramValue", "vramDetail", "vramVol",
                        "Swap 排行", "metricsState.swapTop.prefix(4)",

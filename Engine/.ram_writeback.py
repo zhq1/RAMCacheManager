@@ -17,8 +17,7 @@
   DiskProcessHistory/YYYY-MM-DD.json（按进程历史）。
 """
 import argparse
-import ctypes
-import ctypes.util
+import ctypes, ctypes.util
 import fcntl
 import importlib.util
 import json

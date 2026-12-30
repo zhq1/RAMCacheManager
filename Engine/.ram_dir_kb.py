@@ -9,8 +9,7 @@ import json
 import os
 import re
 import sys
-import urllib.parse
-import urllib.request
+import urllib.parse, urllib.request
 
 # (正则, 用途, 建议, 置信度) —— 匹配对象为小写路径 + 名称 + 文件类型
 RULES = [

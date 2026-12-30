@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -837,6 +838,149 @@ class TestChromeDownloadMmapGuard(unittest.TestCase):
                 out, _ = self._bash('read_state; chrome_min_tier_mib',
                                     {"WB_RAM_PEAK_TOTAL_MIB": str(peak)})
                 self.assertEqual(int(out.splitlines()[-1]), want)
+
+
+class TestPurgeLegacySharedApps(unittest.TestCase):
+    """V32：purge_legacy_shared_apps 逐实例保护与孤儿清理（全隔离到临时 HOME/MNT）。"""
+
+    SCRIPT = os.path.join(ROOT, "Scripts", "chrome_ram_disk.sh")
+
+    def _run_purge(self):
+        tmp = tempfile.mkdtemp(prefix="wb_purge_apps_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env = os.environ.copy()
+        home = os.path.join(tmp, "home")
+        mnt = os.path.join(tmp, "mnt")
+        apps = os.path.join(mnt, "Apps")
+        env["HOME"] = home
+        env["WB_RAM_HOME"] = home
+        env["WB_RAM_MNT"] = mnt
+        env["WB_RAM_STATE_FILE"] = os.path.join(tmp, "state")
+        env["WB_RAM_TEST_NO_CHROME"] = "1"
+        os.makedirs(apps, exist_ok=True)
+        os.makedirs(home, exist_ok=True)
+        old = time.time() - 48 * 3600
+        now = time.time()
+
+        def old_file(path, data=b"stale"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+            os.utime(path, (old, old))
+            return path
+
+        # 实例 1：24h 内普通文件 mtime 更新的活跃目录
+        active = os.path.join(apps, "active_recent")
+        old_file(os.path.join(active, "old.bin"))
+        fresh = os.path.join(active, "fresh.bin")
+        with open(fresh, "wb") as f:
+            f.write(b"active")
+        os.utime(fresh, (now, now))
+        # 实例 2：三处托管配置/状态登记的活跃键
+        for name in ("managed_idx", "managed_set", "managed_state"):
+            old_file(os.path.join(apps, name, "blob.bin"))
+        with open(os.path.join(home, "partition_index.json"), "w", encoding="utf-8") as f:
+            json.dump({"targets": {"managed_idx": {"dest": "unused"}}}, f)
+        with open(os.path.join(home, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"user_folders": {"managed_set": {"enabled": True}}}, f)
+        os.makedirs(os.path.join(home, "logs"), exist_ok=True)
+        with open(os.path.join(home, "logs", "ram_apps.state"), "w", encoding="utf-8") as f:
+            json.dump({"active_keys": ["managed_state"]}, f)
+        # 实例 3：>24h 无引用无托管键的孤儿目录（目录自身 mtime 也须 >24h）
+        orphan = os.path.join(apps, "legacy_orphan")
+        old_file(os.path.join(orphan, "stale.bin"), b"O" * 2048)
+        os.utime(orphan, (old, old))
+        # 实例 4：空目录且无引用（目录自身 mtime >24h）
+        empty = os.path.join(apps, "legacy_empty")
+        os.makedirs(empty, exist_ok=True)
+        os.utime(empty, (old, old))
+        # 实例 5：软链（指向 Apps 之外的隔离目录，不得跟随删除）
+        outside = os.path.join(home, "outside")
+        old_file(os.path.join(outside, "keep.bin"), b"keep")
+        link = os.path.join(apps, "a_link")
+        os.symlink(outside, link)
+        # 实例 6：目录自身 mtime=now 但内部文件 48h 旧 → 活跃保护
+        dir_mtime_recent = os.path.join(apps, "dir_mtime_recent")
+        old_file(os.path.join(dir_mtime_recent, "stale.bin"))
+        os.utime(dir_mtime_recent, (now, now))
+        # 实例 7：仅含软链（软链 lstat mtime 新鲜，目标内容为 48h 旧）的目录 → 保留且不跟随删除
+        old_target = os.path.join(home, "old_target")
+        old_file(os.path.join(old_target, "stale.bin"), b"old-target")
+        symlink_dir = os.path.join(apps, "symlink_only_dir")
+        os.makedirs(symlink_dir, exist_ok=True)
+        inner_link = os.path.join(symlink_dir, "inner_link")
+        os.symlink(old_target, inner_link)
+        os.utime(symlink_dir, (old, old))
+
+        code = 'SRC="$1"; set -- testonly; source "$SRC" "$@"; purge_legacy_shared_apps'
+        r = subprocess.run(["bash", "-c", code, "_", self.SCRIPT],
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log_path = os.path.join(home, "logs", "chrome_ram_disk.log")
+        if os.path.isfile(log_path):
+            with open(log_path, encoding="utf-8") as f:
+                log = f.read()
+        else:
+            log = ""
+        self.dir_mtime_recent = dir_mtime_recent
+        self.symlink_dir = symlink_dir
+        self.inner_link = inner_link
+        self.old_target = old_target
+        return log, apps, active, orphan, empty, link, outside
+
+    def test_v32_01_active_mtime_dir_preserved(self):
+        """V32-1：24h 内有普通文件 mtime 更新的活跃目录 → 保留。"""
+        log, apps, active, _, _, _, _ = self._run_purge()
+        self.assertTrue(os.path.isdir(active))
+        self.assertTrue(os.path.isfile(os.path.join(active, "fresh.bin")))
+        self.assertNotIn(active, log)
+
+    def test_v32_02_managed_key_dirs_preserved(self):
+        """V32-2：basename 命中 partition_index / settings / ram_apps.state 活跃键 → 保留。"""
+        log, apps, _, _, _, _, _ = self._run_purge()
+        for name in ("managed_idx", "managed_set", "managed_state"):
+            d = os.path.join(apps, name)
+            self.assertTrue(os.path.isdir(d), name)
+            self.assertNotIn(d, log)
+
+    def test_v32_03_old_orphan_deleted_with_path_log(self):
+        """V32-3：mtime >24h 且无引用无托管键的孤儿目录 → 删除，日志含具体路径。"""
+        log, _, _, orphan, _, _, _ = self._run_purge()
+        self.assertFalse(os.path.exists(orphan))
+        self.assertIn(orphan, log)
+        self.assertIn("移除 " + orphan, log)
+
+    def test_v32_04_empty_unreferenced_dir_deleted(self):
+        """V32-4：空目录且无引用 → 删除，日志含具体路径。"""
+        log, _, _, _, empty, _, _ = self._run_purge()
+        self.assertFalse(os.path.exists(empty))
+        self.assertIn("移除 " + empty, log)
+
+    def test_v32_05_symlink_preserved_and_target_intact(self):
+        """V32-5：软链保留不被跟随删除，目标目录内容完好。"""
+        log, _, _, _, _, link, outside = self._run_purge()
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), outside)
+        self.assertTrue(os.path.isfile(os.path.join(outside, "keep.bin")))
+        self.assertNotIn(link, log)
+
+    def test_v32_06_dir_mtime_recent_preserved(self):
+        """V32-6：目录自身 mtime=now、内部文件 48h 旧 → 按目录 mtime 活跃性保留。"""
+        log = self._run_purge()[0]
+        d = self.dir_mtime_recent
+        self.assertTrue(os.path.isdir(d))
+        self.assertTrue(os.path.isfile(os.path.join(d, "stale.bin")))
+        self.assertNotIn(d, log)
+
+    def test_v32_07_symlink_only_dir_preserved_without_following(self):
+        """V32-7：仅含软链（lstat 新鲜、目标 48h 旧）的目录 → 保留且不跟随删除目标。"""
+        log = self._run_purge()[0]
+        symlink_dir, inner_link, old_target = self.symlink_dir, self.inner_link, self.old_target
+        self.assertTrue(os.path.isdir(symlink_dir))
+        self.assertTrue(os.path.islink(inner_link))
+        self.assertEqual(os.readlink(inner_link), old_target)
+        self.assertTrue(os.path.isfile(os.path.join(old_target, "stale.bin")))
+        self.assertNotIn(symlink_dir, log)
 
 
 if __name__ == "__main__":

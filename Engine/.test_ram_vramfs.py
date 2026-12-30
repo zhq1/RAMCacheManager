@@ -804,6 +804,130 @@ class VramfsTests(unittest.TestCase):
         self.assertEqual(gq, 128)
         self.assertEqual(st["shrink_streak"], 0)
 
+    # --- V31 需求驱动扩容 gate_quota(growth_confirm=1) 逐实例回归 ---
+    def test_v31_01_growth_confirm_1_first_growth_applies(self):
+        """V31-1：growth_confirm=1 且 last_quota_change=0 → 立即扩容并同步迟滞状态。"""
+        dm = load("wb_vramfs_daemon_v31_01", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 0}
+        gq, st = dm.gate_quota(1152, 992, st, 1000.0, growth_confirm=1)
+        self.assertEqual(gq, 1152)
+        self.assertEqual(st["growth_streak"], 0)
+        self.assertEqual(st["shrink_streak"], 0)
+        self.assertEqual(st["last_quota_change"], 1000.0)
+
+    def test_v31_02_growth_within_interval_gate_is_blocked(self):
+        """V31-2：同一变更 120s 内再次调用 → 被间隔闸门拦下返回传入 old。"""
+        dm = load("wb_vramfs_daemon_v31_02", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 1000.0, "shrink_streak": 0, "growth_streak": 0}
+        gq, st = dm.gate_quota(1152, 992, st, 1100.0, growth_confirm=1)
+        self.assertEqual(gq, 992)
+        self.assertEqual(st["growth_streak"], 1)
+        self.assertEqual(st["last_quota_change"], 1000.0)
+        st2 = {"last_quota_change": 1000.0, "shrink_streak": 0, "growth_streak": 0}
+        gq2, _ = dm.gate_quota(1280, 1152, st2, 1119.0, growth_confirm=1)
+        self.assertEqual(gq2, 1152)
+
+    def test_v31_03_growth_after_interval_gate_passes(self):
+        """V31-3：间隔 >=120s 后再次增长 → 放行。"""
+        dm = load("wb_vramfs_daemon_v31_03", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 1000.0, "shrink_streak": 0, "growth_streak": 0}
+        gq, st = dm.gate_quota(1152, 992, st, 1120.0, growth_confirm=1)
+        self.assertEqual(gq, 1152)
+        self.assertEqual(st["last_quota_change"], 1120.0)
+        self.assertEqual(st["growth_streak"], 0)
+
+    def test_v31_04_default_growth_confirm_still_blocks_jitter(self):
+        """V31-4：不传 growth_confirm 时 96/160 交替仍 0 变更（V24 契约不得放宽）。"""
+        dm = load("wb_vramfs_daemon_v31_04", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 0}
+        q, t, changes = 128, 1000.0, 0
+        for i in range(10):
+            t += 2.0
+            new = 96 if i % 2 == 0 else 160
+            gq, st = dm.gate_quota(new, q, st, t)
+            if gq != q:
+                changes += 1
+            q = gq
+        self.assertEqual(changes, 0)
+        self.assertLess(st["growth_streak"], dm.AUTO_SHRINK_CONFIRM)
+        self.assertLess(st["shrink_streak"], dm.AUTO_SHRINK_CONFIRM)
+
+    def test_v31_05_default_three_round_growth_passes_on_third(self):
+        """V31-5：默认 growth_confirm=3，连续 3 轮同向增长且间隔 >120s → 第 3 轮放行。"""
+        dm = load("wb_vramfs_daemon_v31_05", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 0}
+        seen = []
+        for now in (1000.0, 1130.0, 1260.0):
+            gq, st = dm.gate_quota(1152, 992, st, now)
+            seen.append((gq, st["growth_streak"]))
+        self.assertEqual(seen, [(992, 1), (992, 2), (1152, 0)])
+
+    def test_v31_06_direction_flip_clears_opposite_streak(self):
+        """V31-6：方向翻转时 shrink_streak 与 growth_streak 互相清零。"""
+        dm = load("wb_vramfs_daemon_v31_06", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 0.0, "shrink_streak": 2, "growth_streak": 0}
+        gq, st = dm.gate_quota(160, 128, st, 2000.0)
+        self.assertEqual(gq, 128)
+        self.assertEqual(st["shrink_streak"], 0)
+        self.assertEqual(st["growth_streak"], 1)
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 2}
+        gq, st = dm.gate_quota(96, 128, st, 2000.0)
+        self.assertEqual(gq, 128)
+        self.assertEqual(st["growth_streak"], 0)
+        self.assertEqual(st["shrink_streak"], 1)
+
+    def test_v31_07_urgent_bypasses_gates_and_daemon_syncs_quota(self):
+        """V31-7：urgent=True 绕过两道闸门；守护生效值与 auto_state 同步不残留提议值。"""
+        dm = load("wb_vramfs_daemon_v31_07", ".ram_vramfs_daemon.py")
+        st = {"last_quota_change": 1000.0, "shrink_streak": 2, "growth_streak": 2}
+        gq, st = dm.gate_quota(1152, 992, st, 1001.0, urgent=True)
+        self.assertEqual(gq, 1152)
+        self.assertEqual(st["shrink_streak"], 0)
+        self.assertEqual(st["growth_streak"], 0)
+        self.assertEqual(st["last_quota_change"], 1001.0)
+        with open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('self.auto_state["quota_mib"] = gated_q', src)
+
+    # --- V38 第 2 轮 WB_RAM_VRAM_GROWTH_CONFIRM 与立即持久化逐实例回归 ---
+    def _load_with_growth_confirm(self, value, tag):
+        bak = os.environ.get("WB_RAM_VRAM_GROWTH_CONFIRM")
+        os.environ["WB_RAM_VRAM_GROWTH_CONFIRM"] = str(value)
+        try:
+            return load("wb_vramfs_daemon_v38_" + tag, ".ram_vramfs_daemon.py")
+        finally:
+            if bak is None:
+                os.environ.pop("WB_RAM_VRAM_GROWTH_CONFIRM", None)
+            else:
+                os.environ["WB_RAM_VRAM_GROWTH_CONFIRM"] = bak
+
+    def test_v38_01_growth_confirm_env_1_applies_first_round(self):
+        """V38-1：WB_RAM_VRAM_GROWTH_CONFIRM=1 → AUTO_GROWTH_CONFIRM=1，首轮扩容即放行。"""
+        dm = self._load_with_growth_confirm(1, "env1")
+        self.assertEqual(dm.AUTO_GROWTH_CONFIRM, 1)
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 0}
+        gq, st = dm.gate_quota(1152, 992, st, 1000.0, growth_confirm=dm.AUTO_GROWTH_CONFIRM)
+        self.assertEqual(gq, 1152)
+        self.assertEqual(st["last_quota_change"], 1000.0)
+
+    def test_v38_02_growth_confirm_env_3_needs_three_rounds(self):
+        """V38-2：WB_RAM_VRAM_GROWTH_CONFIRM=3 → AUTO_GROWTH_CONFIRM=3，第 3 轮同向才放行。"""
+        dm = self._load_with_growth_confirm(3, "env3")
+        self.assertEqual(dm.AUTO_GROWTH_CONFIRM, 3)
+        st = {"last_quota_change": 0.0, "shrink_streak": 0, "growth_streak": 0}
+        seen = []
+        for now in (1000.0, 1130.0, 1260.0):
+            gq, st = dm.gate_quota(1152, 992, st, now, growth_confirm=dm.AUTO_GROWTH_CONFIRM)
+            seen.append((gq, st["growth_streak"]))
+        self.assertEqual(seen, [(992, 1), (992, 2), (1152, 0)])
+
+    def test_v38_03_quota_change_branch_persists_immediately(self):
+        """V38-3：配额变更分支立即 write_json_atomic(self.auto_path, self.auto_state)（S3-1）。"""
+        with open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8") as f:
+            src = f.read()
+        branch = src.split("if gated_q != old:", 1)[1].split("if now - self.last_auto_persist", 1)[0]
+        self.assertIn("write_json_atomic(self.auto_path, self.auto_state)", branch)
+
 
 class VramfsRFC1813ShapeTests(unittest.TestCase):
     """RFC 1813 CREATE/MKDIR/SYMLINK 回复结构：obj 为裸 nfs_fh3，resfail 仅 wcc_data。"""

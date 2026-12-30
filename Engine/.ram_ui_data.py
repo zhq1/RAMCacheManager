@@ -1855,7 +1855,6 @@ SUB_KIND_DESC = {
     "GPUCache": "GPU 着色器与图形资源缓存",
     "DawnGraphiteCache": "Dawn 图形管线缓存",
     "DawnWebGPUCache": "Dawn WebGPU 管线缓存",
-    "GPUCache": "GPU 着色器与图形资源缓存",
     "Shared Dictionary": "HTTP 压缩字典缓存",
     "attach": "聊天图片与文件附件（媒体缓存）",
     "video": "聊天视频缓存",

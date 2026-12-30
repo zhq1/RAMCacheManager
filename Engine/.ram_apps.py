@@ -223,6 +223,8 @@ def _discovered_targets(static):
     except (TypeError, ValueError):
         return []
     existing = {os.path.realpath(t["src"]) for t in static}
+    # 同一 name 会生成同一 key/ram/backing，发现的重复项只保留首个，避免反复迁移同一目标
+    seen_names = {t.get("name") for t in static if t.get("name")}
     out = []
     for item in d["found"]:
         if not isinstance(item, dict):
@@ -230,6 +232,8 @@ def _discovered_targets(static):
         name = item.get("name", "")
         p = os.path.abspath(item.get("path", ""))
         if not (isinstance(name, str) and name.startswith("dev/auto_")):
+            continue
+        if name in seen_names:
             continue
         rest = name[len("dev/"):]
         if any(c in rest for c in ("/", "\\", "..", " ")) or not rest.strip("_"):
@@ -250,6 +254,7 @@ def _discovered_targets(static):
         out.append(_target(name, p, "开发缓存", "Dev", "cache",
                            max_mib=256, max_age_hours=168))
         existing.add(rp)
+        seen_names.add(name)
     return out
 
 

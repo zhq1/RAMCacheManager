@@ -55,3 +55,6 @@ Carthage/Build/
 # Python 字节码缓存（可再生，不入库）
 __pycache__/
 *.py[cod]
+
+# CodeCrew pipeline artifacts
+.agent-runs/
