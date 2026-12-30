@@ -1211,6 +1211,7 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     cap_mib = float(MAX_VOL_MIB - FREE_RESERVE_MIB - 8)
     need_mib = 0.0
     oversize = set()
+    oversize_why = {}
     sizes = {}
     part_real = os.path.realpath(part_root())
     for t in targets:
@@ -1226,8 +1227,14 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
         if os.path.islink(src) and (rp == part_real or rp.startswith(part_real + os.sep)):
             continue
         sz = _tree_mib(rp, cap_mib=cap_mib + 1)
-        if sz > cap_mib:
+        max_mib = float(t.get("max_mib") or 0.0)
+        # 超过缓存容量上限的只读大目录（如依赖包 registry）保留物理盘：
+        # 仅"读多写少"的大体积缓存迁入内存盘会占用大量真实内存，且复制中 ENOSPC 反复失败振荡。
+        cap_cut = max(max_mib * 2.0, max_mib + 256.0) if max_mib > 0 else 0.0
+        if sz > cap_mib or (cap_cut > 0 and sz > cap_cut):
             oversize.add(str(t["key"]))
+            if cap_cut > 0 and sz > cap_cut and sz <= cap_mib:
+                oversize_why[str(t["key"])] = "超过缓存容量上限（%.1f MiB > %.0f MiB），保留物理盘" % (sz, cap_cut)
         else:
             sizes[str(t["key"])] = sz
             need_mib += sz
@@ -1271,7 +1278,10 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
             continue
         if tkey in oversize:
             skipped.append(tkey)
-            results.append({"key": tkey, "status": "oversize", "size_mib": cap_mib})
+            oe = {"key": tkey, "status": "oversize", "size_mib": cap_mib}
+            if oversize_why.get(tkey):
+                oe["reason"] = oversize_why[tkey]
+            results.append(oe)
             continue
         src = t["src"]
         e = idx["targets"].get(tkey) or {}

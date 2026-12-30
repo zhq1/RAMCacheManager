@@ -74,7 +74,7 @@ BUILD_VRAM_CAP_RATIO = 0.70    # 构建缓存单元在显存中的占比上限�
 # cargo 会直接报错拒绝编译。这类高频写目录绝不进显存；显存放不下时按需适度回退内存盘，
 # 空闲/内存紧张时缩容释放（显存→大体积冷构建；内存盘→高速热构建；物理盘兜底）。
 LOCAL_FS_BUILD_TOKENS = ("/incremental/",)
-RAM_BUILD_SHARE = 0.30         # 显存放不下时，热构建回退内存盘最多占物理可用内存比例
+RAM_BUILD_SHARE = 0.35         # 显存放不下时，热构建回退内存盘最多占物理可用内存比例
 RAM_BUILD_MAX_MIB = 1792.0     # 热构建回退内存盘总量上限（避免长期占用过多真实内存）
 RAM_BUILD_GROW_STEP_MIB = 256  # 内存盘按需扩容步进（大步进减少换卷复制次数）
 RAM_BUILD_GROW_MAX_MIB = 1792.0  # 热构建按需扩容后单卷容量上限
@@ -1312,15 +1312,60 @@ def _ram_volume_rec():
     return None
 
 
+def _mounted_size_mib(mnt):
+    try:
+        st = os.statvfs(mnt)
+        return round(st.f_blocks * st.f_frsize / 1048576.0, 1)
+    except OSError:
+        return 0.0
+
+
+def _volume_size_for(rec):
+    """卷容量：测试挂载模式信任索引记录，生产以实际挂载容量为准（防索引滞后）。"""
+    size = float((rec or {}).get("size_mib") or 0.0)
+    if os.environ.get("WB_VRAM_TIER_TEST_MOUNT") == "1":
+        return size
+    actual = _mounted_size_mib((rec or {}).get("mount") or "")
+    return actual if actual > 0 else size
+
+
+def _repair_resize_index(pm, key, mount):
+    """换卷后修复索引：多守护并发保存可能把 size/status 回退成 staging 快照。"""
+    try:
+        idx = pm.load_index()
+        rec = idx["volumes"].get(key)
+        if not isinstance(rec, dict):
+            return
+        changed = False
+        actual = _mounted_size_mib(mount)
+        if actual > 0 and int(rec.get("size_mib") or 0) != int(actual):
+            rec["size_mib"] = int(actual)
+            changed = True
+        if rec.get("status") != "active":
+            rec["status"] = "active"
+            changed = True
+        for tkey in (key + "__resize", str(key) + "__resize"):
+            stg = idx["volumes"].get(tkey)
+            if isinstance(stg, dict):
+                if stg.get("dev") and actual and int(stg.get("size_mib") or 0) == int(actual):
+                    rec["dev"] = stg.get("dev")
+                idx["volumes"].pop(tkey, None)
+                changed = True
+        if changed:
+            pm.save_index(idx)
+    except Exception:
+        pass
+
+
 def _ensure_build_ram_capacity(need_mib, now, dry_run=False):
-    """显存放不下时按需扩容主内存卷承接热构建；返回可写入的净余空间 MiB。"""
+    """显存放不下时按需扩容内存卷承接热构建；返回可写入的净余空间 MiB。"""
     need = max(0.0, float(need_mib))
     ctx = _ram_volume_rec()
     if not ctx:
         return 0.0
     pm, idx, key, rec = ctx
     try:
-        size = float(rec.get("size_mib") or 0.0)
+        size = _volume_size_for(rec)
         free = float(pm.free_mib(rec["mount"]))
     except Exception:
         return 0.0
@@ -1350,6 +1395,7 @@ def _ensure_build_ram_capacity(need_mib, now, dry_run=False):
     if not isinstance(r, dict) or not r.get("ok"):
         log_line("ram grow %s -> %d failed: %s" % (key, want, str((r or {}).get("error"))[:120]))
         return avail
+    _repair_resize_index(pm, key, rec["mount"])
     try:
         free2 = float(pm.free_mib(rec["mount"]))
         return max(0.0, free2 - _volume_reserve_mib(free2))
@@ -1424,7 +1470,9 @@ def shrink_idle_ram_volumes(now=None, dry_run=False, min_size_mib=None):
             r = {"ok": False, "error": repr(e)}
         ok = bool(isinstance(r, dict) and r.get("ok"))
         item["ok"] = ok
-        if not ok:
+        if ok:
+            _repair_resize_index(pm, key, mnt)
+        else:
             item["error"] = str((r or {}).get("error") or "")[:120]
         out.append(item)
     return out
@@ -3203,7 +3251,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 else:
                     stt = "ram_vram_full"
                 _record(entries, key, p, cat, "ram", cur_target, stt, meta)
-                if plan_tier == "disk":
+                if plan_tier == "disk" and not build_like:
                     note_skip(key, p, cat, size_mib, reason, prof, heat, is_auto)
         except Exception as e:  # 任何单项异常都不阻塞其它项与程序
             errors.append((key, repr(e)))

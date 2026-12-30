@@ -2666,6 +2666,20 @@ class PartitionTests(unittest.TestCase):
             self.assertFalse(r["ok"])
             self.assertEqual(idx["volumes"]["hot_io"]["status"], "active")
 
+    def test_s6_01_oversize_read_heavy_cache_stays_on_disk_backing(self):
+        """S6-01：超过缓存容量上限的大体积只读缓存（如依赖包 registry）不迁入内存盘，避免 ENOSPC 振荡。"""
+        t = self._backing_target("dev_cargo_registry", "X")
+        big = os.path.join(t["backing"], "big.bin")
+        with open(big, "wb") as f:
+            f.truncate(300 * 1048576)  # 稀疏文件：实际体积超过 max_mib=1 的容量上限 257MiB
+        t["max_mib"] = 1
+        r = self.m.switch_app_volume("QQ", [t])
+        self.assertTrue(r["ok"], r)
+        self.assertIn("dev_cargo_registry", r["skipped"])
+        self.assertNotIn("dev_cargo_registry", r["switched"])
+        self.assertEqual(os.readlink(t["src"]), t["backing"])
+        self.assertTrue(os.path.isfile(big))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
