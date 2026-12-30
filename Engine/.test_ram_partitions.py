@@ -2605,6 +2605,18 @@ class PartitionTests(unittest.TestCase):
         self.assertIn("hot_io", idx["volumes"])
         self.assertEqual(idx["volumes"]["hot_io"]["status"], "active")
 
+    def test_s5_02_hot_io_volume_cannot_be_detached(self):
+        """S5-02：hot_io 专用卷拒绝任何自动卸载（含 force）。"""
+        hotio = os.path.join(self.tmp, "hot_io")
+        os.makedirs(hotio, exist_ok=True)
+        idx = self.m.load_index()
+        idx["volumes"]["hot_io"] = {"mount": hotio, "size_mib": 256, "status": "active",
+                                    "dev": "/dev/disk9"}
+        for force in (False, True):
+            r = self.m.detach_volume("hot_io", idx, force=force)
+            self.assertFalse(r["ok"])
+            self.assertEqual(idx["volumes"]["hot_io"]["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

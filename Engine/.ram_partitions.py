@@ -221,6 +221,8 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
 
 def detach_volume(key, idx=None, force=False):
     """卸载独立小卷；存在指向该卷的活跃软链时拒绝，防止悬空。"""
+    if key == "hot_io":
+        return {"ok": False, "error": "reserved hot_io volume", "key": key}
     idx = idx if idx is not None else load_index()
     rec = idx["volumes"].get(key)
     if not rec:
