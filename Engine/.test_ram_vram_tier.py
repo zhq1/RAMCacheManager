@@ -829,6 +829,18 @@ class VramSocialTierTests(unittest.TestCase):
         self.assertEqual(rep2["errors"], [])
         self.assertEqual(rep2["actions"], [], "重复执行必须幂等")
 
+    def test_t27_pause_intake_skips_heavy_candidate_discovery(self):
+        """T27：显存暂停迁入时跳过全盘候选发现（不再每 60s 扫容器目录），只保留已登记链自愈。"""
+        t = self.tier
+        with mock.patch.object(t, "_unified_pause_vram_intake", return_value=True), \
+             mock.patch.object(t, "social_candidate_entries", side_effect=AssertionError("heavy scan")), \
+             mock.patch.object(t, "_social_direct_entries", side_effect=AssertionError("heavy scan")), \
+             mock.patch.object(t, "_general_direct_entries", side_effect=AssertionError("heavy scan")):
+            rep = t.social_enforce(dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        self.assertEqual(rep["placed"], 0)
+        self.assertFalse(os.path.islink(self.qq_cache), "暂停迁入不得新放置")
+
     def test_t23_social_recognize_clean_and_heal_dangling(self):
         """T23：社交守护认显存链、清理显存缓存、悬空时回退物理 backing（0 悬空）。"""
         m, t = self.social, self.tier

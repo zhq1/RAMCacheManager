@@ -416,14 +416,18 @@ def run_once(apply=False, state_dir_override=None, now=None):
 
     executed = []
     slice_actions = []
+    slice_state = state.get("slice_state") if isinstance(state.get("slice_state"), dict) else {}
     if apply:
         # 卡顿防护：不再运行中整卷复制+卸载换卷；扩缩容交给小卷池增量增减 slice。
         try:
             sp = _load_mod("wb_up_slice", ".ram_slice_pool.py")
             idx = _read_json(os.path.join(base, "partition_index.json"), {}) or {}
             if idx.get("volumes"):
-                srep = sp.reconcile(idx, learned=learned, apply=True, now=now)
+                srep = sp.reconcile(idx, learned=learned, apply=True, now=now,
+                                    state=slice_state)
                 slice_actions = srep.get("actions") or []
+                if srep.get("last_action"):
+                    slice_state.update(srep["last_action"])
                 if slice_actions:
                     last_shrink = srep.get("last_action") or last_shrink
         except Exception as e:
@@ -434,6 +438,9 @@ def run_once(apply=False, state_dir_override=None, now=None):
            "executed": executed, "slice_actions": slice_actions,
            "hotspots": hot, "resolved_hotspots": resolved}
     _write_json(os.path.join(base, "WBVolatileLogs", "ram_unified_pool.json"), out)
+    # 冷却/切片状态必须落盘：否则每轮都是空 state，冷却门控形同虚设、slice 会被反复创建。
+    _write_json(state_path(), {"ts": now, "last_shrink": last_shrink,
+                               "slice_state": slice_state})
     return out
 
 

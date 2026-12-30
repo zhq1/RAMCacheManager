@@ -147,13 +147,15 @@ def plan(idx, logical, want_mib):
     size = slice_size_for(max(want, cur))
     out = {"logical": logical, "current_mib": round(cur, 1), "want_mib": round(want, 1),
            "slice_mib": size, "members": [m["key"] for m in ms]}
-    if delta >= GROW_HYSTERESIS_MIB and len(ms) < MAX_SLICES_PER_LV:
+    # 回差 = 单 slice 大小：不足一个 slice 的缺口不新增（避免为 8MiB 缺口多开 16MiB
+    # 后又被池回收形成 s_shared_N 每分钟创建/卸载的抖动）；缩容同样要至少省出一个 slice。
+    non_base = sum(1 for m in ms if not m["is_base"])
+    if delta >= max(GROW_HYSTERESIS_MIB, size) and len(ms) < MAX_SLICES_PER_LV:
         out["grow_slices"] = int((delta + size - 1) // size)
         out["shrink_slices"] = 0
-    elif -delta >= SHRINK_HYSTERESIS_MIB and sum(1 for m in ms if not m["is_base"]) > 0:
+    elif -delta >= max(SHRINK_HYSTERESIS_MIB, size) and non_base > 0:
         out["grow_slices"] = 0
-        out["shrink_slices"] = min(sum(1 for m in ms if not m["is_base"]),
-                                   int((-delta) // size))
+        out["shrink_slices"] = min(non_base, max(1, int((-delta) // size)))
     else:
         out["grow_slices"] = 0
         out["shrink_slices"] = 0

@@ -186,15 +186,20 @@ def app_tokens(ident, by_bundle=None, execs=None):
         if app_path:
             out.append(os.path.basename(app_path).replace(".app", ""))
         parts = [p for p in bundle.split(".") if p]
-        if len(parts) >= 2:
+        if len(parts) >= 4:
             out.append(parts[-2])  # com.vendor.app.<instance> -> app
+        elif len(parts) == 3:
+            out.append(parts[-1])  # com.vendor.app -> app（parts[-2] 是厂商名，会把同厂商其它应用误判为本应用）
+        elif len(parts) == 2:
+            out.append(parts[-1])
     # 不把裸 app 名（如 WeChat）当 token：shell/脚本命令行里出现同名字符串
     # 不等于该应用进程，否则会被误判为「未归属同应用进程」而阻塞全部身份释放。
     for key in ("exec", "process"):
         v = ident.get(key)
         if v:
             out.append(v)
-    return list(dict.fromkeys(x for x in out if len(x) >= 3))
+    # 允许 2 字符应用名（如 QQ）参与「未归属进程」保守判定；过短 token 噪声大
+    return list(dict.fromkeys(x for x in out if len(x) >= 2))
 
 
 def _match_procs(ident, procs, by_bundle, execs, all_identities=None, include_app_tokens=False):

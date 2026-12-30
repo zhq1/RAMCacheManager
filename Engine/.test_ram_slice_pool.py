@@ -256,5 +256,21 @@ class SlicePoolTests(unittest.TestCase):
         self.assertEqual(pm.detached, ["system"])
 
 
+
+    # --- S14 单 slice 回差：不足一个 slice 的缺口不扩/不缩 ---
+    def test_s14_slice_grow_shrink_hysteresis_single_slice(self):
+        idx = {"volumes": {"shared": {"size_mib": 56, "status": "active", "mount": "/tmp/sh"}},
+               "targets": {}}
+        with mock.patch.object(SP, "_used_mib", return_value=(10.0, 56.0)):
+            p = SP.plan(idx, "shared", 64)  # 缺口 8 < 单 slice 16：不扩
+            self.assertEqual(p["grow_slices"], 0)
+        idx["volumes"]["s_shared_0"] = {"size_mib": 16, "status": "active", "mount": "/tmp/s0"}
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 16.0)):
+            p2 = SP.plan(idx, "shared", 64)  # 72 vs 64 差 8 < 16：不缩
+            self.assertEqual(p2["shrink_slices"], 0)
+            p3 = SP.plan(idx, "shared", 48)  # 差 24 >= 16：缩 1
+            self.assertEqual(p3["shrink_slices"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

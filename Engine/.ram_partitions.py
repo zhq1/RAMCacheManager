@@ -2764,6 +2764,10 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
         if "__resize" in k or rec.get("kind") == "micro" \
                 or rec.get("status") != "active" or not is_mounted(rec["mount"]):
             continue
+        # slice 成员由小卷池统一增减/卸载；这里再按低利用整卷释放会与 slice_pool
+        # 的 grow 形成「建 slice → 池释放 → 再建」的无限抖动。
+        if k.startswith("s_") and "__" not in k and k.rsplit("_", 1)[-1].isdigit():
+            continue
         size = float(rec.get("size_mib") or 0)
         vols[k] = {"size": size, "free": free_mib(rec["mount"]), "mount": rec["mount"],
                    "kind": rec.get("kind", "partition"), "root": os.path.realpath(rec["mount"]),

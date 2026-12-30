@@ -213,6 +213,29 @@ class ProcMapTests(unittest.TestCase):
         finally:
             pm.app_bundles = orig
 
+    def test_d12_three_part_bundle_token_is_app_not_vendor(self):
+        """D12：com.vendor.app 三段 bundle 的应用 token 取 app 而非 vendor，微信运行不阻塞 QQ 空闲判定。"""
+        wx = self._identity("alpha")
+        qq = {"key": "qq", "app": "QQ", "kind": "qq", "bundle": "com.tencent.qq",
+              "data_root": os.path.join(self.tmp, "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"),
+              "mount": os.path.join(self.tmp, "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/.wx_ramdisk")}
+        by = self._by_bundle()
+        procs = [("100", "/Applications/微信-唐.app/Contents/MacOS/WeChat"),
+                 ("102", "WeChatAppEx --wechat-files-path=" + os.path.join(wx["data_root"], "wxid_alpha"))]
+        orig = pm.app_bundles
+        pm.app_bundles = lambda force=False: (by, {})
+        try:
+            toks = pm.app_tokens(qq, by, {})
+            self.assertIn("qq", [t.lower() for t in toks])
+            self.assertNotIn("tencent", [t.lower() for t in toks])
+            res = pm.match_all([wx, qq], procs=procs)
+            self.assertTrue(res[wx["key"]]["running"])
+            self.assertFalse(res["qq"]["running"], "微信运行不得把同厂商 QQ 判为运行中")
+            self.assertEqual(res["qq"]["confidence"], "exact_idle")
+        finally:
+            pm.app_bundles = orig
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

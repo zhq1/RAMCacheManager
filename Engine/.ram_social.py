@@ -641,6 +641,14 @@ def target_mib(r, used_mib=None):
         else:
             used_mib = sum(dir_size(backing_of(r, rel))
                            for rel, kind in plan_targets(r) if kind == "media") // 1048576
+    # 目标容量必须容纳落在物理 backing 的 media（回灌后要放进内存卷）：
+    # 否则卷内已用为 0 时会把卷缩到 1MiB，聊天图片永远留在 SSD 且重启也无法扩容。
+    try:
+        back_media = sum(dir_size(backing_of(r, rel))
+                         for rel, kind in plan_targets(r) if kind == "media") // 1048576
+    except Exception:
+        back_media = 0
+    used_mib = max(int(used_mib or 0), int(back_media))
     return right_size_mib(used_mib, r["mib"], floor_mib=floor)
 
 
@@ -669,7 +677,12 @@ def learned_floor_mib(r):
         with open(LEARN_STATE, encoding="utf-8") as f:
             st = json.load(f)
         rec = ((st.get("learned") or {}).get("social:" + r["key"]) or {})
-        mib = int(round(float(rec.get("mib", 0))))
+        # 当前 mib 可能因媒体落在物理 backing 而接近 0（自学习反馈环）；用历史 p90/peak
+        # 兜底，避免重开卷又只给 1MiB 导致聊天图片永远留在 SSD。
+        est = max(float(rec.get("mib", 0) or 0),
+                  float(rec.get("p90", 0) or 0) * 1.15,
+                  float(rec.get("peak", 0) or 0) * 0.8)
+        mib = int(round(est))
     except (OSError, ValueError, TypeError, KeyError):
         return 0
     if mib <= 0:
@@ -764,11 +777,13 @@ def _rel_of_path(r, path):
     return ""
 
 
-def _discover_managed_links(r):
+def _discover_managed_links(r, include_backing=False):
     """全量发现指向 .wx_ramdisk 的托管软链（含禁用/已移出计划的目录）。
 
     返回 [(rel, src, back, ram, link)]。修复「禁用子目录在卷卸载后遗留悬空软链」
     与状态/自愈只覆盖 plan_targets 的盲区。
+    include_backing=True 时同时纳入指向物理 backing 的旧布局软链（如头像/表情等
+    已移出计划但残留的链接），供恢复/自愈还原为容器内真实目录。
     """
     out = []
     seen = set()
@@ -791,7 +806,8 @@ def _discover_managed_links(r):
                 except OSError:
                     continue
                 if (MOUNT_NAME not in link and SOCIAL_VRAM_ROOT not in link
-                        and "/_cross_borrow/" not in link):
+                        and "/_cross_borrow/" not in link
+                        and not (include_backing and _is_backing_link(p, link))):
                     continue
                 rel = _rel_of_path(r, p)
                 if not rel:
@@ -839,10 +855,43 @@ def dangling_links(r):
 def _restore_link_to_physical(r, rel, src, back, ram):
     """把指向内存盘/backing 的托管软链只还原为原路径真实物理目录，复制失败保留软链。"""
     srcdata = ""
-    if mounted(r["mount"]) and os.path.isdir(ram):
+    # 链接当前指向 backing（旧布局/回退态）时以 backing 为准：内存盘副本可能是旧子集，
+    # 用它覆盖 backing 会丢头像/表情等文件；指向内存盘时才用内存盘最新内容。
+    if _is_backing_link(src):
+        srcdata = back if os.path.isdir(back) else ""
+    elif mounted(r["mount"]) and os.path.isdir(ram):
         srcdata = ram
     elif os.path.isdir(back):
         srcdata = back
+    # 同卷 backing（如容器与内存盘社交数据同在系统数据卷）：元数据原子换位零拷贝，
+    # 避免头像/表情等目录在运行中按字节复制造成卡顿与额外真实盘写。
+    try:
+        if (srcdata and os.path.realpath(srcdata) == os.path.realpath(back)
+                and os.path.isdir(back)
+                and os.stat(back).st_dev == os.stat(os.path.dirname(src)).st_dev):
+            link_bak = src + ".wb_link_tmp_%d" % os.getpid()
+            if os.path.lexists(link_bak):
+                os.unlink(link_bak)
+            os.rename(src, link_bak)
+            try:
+                os.rename(back, src)
+            except OSError:
+                os.rename(link_bak, src)
+                raise
+            try:
+                os.unlink(link_bak)
+            except OSError:
+                pass
+            # 清理内存盘里的旧副本（若有），释放 RAM；backing 已原子迁回原路径，不丢数据
+            if mounted(r["mount"]) and os.path.isdir(ram):
+                try:
+                    if os.path.realpath(ram).startswith(os.path.realpath(r["mount"]) + os.sep):
+                        shutil.rmtree(ram, ignore_errors=True)
+                except OSError:
+                    pass
+            return True
+    except OSError:
+        pass
     tmp = src + ".wb_restore_tmp_%d" % os.getpid()
     try:
         if os.path.lexists(tmp):
@@ -1039,9 +1088,11 @@ def restore_disabled_targets(r):
     except Exception:
         planned = set()
     fixed = 0
-    for rel, src, back, ram, _link in _discover_managed_links(r):
+    for rel, src, back, ram, _link in _discover_managed_links(r, include_backing=True):
         if rel in planned or not os.path.islink(src):
             continue
+        if _is_vram_link_target(r, rel, src):
+            continue  # 显存层托管链由 vram_tier 自愈，禁止还原物理目录造成往返搬运
         if _restore_link_to_physical(r, rel, src, back, ram):
             fixed += 1
     return fixed
@@ -1453,6 +1504,38 @@ def _is_social_vram_link(src, rel):
         return False
 
 
+def _is_vram_link_target(r, rel, src):
+    """目标是否由显存层（_social/_importance/_direct）托管。
+
+    显存层软链的易失恢复、回写与清理由 vram_tier 负责；社交守护不得把它当成内存盘目标
+    回灌/回写/还原物理目录，否则会把显存里的新数据用内存盘旧副本覆盖并造成来回搬运。
+    """
+    try:
+        if _is_social_vram_link(src, rel):
+            return True
+        if not os.path.islink(src):
+            return False
+        link = os.readlink(src)
+        if not os.path.isabs(link):
+            link = os.path.normpath(os.path.join(os.path.dirname(src), link))
+        vroot = SOCIAL_VRAM_ROOT.rstrip("/") + "/"
+        return link.startswith(vroot)
+    except OSError:
+        return False
+
+
+def _is_backing_link(src, link=None):
+    """软链是否指向物理 backing 根（旧版/回退布局），通用识别不写死软件名。"""
+    try:
+        link = os.readlink(src) if link is None else link
+        tgt = link if os.path.isabs(link) else os.path.normpath(
+            os.path.join(os.path.dirname(src), link))
+        broot = os.path.realpath(BACK_ROOT).rstrip("/") + "/"
+        return os.path.realpath(tgt).startswith(broot) or tgt.startswith(broot)
+    except OSError:
+        return False
+
+
 def is_linked(src, rel):
     """是否为指向本方案内存盘/显存目标的托管软链：相对规范写法与绝对路径写法均认可。
 
@@ -1678,8 +1761,8 @@ def recover_empty_targets(r):
         if kind != "media":
             continue  # cache/log 无 backing（用完即删，空盘起步）
         src = resolve_target(r, rel)
-        if not is_linked(src, rel):
-            continue
+        if not is_linked(src, rel) or _is_vram_link_target(r, rel, src):
+            continue  # 显存层托管的目标不走内存盘回灌，避免重复拷贝与旧副本覆盖
         ram, back = ram_of(r, rel), backing_of(r, rel)
         if _files_in(ram) == 0 and _files_in(back) > 0:
             sz = _tree_bytes(back)
@@ -1850,7 +1933,9 @@ def flush_root(r, force=False, smart=False, projects=None):
             continue  # 该账号未勾选智能缓写：保持 manual，仅关机/手动强制写回
         src = resolve_target(r, rel)
         ram, back = ram_of(r, rel), backing_of(r, rel)
-        if not is_linked(src, rel) or not os.path.isdir(ram):
+        if not is_linked(src, rel) or _is_vram_link_target(r, rel, src):
+            continue  # 显存层托管：不得用内存盘旧副本回写覆盖 backing
+        if not os.path.isdir(ram):
             continue
         os.makedirs(back, exist_ok=True)
         # 断电/异常重挂后 RAM 为空：先回灌，绝不用空目录 --delete 抹掉磁盘备份
@@ -2483,7 +2568,7 @@ def _restore_from_backing(r):
             continue  # cache/log 无 backing
         src = resolve_target(r, rel)
         back, ram = backing_of(r, rel), ram_of(r, rel)
-        if not is_linked(src, rel):
+        if not is_linked(src, rel) or _is_vram_link_target(r, rel, src):
             continue
         os.makedirs(os.path.dirname(ram), exist_ok=True)
         if os.path.isdir(back):
@@ -2768,6 +2853,16 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         lq, la = learned_quota(r)
         floor = max(active_floor_mib(r), mounted_pressure_floor_mib(r))
         real_need = right_size_mib(used, r["mib"], floor_mib=floor)
+        if floor == 0:
+            # 空闲身份：目标至少容纳历史水位与落在 backing 的 media，修复缩到 1MiB 后
+            # 媒体长期留在 SSD、重启又无法在线扩容的陷阱。
+            need_mib = max(real_need, int(round(learned_floor_mib(r))), int(target_mib(r, used_mib=used)))
+            if need_mib > cur:
+                # 需要扩容但差值小于防抖门限时，至少补足门限，避免永远卡在 1MiB 不动作
+                md0 = max(SOCIAL_RESIZE_MIN_DELTA_MIB,
+                          int(cur * max(0.0, SOCIAL_RESIZE_MIN_RATIO - 1.0)))
+                need_mib = max(need_mib, cur + md0)
+            real_need = min(int(r["mib"]), max(SIZE_MIN_MIB, need_mib))
         if lq > 0 and la == "shrink":
             # 学习配额缩容不得小于真实占用 + 1MiB 护栏，也不得低于活跃保底
             want = max(real_need, min(lq, cur), floor)

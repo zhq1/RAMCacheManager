@@ -2299,18 +2299,6 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         active, _ = vram_active(now)
     m = _tier_social_mod_cached()
     run = m.identity_running_map(m.roots())
-    cands = social_candidate_entries(m, run)
-    seen_src = set()
-    try:
-        direct = _social_direct_entries(m, run, now)
-        cands = list(cands) + direct
-        seen_src.update(os.path.abspath(e["path"]) for e in direct)
-    except Exception as e:
-        errors.append(("social_direct", repr(e)))
-    try:
-        cands = list(cands) + _general_direct_entries(m, run, now, seen_src)
-    except Exception as e:
-        errors.append(("general_direct", repr(e)))
     smap = _load_json(social_map_path(), {})
     if not isinstance(smap, dict):
         smap = {}
@@ -2322,6 +2310,47 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     except (TypeError, ValueError):
         quota, used = 0.0, 0.0
     pause_intake = _unified_pause_vram_intake()
+    fast_mode = (not active) or pause_intake
+    if fast_mode:
+        # 显存不可用或水位线暂停迁入：跳过全盘候选发现（社交目录 walk + 重要性评分，
+        # 在 16GB/swap 压力下每 60s 消耗数秒 CPU 并触发大量元数据读），
+        # 只对已登记的显存链做轻量自愈（目标丢失重建/回退 backing）。
+        roots_by_key = {}
+        try:
+            roots_by_key = {rr["key"]: rr for rr in m.roots()}
+        except Exception:
+            roots_by_key = {}
+        cands = []
+        for src, rec in smap.items():
+            if not isinstance(rec, dict) or not os.path.islink(src):
+                continue
+            tgt = rec.get("target") or ""
+            if not tgt or not (tgt == vroot or tgt.startswith(vroot.rstrip("/") + os.sep)):
+                continue
+            rkey = rec.get("rkey") or ""
+            cands.append({
+                "key": social_key(rkey, rec.get("rel") or "") if rkey else os.path.basename(src),
+                "category": "社交显存", "path": src, "auto": True, "social": True,
+                "rkey": rkey, "rel": rec.get("rel") or "",
+                "kind": rec.get("kind") or "cache", "linked": True,
+                "running": bool(run.get(rkey)), "root": roots_by_key.get(rkey),
+                "direct": bool(rec.get("direct")), "target": tgt,
+                "hot_safe": bool(rec.get("hot")),
+                "importance": int(rec.get("importance") or 0),
+            })
+    else:
+        cands = social_candidate_entries(m, run)
+        seen_src = set()
+        try:
+            direct = _social_direct_entries(m, run, now)
+            cands = list(cands) + direct
+            seen_src.update(os.path.abspath(e["path"]) for e in direct)
+        except Exception as e:
+            errors.append(("social_direct", repr(e)))
+        try:
+            cands = list(cands) + _general_direct_entries(m, run, now, seen_src)
+        except Exception as e:
+            errors.append(("general_direct", repr(e)))
     left = 0.0 if pause_intake else max(0.0, vram_free_mib())
     cap = max(0.0, vram_cap_mib())
     pending = 0.0        # 尚未入显存的候选体积（需额外配额）
@@ -2360,6 +2389,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 continue
             if not os.path.isdir(src) or os.path.islink(src):
                 continue
+            if fast_mode:
+                continue  # 暂停迁入/显存不可用：不做新放置
             if isinstance(rec, dict) and rec.get("target") == target and os.path.isdir(target) \
                     and _target_has_data(target) and float(rec.get("size_mib") or 0.0) > 0.0:
                 size = float(rec.get("size_mib") or 0.0)
@@ -2447,7 +2478,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                          "size_mib": round(size, 2)}
             placed += 1
             # 显存卷服务重建后数据易失：从 backing 恢复，恢复不了改链回 backing，保证 0 悬空
-            if not dry_run and not os.path.isdir(target):
+            if not dry_run and not os.path.isdir(target) and ent.get("root") is not None:
                 back = m.backing_of(ent["root"], rel)
                 if active and os.path.isdir(back) and _social_copy_to(target, back):
                     actions.append((key, "vram_recover", "ok"))
@@ -2463,7 +2494,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                     except OSError as e:
                         errors.append((key, "显存悬空自愈失败: %r" % (e,)))
             continue
-        if not active:
+        if fast_mode or not active:
             continue
         pending += size  # 待迁入体积：与已迁 used 相加得到显存卷目标总容量
         if cap > 0 and size > cap:

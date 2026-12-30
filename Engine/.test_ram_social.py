@@ -2176,5 +2176,93 @@ class TestResizeLoadGuard(unittest.TestCase):
         self.assertIn("load", why)
 
 
+
+class LegacyBackingAndVramLinkTests(unittest.TestCase):
+    """X1–X2：旧 backing 链恢复与显存层托管链隔离（不得回灌/回写/还原物理目录）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = self.tmp.name
+        m = load_mod("wb_social_x_%d" % int(time.time() * 1e6))
+        self.m = m
+        m.HOME = base
+        m.BACK_ROOT = os.path.join(base, "backing")
+        m.STATE = os.path.join(base, "state.json")
+        m.LOG = os.path.join(base, "social.log")
+        m.SUSPENDED_PATH = os.path.join(base, "social_suspended.json")
+        m.SUB_STATE = os.path.join(base, "social_subfolders.disabled")
+        m.ACCOUNT_STATE = os.path.join(base, "social_accounts.disabled")
+        m.ARCHIVE_PARENT = os.path.join(base, "archive")
+        m.MIN_BYTES = 1
+        m.MAX_INTERVAL = 0
+        m.mounted = lambda mp: os.path.isdir(mp)
+        self.root = {
+            "key": "wechat-test", "app": "WeChat", "kind": "wechat", "mib": 64,
+            "data_root": os.path.join(base, "xwechat_files"),
+            "mount": os.path.join(base, "xwechat_files", ".wx_ramdisk"),
+        }
+        os.makedirs(self.root["mount"])
+        self.user = "wxid_test_1234"
+        m.roots = lambda: [self.root]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_x01_restore_legacy_backing_link_prefers_backing_over_stale_ram(self):
+        m, r = self.m, self.root
+        rel = self.user + "/business/emoticon/Persist"
+        src = os.path.join(r["data_root"], rel)
+        back = m.backing_of(r, rel)
+        ram = m.ram_of(r, rel)
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "new.bin"), "wb") as f:
+            f.write(b"NEW")
+        os.makedirs(ram, exist_ok=True)
+        with open(os.path.join(ram, "old.bin"), "wb") as f:
+            f.write(b"OLD")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(os.path.relpath(back, os.path.dirname(src)), src)
+        m.identity_running = lambda rr: False
+        self.assertEqual(m.restore_disabled_targets(r), 1)
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isfile(os.path.join(src, "new.bin")))
+        self.assertFalse(os.path.exists(os.path.join(src, "old.bin")))
+        self.assertFalse(os.path.exists(back))
+        self.assertFalse(os.path.exists(ram))
+
+    def test_x02_vram_linked_targets_skipped_by_ram_maintenance(self):
+        m, r = self.m, self.root
+        vroot = os.path.join(self.tmp.name, "RAMCacheVRAM")
+        m.SOCIAL_VRAM_ROOT = vroot
+        rel = self.user + "/msg/video"
+        src = os.path.join(r["data_root"], rel)
+        vtarget = os.path.join(vroot, r["key"], rel)
+        os.makedirs(vtarget, exist_ok=True)
+        with open(os.path.join(vtarget, "v.mp4"), "wb") as f:
+            f.write(b"VRAM-NEW")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        os.symlink(vtarget, src)
+        back = m.backing_of(r, rel)
+        os.makedirs(back, exist_ok=True)
+        with open(os.path.join(back, "v.mp4"), "wb") as f:
+            f.write(b"SSD-OLD")
+        ram = os.path.join(r["mount"], rel)  # 真实内存盘路径（ram_of 对显存链会返回显存目标）
+        os.makedirs(ram, exist_ok=True)
+        self.assertEqual(m.recover_empty_targets(r), 0)
+        self.assertEqual(os.listdir(ram), [], "显存链目标不得回灌内存盘")
+        self.assertEqual(m.flush_root(r, force=True), 0)
+        self.assertEqual(open(os.path.join(back, "v.mp4"), "rb").read(), b"SSD-OLD",
+                         "不得用内存盘旧副本覆盖 backing")
+        rel2 = self.user + "/cache/2026-12/HttpResource"
+        src2 = os.path.join(r["data_root"], rel2)
+        os.makedirs(os.path.dirname(src2), exist_ok=True)
+        vt2 = os.path.join(vroot, r["key"], "_direct", "soc_x")
+        os.makedirs(vt2, exist_ok=True)
+        os.symlink(vt2, src2)
+        m.identity_running = lambda rr: False
+        self.assertEqual(m.restore_disabled_targets(r), 0)
+        self.assertTrue(os.path.islink(src2), "显存层直放链不得被还原为物理目录")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
