@@ -2240,7 +2240,7 @@ class PartitionTests(unittest.TestCase):
             r2 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)
             self.assertEqual(r2["moved"], [], "冷却期内不得再次迁出")
             idx = self.m.load_index()
-            idx["targets"]["dev_c1"]["last_move_ts"] = time.time() - 1200
+            idx["targets"]["dev_c1"]["last_move_ts"] = time.time() - (self.m.POOL_MOVE_COOLDOWN_SEC + 60)
             self.m._POOL_LAST_MOVE_TS.clear()
             self.m.save_index(idx)
             r3 = self.m.pool_rebalance(swap_mib=0, idle_sec=120)

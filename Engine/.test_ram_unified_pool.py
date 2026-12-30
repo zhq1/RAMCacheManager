@@ -210,17 +210,23 @@ class UnifiedPoolTests(unittest.TestCase):
         json.dump({"learned": {"part:system": {"p90": 8, "peak": 24, "samples": 288}}},
                   open(os.path.join(base, "日志", "ram_coordinator.json"), "w"))
         json.dump({"used_mib": 600, "quota_mib": 1474}, open(os.path.join(base, "vramfs_status.json"), "w"))
-        pm = mock.Mock()
-        pm.resize_volume.return_value = {"ok": False, "error": "Resource busy"}
+        json.dump({"volumes": {"system": {"size_mib": 96, "status": "active", "mount": "/tmp/system"}},
+                   "targets": {}}, open(os.path.join(base, "partition_index.json"), "w"))
+        slice_mod = mock.Mock()
+        slice_mod.reconcile.return_value = {
+            "ok": True, "actions": [{"logical": "system", "action": "shrink", "dropped": []}],
+            "last_action": {"system": 1000.0}}
         with mock.patch.object(U, "state_dir", return_value=base), \
              mock.patch.object(U, "_ram_volumes", return_value=[self._vol()]), \
              mock.patch.object(U, "volume_open_files", return_value=0), \
              mock.patch.object(U, "_load_mod", side_effect=lambda n, f: (
                  mock.Mock(swap_used_mib=lambda: 30.0, mem_avail_mib=lambda: 6000.0)
-                 if "tier" in f else pm)):
+                 if "tier" in f else slice_mod)):
             rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
-        self.assertEqual(rep["executed"][0]["ok"], False)
-        self.assertIn("part:system", rep["last_shrink"])
+        # 不再执行整卷换卷；扩缩容委托小卷池
+        self.assertEqual(rep["executed"], [])
+        self.assertTrue(rep["slice_actions"])
+        self.assertIn("system", rep["last_shrink"])
 
 
 if __name__ == "__main__":

@@ -1130,6 +1130,20 @@ def heal_missing_volumes(idx=None):
     return {"ok": not failed, "healed": healed, "failed": failed, "fixed_links": fixed}
 
 
+def _volume_busy(mount):
+    """只读检查卷上是否有进程打开句柄；fake 模式或检测失败返回 False，不阻断既有调度。"""
+    if os.environ.get("WB_RAM_PARTITIONS_FAKE") == "1":
+        return False
+    if not mount or not os.path.isdir(mount):
+        return False
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", mount],
+                           capture_output=True, text=True, timeout=4)
+        return len(r.stdout.splitlines()) > 1
+    except Exception:
+        return False
+
+
 def reclaim_idle_volume(key, idx=None, flush=None):
     """空闲彻底释放真实内存：低使用率卷的目标落回 backing 并卸载整卷。
 
@@ -1145,6 +1159,8 @@ def reclaim_idle_volume(key, idx=None, flush=None):
     used = max(0.0, size - free_mib(rec["mount"]))
     if used / max(1.0, size) >= 0.05:
         return {"ok": False, "error": "volume not idle", "used_mib": round(used, 2)}
+    if _volume_busy(rec["mount"]):
+        return {"ok": False, "error": "volume busy (open handles)", "key": key}
     moved = []
     for tkey, e in list(idx["targets"].items()):
         if e.get("vol_key") != key:
@@ -1827,7 +1843,7 @@ MICRO_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_MICRO_MOVE_COOLD
 _LAST_MOVE_TS = {}
 # 全卷池化调度同样需要冷却与最小搬移收益：今日 pool.moved 达 15904 次/天，
 # 大量 0.01~0.09MiB 小目录被反复搬入/搬出，收益为负且制造持续文件系统开销。
-POOL_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_POOL_MOVE_COOLDOWN_SEC", "600")))
+POOL_MOVE_COOLDOWN_SEC = max(0.0, float(os.environ.get("WB_RAM_POOL_MOVE_COOLDOWN_SEC", "1800")))
 POOL_MIN_OFFLOAD_MIB = max(0.0, float(os.environ.get("WB_RAM_POOL_MIN_OFFLOAD_MIB", "0.05")))
 _POOL_LAST_MOVE_TS = {}
 # 微块池再平衡最小收益：RAM→RAM 搬 0~0.4MiB 文件无收益且制造持续 IO/日志
@@ -2808,7 +2824,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
                 ok_all = False
                 break
         if (ok_all and not [e for e in idx["targets"].values() if e.get("vol_key") == vk]
-                and time.time() - vols[vk]["auto_rebuild_at"] >= 300):
+                and time.time() - vols[vk]["auto_rebuild_at"] >= 300
+                and not _volume_busy(vols[vk]["mount"])):
             d = detach_volume(vk, idx, force=True)
             if d.get("ok"):
                 released.append({"key": vk, "mib": int(vols[vk]["size"])})
@@ -2822,7 +2839,15 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
 
 
 def auto_scale_volumes(idx=None, swap_mib=None):
-    """周期自扩容与低负载缩容：先池化调度，Swap 高压时禁止新增真实内存占用。"""
+    """周期自扩容与低负载缩容：先池化调度，Swap 高压时禁止新增真实内存占用。
+
+    卡顿防护：运行中整卷复制+卸载换卷（resize_volume）会造成挂载点短暂不可用与内存峰值，
+    默认委托给小卷池（.ram_slice_pool）增量增减 slice；仅显式 WB_VOLUME_RESIZE=1 或
+    fake 测试模式保留旧换卷路径。
+    """
+    if (os.environ.get("WB_RAM_PARTITIONS_FAKE") != "1"
+            and os.environ.get("WB_VOLUME_RESIZE", "0") != "1"):
+        return {"ok": True, "events": [], "delegated": "slice_pool"}
     idx = idx if idx is not None else load_index()
     if swap_mib is None:
         swap_mib, anti_swap = _swap_pressure()

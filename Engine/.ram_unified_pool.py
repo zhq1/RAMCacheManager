@@ -415,33 +415,24 @@ def run_once(apply=False, state_dir_override=None, now=None):
     wm["top_write_procs"] = [p["proc"] for p in hot["procs"][:5]]
 
     executed = []
-    if apply and plans:
+    slice_actions = []
+    if apply:
+        # 卡顿防护：不再运行中整卷复制+卸载换卷；扩缩容交给小卷池增量增减 slice。
         try:
-            pm = _load_mod("wb_up_pm", ".ram_partitions.py")
-        except Exception:
-            pm = None
-        for p in plans:
-            key = p["short"]
-            if pm is None:
-                break
-            try:
-                r = pm.resize_volume(key, int(p["target_mib"]))
-                ok = bool(r.get("ok"))
-                last_shrink[p["key"]] = now
-                executed.append({"key": key, "ok": ok,
-                                 "target_mib": p["target_mib"],
-                                 "error": r.get("error", "")})
-                # 换卷期间短暂卸载，单轮最多处理一个卷，避免并发冲击程序
-                break
-            except Exception as e:
-                last_shrink[p["key"]] = now
-                executed.append({"key": key, "ok": False,
-                                 "target_mib": p["target_mib"], "error": repr(e)})
-                break
+            sp = _load_mod("wb_up_slice", ".ram_slice_pool.py")
+            idx = _read_json(os.path.join(base, "partition_index.json"), {}) or {}
+            if idx.get("volumes"):
+                srep = sp.reconcile(idx, learned=learned, apply=True, now=now)
+                slice_actions = srep.get("actions") or []
+                if slice_actions:
+                    last_shrink = srep.get("last_action") or last_shrink
+        except Exception as e:
+            executed.append({"ok": False, "error": "slice_pool: %r" % (e,)})
 
     out = {"ts": now, "watermark": wm, "shrink_plans": plans,
            "busy_volumes": busy_volumes, "last_shrink": last_shrink,
-           "executed": executed, "hotspots": hot, "resolved_hotspots": resolved}
+           "executed": executed, "slice_actions": slice_actions,
+           "hotspots": hot, "resolved_hotspots": resolved}
     _write_json(os.path.join(base, "WBVolatileLogs", "ram_unified_pool.json"), out)
     return out
 

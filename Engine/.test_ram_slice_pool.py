@@ -1,0 +1,260 @@
+"""Phase 1 小卷池化逐实例回归（S01..S12）。
+
+运行: python3 -B Engine/.test_ram_slice_pool.py
+"""
+
+import importlib.util
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("wb_slice_pool_test", os.path.join(HERE, ".ram_slice_pool.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+SP = load()
+
+
+class FakePM:
+    def __init__(self, idx):
+        self.idx = idx
+        self.created = []
+        self.detached = []
+        self.moved = []
+        self.index_path_value = "/tmp/fake_index.json"
+
+    def load_index(self):
+        return self.idx
+
+    def index_path(self):
+        return self.index_path_value
+
+    def create_volume(self, key, size, idx=None, label_prefix="WBPart"):
+        self.created.append((key, size))
+        idx["volumes"][key] = {"key": key, "size_mib": size, "status": "active",
+                               "mount": "/tmp/%s" % key, "dev": "/dev/disk99"}
+        return {"ok": True, "volume": idx["volumes"][key]}
+
+    def detach_volume(self, key, idx=None, force=False):
+        self.detached.append(key)
+        idx["volumes"][key]["status"] = "released"
+        return {"ok": True, "key": key}
+
+    def _move_linked_dir(self, t, vol_key, dest, rp, idx):
+        self.moved.append((t["key"], vol_key, dest))
+        entry = dict(t)
+        entry["vol_key"] = vol_key
+        entry["dest"] = dest
+        idx["targets"][t["key"]] = entry
+        return {"ok": True}
+
+
+class SlicePoolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wb_sp_")
+        self.idx = {
+            "volumes": {
+                "system": {"size_mib": 96, "status": "active", "mount": "/tmp/system", "dev": "/dev/d1"},
+                "mb03": {"size_mib": 8, "status": "active", "kind": "micro", "mount": "/tmp/mb03", "dev": "/dev/d3"},
+                "s_system_0": {"size_mib": 16, "status": "active", "mount": "/tmp/s_system_0", "dev": "/dev/d4"},
+                "s_system_1": {"size_mib": 16, "status": "active", "mount": "/tmp/s_system_1", "dev": "/dev/d5"},
+                "s_system_2": {"size_mib": 16, "status": "released", "mount": "/tmp/s_system_2", "dev": "/dev/d6"},
+            },
+            "targets": {},
+        }
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- S01 尺寸分档逐实例 ---
+    def test_s01_slice_size_tiers(self):
+        self.assertEqual(SP.slice_size_for(8), 8)
+        self.assertEqual(SP.slice_size_for(32), 8)
+        self.assertEqual(SP.slice_size_for(128), 16)
+        self.assertEqual(SP.slice_size_for(512), 32)
+        self.assertEqual(SP.slice_size_for(2048), 64)
+
+    # --- S02 键解析逐实例 ---
+    def test_s02_slice_key_parse(self):
+        self.assertEqual(SP.slice_key("system", 3), "s_system_3")
+        self.assertTrue(SP.is_slice_key("s_system_3"))
+        self.assertFalse(SP.is_slice_key("system"))
+        self.assertFalse(SP.is_slice_key("mb03"))
+        self.assertFalse(SP.is_slice_key("system__resize"))
+        self.assertEqual(SP.logical_of("s_system_3"), "system")
+        self.assertEqual(SP.logical_of("system"), "system")
+
+    # --- S03 members 过滤逐实例 ---
+    def test_s03_members_base_and_active_slices(self):
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)):
+            ms = SP.members(self.idx, "system")
+        keys = [m["key"] for m in ms]
+        self.assertEqual(keys, ["system", "s_system_0", "s_system_1"])
+        self.assertTrue(ms[0]["is_base"])
+        self.assertNotIn("s_system_2", keys)  # released
+        self.assertNotIn("mb03", keys)        # micro
+
+    # --- S04 聚合视图 ---
+    def test_s04_logical_view_aggregates(self):
+        with mock.patch.object(SP, "_used_mib", side_effect=[(4.0, 96.0), (1.0, 16.0), (2.0, 16.0)] * 2):
+            v = SP.logical_view(self.idx)
+        self.assertIn("system", v)
+        self.assertEqual(v["system"]["total_size_mib"], 128.0)
+        self.assertEqual(v["system"]["total_used_mib"], 7.0)
+        self.assertEqual(v["system"]["slice_count"], 3)
+
+    # --- S05 plan 逐实例 ---
+    def test_s05_plan_grow_shrink_none_and_cap(self):
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)):
+            p_grow = SP.plan(self.idx, "system", 160)     # 128 → 160 需 +1 slice(32)
+            self.assertEqual(p_grow["grow_slices"], 1)
+            p_shrink = SP.plan(self.idx, "system", 8)     # 128 → 8 砍 2 个非 base
+            self.assertEqual(p_shrink["shrink_slices"], 2)
+            p_none = SP.plan(self.idx, "system", 125)     # 差值 < 阈值
+            self.assertEqual(p_none["grow_slices"] + p_none["shrink_slices"], 0)
+        # 达到 max slices 不再扩容
+        many = {"volumes": {"v": {"size_mib": 8, "status": "active", "mount": "/tmp/v"}},
+                "targets": {}}
+        for i in range(SP.MAX_SLICES_PER_LV - 1):
+            many["volumes"]["s_v_%d" % i] = {"size_mib": 8, "status": "active", "mount": "/tmp/s_v_%d" % i}
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 8.0)):
+            p_cap = SP.plan(many, "v", 200)
+        self.assertEqual(p_cap["grow_slices"], 0)
+
+    # --- S06 自学习目标 ---
+    def test_s06_target_mib(self):
+        self.assertEqual(SP._target_mib({"p90": 8, "peak": 24, "samples": 10}), 0.0)
+        self.assertEqual(SP._target_mib({"p90": 8, "peak": 24, "samples": 288}), 32.0)
+        self.assertEqual(SP._target_mib({"p90": 20, "peak": 20, "samples": 288}), 32.0)
+
+    # --- S07 grow 无卸载 ---
+    def test_s07_grow_dry_run_and_apply(self):
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)):
+            pm = FakePM(self.idx)
+            dry = SP.grow(self.idx, "system", 160, apply=False, pm=pm)
+            self.assertEqual(pm.created, [])
+            self.assertTrue(dry["created"][0].startswith("plan:"))
+            rep = SP.grow(self.idx, "system", 160, apply=True, pm=pm)
+            self.assertEqual(rep["created"], ["s_system_3"])
+            self.assertEqual(pm.created, [("s_system_3", 32)])  # 160→slice 32
+            self.assertEqual(pm.detached, [])  # 不触碰现有挂载点
+
+    # --- S08 shrink 忙卷与目标迁移 ---
+    def test_s08_shrink_busy_and_migrate(self):
+        self.idx["targets"]["t1"] = {"key": "t1", "vol_key": "s_system_0", "src": "/tmp/t1",
+                                     "dest": "/tmp/s_system_0/t1", "app_key": "a"}
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 16.0)), \
+             mock.patch.object(SP, "_busy", return_value=True):
+            rep = SP.shrink(self.idx, "system", 8, apply=True, pm=pm)
+        self.assertEqual(pm.detached, [])
+        self.assertTrue(any(u.get("skipped") == "busy" for u in rep["dropped"]))
+
+        pm2 = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 16.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep2 = SP.shrink(self.idx, "system", 8, apply=True, pm=pm2)
+        self.assertTrue(pm2.moved)
+        self.assertTrue(pm2.detached)
+        self.assertNotIn(self.idx["targets"]["t1"]["vol_key"], pm2.detached)
+
+    # --- S09 需求驱动扩容 ---
+    def test_s09_ensure_capacity(self):
+        with mock.patch.object(SP, "_used_mib", return_value=(94.0, 96.0)):
+            pm = FakePM(self.idx)
+            free_ok = SP.ensure_capacity(self.idx, "system", 1, apply=False, pm=pm)
+            self.assertEqual(free_ok["created"], [])
+            dry = SP.ensure_capacity(self.idx, "system", 60, apply=False, pm=pm)
+            self.assertTrue(dry["created"])
+            ap = SP.ensure_capacity(self.idx, "system", 60, apply=True, pm=pm)
+            self.assertTrue(ap["created"])
+
+    # --- S10 reconcile 门控 ---
+    def test_s10_reconcile_gates(self):
+        st = {}
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)):
+            pm = FakePM(self.idx)
+            high = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                                apply=True, now=1000.0, state=st, pm=pm, load_avg=20.0)
+            self.assertEqual(high["actions"], [])
+            self.assertEqual(high["skipped"], "load")
+            rep = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                               apply=True, now=1000.0, state=st, pm=pm, load_avg=1.0)
+            self.assertTrue(rep["actions"])
+            self.assertIn("system", rep["last_action"])
+            # 冷却期内不再动作
+            again = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                                 apply=True, now=1100.0, state=st, pm=pm, load_avg=1.0)
+            self.assertEqual(again["actions"], [])
+
+    # --- S11 dry-run 不写索引 ---
+    def test_s11_dry_run_does_not_mutate_index(self):
+        before = sorted(self.idx["volumes"].keys())
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)):
+            SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                         apply=False, now=1000.0, state={}, pm=pm, load_avg=1.0)
+        self.assertEqual(SP.plan(self.idx, "system", 160)["grow_slices"], 1)
+        self.assertEqual(pm.created, [])
+        self.assertEqual(sorted(self.idx["volumes"].keys()), before)
+
+
+    # --- S12 拆分 base 卷逐实例 ---
+    def _mk_target(self, key, vol, dest_name):
+        mnt = self.idx["volumes"][vol]["mount"]
+        os.makedirs(os.path.join(mnt, dest_name), exist_ok=True)
+        real = os.path.join(mnt, dest_name)
+        src = os.path.join(self.tmp, "link_" + key)
+        if not os.path.lexists(src):
+            os.symlink(real, src)
+        self.idx["targets"][key] = {"key": key, "vol_key": vol, "src": src,
+                                    "dest": real, "size_mib": 4.0}
+
+    def test_s12_split_base_step(self):
+        # 有目标 → dry-run 出计划，apply 建 slice 并迁移
+        self.idx["volumes"]["system"]["mount"] = os.path.join(self.tmp, "system")
+        self.idx["volumes"]["s_system_0"]["mount"] = os.path.join(self.tmp, "s_system_0")
+        self.idx["volumes"]["s_system_1"]["mount"] = os.path.join(self.tmp, "s_system_1")
+        os.makedirs(self.idx["volumes"]["system"]["mount"], exist_ok=True)
+        self._mk_target("t1", "system", "t1")
+        self.idx["volumes"]["s_system_0"]["status"] = "released"
+        self.idx["volumes"]["s_system_1"]["status"] = "released"
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            plan = SP.split_base_step(self.idx, "system", apply=False, pm=pm)
+            self.assertIn("plan", plan)
+            rep = SP.split_base_step(self.idx, "system", apply=True, pm=pm)
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep.get("created_slice"))
+        self.assertEqual(self.idx["targets"]["t1"]["vol_key"], rep["to_slice"])
+
+    def test_s13_split_base_busy_and_idle_detach(self):
+        self.idx["volumes"]["system"]["mount"] = os.path.join(self.tmp, "system")
+        os.makedirs(self.idx["volumes"]["system"]["mount"], exist_ok=True)
+        self._mk_target("t1", "system", "t1")
+        with mock.patch.object(SP, "_busy", return_value=True):
+            rep = SP.split_base_step(self.idx, "system", apply=True, pm=FakePM(self.idx))
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["error"], "base busy")
+        # 无目标且低利用 → 卸载 base
+        self.idx["targets"].clear()
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep2 = SP.split_base_step(self.idx, "system", apply=True, pm=pm)
+        self.assertTrue(rep2["ok"])
+        self.assertEqual(rep2["detached_base"], "system")
+        self.assertEqual(pm.detached, ["system"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
