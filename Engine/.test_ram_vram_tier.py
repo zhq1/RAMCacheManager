@@ -1373,7 +1373,7 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         self.assertNotEqual(st["entries"].get("auto_build_unit", {}).get("tier"), "vram")
 
     def test_p2_a_build_vram_cap_ratio_blocks_new_unit(self):
-        """P2-a：冷构建已占 ≥55% 显存时，新冷构建单元不进显存。"""
+        """P2-a：构建已占 ≥70% 显存上限时，新构建单元不进显存（为社交留余量）。"""
         t = self._tier()
         bp = self._mkbuild("unit2", mib=10)
         stp = t.state_path()
@@ -1391,26 +1391,21 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
         self.assertNotIn("vram", tiers, tiers)
 
-    def test_p2_b_build_never_uses_volatile_vram(self):
-        """P2-b：需求变更后构建缓存不进易失显存（断电丢失会触发重编译写盘），转内存盘。"""
+    def test_p2_b_build_uses_vram_first(self):
+        """P2-b：构建缓存默认优先显存（占比上限内），文件差异化仅对变更文件建软链。"""
         t = self._tier()
-        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
-        try:
-            bp = self._mkbuild("unit3", mib=10)
-            ent = {"key": "auto_build_ok", "category": "自动发现·冷构建单元",
-                   "path": bp, "auto": True, "size_mib": 10.0}
-            with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
-                                    "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
-                 mock.patch.object(t, "candidate_entries", return_value=[ent]), \
-                 mock.patch.object(t, "_migrate_real_to", return_value=(True, "")) as mig:
-                t.enforce(now=time.time())
-            tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
-            self.assertNotIn("vram", tiers, tiers)
-            self.assertIn("ram", tiers, tiers)
-            st = json.load(open(t.state_path(), encoding="utf-8"))
-            self.assertEqual(st["entries"]["auto_build_ok"]["tier"], "ram")
-        finally:
-            os.environ.pop("WB_VRAM_TIER_RAM_BUDGET_MIB", None)
+        bp = self._mkbuild("unit3", mib=10)
+        ent = {"key": "auto_build_ok", "category": "自动发现·冷构建单元",
+               "path": bp, "auto": True, "size_mib": 10.0}
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(t, "_migrate_real_to", return_value=(True, "")) as mig:
+            t.enforce(now=time.time())
+        tiers = [c.args[1] for c in mig.call_args_list if len(c.args) > 1]
+        self.assertIn("vram", tiers, tiers)
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["auto_build_ok"]["tier"], "vram")
 
     def test_p3_a_social_budget_decremented_between_candidates(self):
         """P3-a：两个各 70MiB 候选、余量 120MiB → 仅第一个入显存，第二个跳过不 ENOSPC。"""
@@ -1463,11 +1458,12 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
                       "bytes": mib * 1048576, "auto": True, "last_used": last_used}
 
     def test_p4_a_existing_vram_build_demoted_to_ram_with_data(self):
-        """P4-a：已驻留显存的构建项降层到内存盘且数据保留，不阻塞程序。"""
+        """P4-a：构建超出显存占比上限时，已驻留项降层内存盘且数据保留，不阻塞程序。"""
         t = self._tier()
+        t.BUILD_VRAM_CAP_RATIO = 0.1  # quota 128 → 上限 12.8MiB，40MiB 项触发降层
         os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
         try:
-            phys, ent = self._vram_build_entry(t, "build_old", 80, time.time() - 7200)
+            phys, ent = self._vram_build_entry(t, "build_old", 40, time.time() - 7200)
             with open(t.state_path(), "w", encoding="utf-8") as f:
                 json.dump({"entries": {"build_old": ent}}, f)
             with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
@@ -1482,23 +1478,20 @@ class VramPriorityAndBudgetTests(unittest.TestCase):
         finally:
             os.environ.pop("WB_VRAM_TIER_RAM_BUDGET_MIB", None)
 
-    def test_p4_b_build_demoted_even_under_cap(self):
-        """P4-b：即使冷构建占比低于上限，也不留在易失显存（断电丢失会触发重编译写盘）。"""
+    def test_p4_b_build_stays_in_vram_under_cap(self):
+        """P4-b：构建占比低于上限时留在显存（优先显存，回归）。"""
         t = self._tier()
-        os.environ["WB_VRAM_TIER_RAM_BUDGET_MIB"] = "64"
-        try:
-            phys, ent = self._vram_build_entry(t, "build_small", 40, time.time() - 7200)
-            with open(t.state_path(), "w", encoding="utf-8") as f:
-                json.dump({"entries": {"build_small": ent}}, f)
-            with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
-                                    "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
-                 mock.patch.object(t, "candidate_entries", return_value=[]):
-                rep = t.enforce(now=time.time())
-            self.assertTrue(any(a[0] == "build_small" and a[1].startswith("vram->") for a in rep["actions"]))
-            st = json.load(open(t.state_path(), encoding="utf-8"))
-            self.assertNotEqual(st["entries"]["build_small"]["tier"], "vram")
-        finally:
-            os.environ.pop("WB_VRAM_TIER_RAM_BUDGET_MIB", None)
+        phys, ent = self._vram_build_entry(t, "build_small", 40, time.time() - 7200)
+        with open(t.state_path(), "w", encoding="utf-8") as f:
+            json.dump({"entries": {"build_small": ent}}, f)
+        with mock.patch.object(t, "social_enforce", return_value={"candidates": 0, "placed": 0,
+                                "demand_mib": 0.0, "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(t, "candidate_entries", return_value=[]):
+            rep = t.enforce(now=time.time())
+        self.assertFalse(any("build_cap" in str(a) for a in rep["actions"]))
+        self.assertTrue(os.path.islink(phys))
+        st = json.load(open(t.state_path(), encoding="utf-8"))
+        self.assertEqual(st["entries"]["build_small"]["tier"], "vram")
 
     def test_p5_a_restore_to_physical_clears_large_old_vram_target(self):
         """P5-a：恢复物理目录后旧显存目标（>40 文件）彻底清空，无空间泄漏。"""
@@ -1920,25 +1913,25 @@ class O41SpinFixTests(unittest.TestCase):
         return {"vram_fit": 1.0, "realtime": False, "total_bytes": int(size_mib * 1048576),
                 "newest_mtime": time.time() - 3600, "dominant": "build"}
 
-    # --- A1：构建缓存不进显存 ---
-    def test_o41_01_build_uses_ram_when_budget_enough(self):
-        """O41-01：allow_vram=False 且内存盘预算足 → 构建走内存盘。"""
+    # --- A1：显式禁用显存回退，构建默认优先显存 ---
+    def test_o41_01_explicit_no_vram_uses_ram_when_budget_enough(self):
+        """O41-01：显式禁用显存且内存盘预算足 → 走内存盘。"""
         tier, why = self.t._plan_target(self._profile(), "cold", True, time.time(),
                                         1000.0, True, 64.0, 10.0, 1326.0, allow_vram=False)
         self.assertEqual(tier, "ram")
-        self.assertIn("重新编译写盘", why)
+        self.assertIn("显式禁用显存", why)
 
-    def test_o41_02_build_uses_disk_when_ram_short(self):
-        """O41-02：allow_vram=False 且内存盘不足 → 构建留物理盘，绝不进显存。"""
+    def test_o41_02_explicit_no_vram_uses_disk_when_ram_short(self):
+        """O41-02：显式禁用显存且内存盘不足 → 留物理盘。"""
         tier, why = self.t._plan_target(self._profile(), "cold", True, time.time(),
                                         1000.0, True, 4.0, 10.0, 1326.0, allow_vram=False)
         self.assertEqual(tier, "disk")
-        self.assertIn("重新编译写盘", why)
+        self.assertIn("显式禁用显存", why)
 
-    def test_o41_03_non_build_still_uses_vram(self):
-        """O41-03：默认 allow_vram=True 的非构建冷缓存仍可进显存（回归）。"""
-        tier, _ = self.t._plan_target(self._profile(10.0), "cold", False, time.time(),
-                                      1000.0, True, 64.0, 10.0, 1326.0)
+    def test_o41_03_build_default_prefers_vram(self):
+        """O41-03：构建缓存默认优先显存（文件差异化仅迁移变更文件）。"""
+        tier, _ = self.t._plan_target(self._profile(256.0), "cold", True, time.time(),
+                                      1000.0, True, 64.0, 256.0, 1326.0)
         self.assertEqual(tier, "vram")
 
     # --- C1：显存上限收口 ---
@@ -2021,6 +2014,95 @@ class O41SpinFixTests(unittest.TestCase):
         self.assertTrue(ok1)
         self.assertFalse(ok2)
         self.assertIn("字节上限", why2)
+
+
+class S2TierPolicyTests(unittest.TestCase):
+    """二维分层（读写强度×体积）与 swap 防线逐实例回归。"""
+
+    def setUp(self):
+        self.t = load("wb_vram_tier_s2", ".ram_vram_tier.py")
+        self.tmp = tempfile.mkdtemp(prefix="wb_s2_tier_")
+        self.vols = [os.path.join(self.tmp, "v%d" % i) for i in range(3)]
+        for v in self.vols:
+            os.makedirs(v, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _plan(self, size_mib, heat, profile=None, vram_left=500.0, ram_ok=True,
+              ram_room=400.0, allow_vram=True, cap_mib=0.0):
+        return self.t._plan_target(profile or {"vram_fit": 0.9}, heat, False, time.time(),
+                                   vram_left, ram_ok, ram_room, size_mib, cap_mib, allow_vram)
+
+    def test_t1_01_small_hot_prefers_ram(self):
+        """T1-01：读写大且体积小（8MiB hot）优先内存盘，即使显存充足。"""
+        tier, why = self._plan(8.0, "hot")
+        self.assertEqual(tier, "ram")
+        self.assertIn("内存盘优先", why)
+
+    def test_t1_02_small_realtime_prefers_ram(self):
+        """T1-02：小体积实时写目录优先内存盘。"""
+        tier, why = self._plan(12.0, "unknown", {"realtime": True, "vram_fit": 0.9})
+        self.assertEqual(tier, "ram")
+        self.assertIn("内存盘优先", why)
+
+    def test_t1_03_small_hot_no_ram_room_stays_disk(self):
+        """T1-03：小体积高频写但内存盘余量不足→物理盘，不进显存。"""
+        tier, _ = self._plan(8.0, "hot", ram_room=4.0)
+        self.assertEqual(tier, "disk")
+
+    def test_t1_04_large_cold_prefers_vram(self):
+        """T1-04：读写小且体积庞大（256MiB cold）优先显存。"""
+        tier, why = self._plan(256.0, "cold")
+        self.assertEqual(tier, "vram")
+        self.assertIn("显存优先", why)
+
+    def test_t1_05_large_unknown_prefers_vram(self):
+        """T1-05：大体积未学习（unknown）按冷缓存优先显存。"""
+        tier, why = self._plan(200.0, "unknown")
+        self.assertEqual(tier, "vram")
+        self.assertIn("显存优先", why)
+
+    def test_t1_06_large_cold_vram_short_falls_back_ram(self):
+        """T1-06：大体积冷缓存显存不足→内存盘。"""
+        tier, _ = self._plan(256.0, "cold", vram_left=100.0, ram_room=300.0)
+        self.assertEqual(tier, "ram")
+
+    def test_t1_07_build_prefers_vram(self):
+        """T1-07：构建需要用到的文件默认优先显存（占比上限内），文件差异化另由热文件层处理。"""
+        tier, why = self._plan(256.0, "cold", allow_vram=True)
+        self.assertEqual(tier, "vram")
+        self.assertIn("显存优先", why)
+
+    def test_t2_01_swap_below_threshold_no_pressure(self):
+        """T2-01：swap 未超阈值不收紧预算。"""
+        with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "64"}), \
+             mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 400.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=8000.0):
+            budget = self.t.ram_budget_mib()
+            self.assertFalse(self.t.ram_pressure())
+            self.assertAlmostEqual(budget, 400.0 - self.t._volume_reserve_mib(400.0), places=2)
+
+    def test_t2_02_swap_over_threshold_shrinks_budget(self):
+        """T2-02：swap 超过 256MiB 按比例收紧内存盘预算（384MiB→系数 0.5）。"""
+        with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "384"}), \
+             mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 2000.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=8000.0):
+            self.assertAlmostEqual(self.t.ram_budget_mib(), 600.0, places=2)
+
+    def test_t2_03_swap_double_threshold_is_pressure(self):
+        """T2-03：swap 达到 2× 阈值判内存压力，停止向内存盘迁入。"""
+        with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "512"}), \
+             mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 400.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=8000.0):
+            self.assertTrue(self.t.ram_pressure())
+
+    def test_t2_04_swap_used_env_override(self):
+        """T2-04：swap_used_mib 环境变量覆盖与非法值回退。"""
+        with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "128.5"}):
+            self.assertEqual(self.t.swap_used_mib(), 128.5)
+        with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "bad"}):
+            self.assertGreaterEqual(self.t.swap_used_mib(), 0.0)
 
 
 if __name__ == "__main__":

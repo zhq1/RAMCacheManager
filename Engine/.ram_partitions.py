@@ -2703,6 +2703,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
     now = time.time()
     vols = {}
     for k, rec in idx["volumes"].items():
+        if k == "hot_io":
+            continue  # 编译热文件差异化专用卷，不参与池化合并/释放
         if "__resize" in k or rec.get("kind") == "micro" \
                 or rec.get("status") != "active" or not is_mounted(rec["mount"]):
             continue

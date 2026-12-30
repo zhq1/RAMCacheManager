@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -2582,6 +2583,27 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(r["error"], "destination not empty")
         self.assertEqual(os.readlink(os.path.join(src, "inner")), target_a)
         self.assertEqual(os.readlink(os.path.join(dest, "inner")), target_b)
+
+
+    def test_s5_01_hot_io_volume_not_released_by_pool_rebalance(self):
+        """S5-01：hot_io 专用高频写卷不参与池化合并/释放。"""
+        hotio = os.path.join(self.tmp, "hot_io")
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(hotio); os.makedirs(other)
+        idx = self.m.load_index()
+        idx["volumes"] = {
+            "hot_io": {"mount": hotio, "size_mib": 256, "status": "active",
+                       "auto_rebuild_at": 0.0},
+            "other": {"mount": other, "size_mib": 64, "status": "active",
+                      "auto_rebuild_at": 0.0},
+        }
+        idx["targets"] = {}
+        with mock.patch.object(self.m, "is_mounted", return_value=True), \
+             mock.patch.object(self.m, "free_mib", return_value=200.0), \
+             mock.patch.object(self.m, "detach_volume", return_value={"ok": True}):
+            self.m.pool_rebalance(idx=idx, swap_mib=0.0)
+        self.assertIn("hot_io", idx["volumes"])
+        self.assertEqual(idx["volumes"]["hot_io"]["status"], "active")
 
 
 if __name__ == "__main__":

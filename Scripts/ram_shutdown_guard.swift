@@ -33,6 +33,7 @@ if repo.isEmpty {
 let script = repo + "/Engine/.ram_writeback.py"
 let appsScript = repo + "/Engine/.ram_apps.py"
 let socialScript = repo + "/Engine/.ram_social.py"
+let hotfilesScript = repo + "/Engine/.ram_build_hotfiles.py"
 let logPath = NSHomeDirectory() + "/Library/Application Support/RAMCacheManager/logs/ram_writeback_shutdown.log"
 
 func log(_ msg: String) {
@@ -82,6 +83,8 @@ func flushOne(_ reason: String, _ path: String, _ tag: String) {
 }
 
 func flush(_ reason: String) {
+    // 编译热文件的差异数据先回写物理基线，保证下次编译增量可用
+    flushOne(reason, hotfilesScript, "build_hotfiles")
     flushOne(reason, script, "cleanup")
     flushOne(reason, appsScript, "apps")
     flushOne(reason, socialScript, "social")

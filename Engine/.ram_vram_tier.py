@@ -50,6 +50,10 @@ RAM_SHARE = 0.15               # 内存盘回退层最多占用物理可用内�
 RAM_RESERVE_MIB = 16.0         # 单卷保留余量上限（按卷比例计算，避免小卷逐卷扣 16MiB 浪费）
 VOLUME_RESERVE_RATIO = 0.12    # 单卷保留比例，与上限共同取小
 RAM_PRESSURE_FLOOR_MIB = 4.0   # 内存盘总净余量低于此值才判压力
+# 二维分层：读写大且体积小 → 内存盘优先；读写小且体积庞大 → 显存优先
+SMALL_HOT_MAX_MIB = 32.0       # 「小体积」上限：高频写小文件优先内存盘（低延迟、无 NFS 锁争用）
+LARGE_COLD_MIN_MIB = 128.0     # 「庞大」下限：低频大体积冷缓存优先显存
+SWAP_USED_MAX_MIB = 256.0      # swap 已用超过此值收紧内存盘预算，避免挤占物理内存再换出
 ORPHAN_TTL_SEC = 180.0         # 显存孤儿/临时目录未被引用且超过此时长才回收
 DANGLING_SCAN_DEPTH = 9        # 覆盖微信 xwechat_files/wxid_*/cache/YYYY-MM/Sns 深路径
 MEM_LOW_MIB = 400.0            # 物理可用内存低于此值视为紧张
@@ -60,7 +64,7 @@ DISCOVER_MIN_MIB = 1.0         # 自动发现最小目录体积
 DISCOVER_MAX_ITEMS = 96        # 容纳超大构建产物拆分出的冷编译单元
 BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，避免整体超显存上限被跳过
 BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
-BUILD_VRAM_CAP_RATIO = 0.55    # 冷构建单元在显存中的占比上限（历史兼容；新策略禁止构建进显存）
+BUILD_VRAM_CAP_RATIO = 0.70    # 构建缓存单元在显存中的占比上限（为社交缓存留 30%）
 SOCIAL_TICK_MAX_MIB = 96.0     # 单轮社交迁入显存字节上限，防止长时占用 NFS 全局锁引发 UI 转圈
 SOCIAL_TICK_MAX_FILES = 300    # 单轮社交迁入显存文件数上限
 LEARN_KEEP_SEC = 7 * 86400.0
@@ -406,8 +410,25 @@ def _volume_reserve_mib(avail):
     return min(RAM_RESERVE_MIB, max(0.0, float(avail)) * VOLUME_RESERVE_RATIO)
 
 
+def swap_used_mib():
+    """当前 swap 已用量 MiB；读取失败返回 0。支持环境变量覆盖便于测试。"""
+    override = os.environ.get("WB_VRAM_TIER_SWAP_USED_MIB")
+    if override not in (None, ""):
+        try:
+            return max(0.0, float(override))
+        except ValueError:
+            pass
+    try:
+        out = subprocess.check_output(["/usr/sbin/sysctl", "vm.swapusage"],
+                                      text=True, timeout=3)
+        m = re.search(r"used\s*=\s*([\d.]+)M", out)
+        return max(0.0, float(m.group(1))) if m else 0.0
+    except Exception:
+        return 0.0
+
+
 def ram_budget_mib(now=None):
-    """内存盘回退层可用预算：min(物理可用内存×15%, 各卷按容量比例保留后可写余量)。"""
+    """内存盘回退层可用预算：min(物理可用内存×15%×swap系数, 各卷按容量比例保留后可写余量)。"""
     override = os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB")
     if override not in (None, ""):
         try:
@@ -419,15 +440,21 @@ def ram_budget_mib(now=None):
         return 0.0
     share = _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE)
     mem_budget = max(0.0, mem_avail_mib(now) * share)
+    swap = swap_used_mib()
+    if swap > SWAP_USED_MAX_MIB:
+        factor = max(0.0, 1.0 - (swap - SWAP_USED_MAX_MIB) / SWAP_USED_MAX_MIB)
+        mem_budget *= factor
     fs_budget = sum(max(0.0, avail - _volume_reserve_mib(avail)) for _, avail in vols)
     return min(mem_budget, fs_budget)
 
 
 def ram_pressure(now=None):
-    """真实内存紧张：可用内存低于阈值，或内存盘剩余不足保留余量。"""
+    """真实内存紧张：可用内存低、swap 持续攀升，或内存盘剩余不足保留余量。"""
     if os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB") not in (None, ""):
         return ram_budget_mib(now) <= 0.0
     if mem_avail_mib(now) < MEM_LOW_MIB:
+        return True
+    if swap_used_mib() >= SWAP_USED_MAX_MIB * 2:
         return True
     vols = _ram_volumes()
     return bool(vols) and sum(max(0.0, avail - _volume_reserve_mib(avail))
@@ -1328,7 +1355,17 @@ def _build_context(key, path, is_auto):
 
 def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0,
                  allow_vram=True):
-    """综合文件类型、读写学习、预算给出目标层与原因。返回 (tier, reason)。"""
+    """二维分层 + 预算给出目标层与原因。返回 (tier, reason)。
+
+    读写要求大且体积小 → 内存盘优先（低延迟、无 NFS 全局锁争用）；
+    读写要求小且体积庞大 → 显存盘优先（容量大、写频次低，构建缓存默认优先显存）；
+    文件差异化由 .ram_build_hotfiles.py 执行：仅变更文件进易失层，未变更文件留物理盘。
+    """
+    # 小体积高频写：即使显存有余量也优先内存盘
+    if size_mib <= SMALL_HOT_MAX_MIB and (heat == "hot" or bool(profile.get("realtime"))):
+        if ram_ok and ram_room >= size_mib:
+            return "ram", "小体积高频写（%.1f MiB≤%.0f MiB）→内存盘优先" % (size_mib, SMALL_HOT_MAX_MIB)
+        return "disk", "小体积高频写但内存盘余量不足，留物理盘"
     why = _unsuit_reason(profile, heat, is_auto, now)
     if why:
         if ram_ok and ram_room >= size_mib:
@@ -1341,11 +1378,13 @@ def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_
             return "ram", "体积 %.0f MiB 超过显存卷上限 %.0f MiB→回退内存盘" % (size_mib, cap_mib)
         return "disk", "体积 %.0f MiB 超过显存卷上限 %.0f MiB 且内存盘余量不足，保持物理盘" % (size_mib, cap_mib)
     if not allow_vram:
-        why_txt = "构建缓存不进易失显存（断电丢失会导致重新编译写盘）"
+        # 显式禁止显存（外部调用/测试）：回退内存盘或物理盘
         if ram_ok and ram_room >= size_mib:
-            return "ram", why_txt + "→放内存盘"
-        return "disk", why_txt + "（内存盘余量不足，留物理盘）"
+            return "ram", "显式禁用显存→放内存盘"
+        return "disk", "显式禁用显存且内存盘余量不足，留物理盘"
     if vram_left >= size_mib:
+        if size_mib >= LARGE_COLD_MIN_MIB and heat in ("cold", "unknown"):
+            return "vram", "大体积低频写（%.1f MiB≥%.0f MiB）→显存优先" % (size_mib, LARGE_COLD_MIN_MIB)
         return "vram", "冷缓存·优先显存"
     if ram_ok and ram_room >= size_mib:
         return "ram", "显存余量不足→回退内存盘"
@@ -2482,7 +2521,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
                 vram_left_eff = 0.0  # 冷构建超出占比上限：回退内存盘或物理盘
             plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left_eff, ram_ok, ram_room,
-                                             size_mib, vram_cap_mib(), allow_vram=not build_like)
+                                             size_mib, vram_cap_mib(), allow_vram=True)
             if build_like and plan_tier == "ram" and "冷构建" in reason:
                 reason = reason + "·冷构建显存占比上限"
             meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
@@ -2539,8 +2578,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 pass
             if cur == "vram":
                 unsuit = _unsuit_reason(prof, heat, is_auto, now)
-                if build_like and not unsuit:
-                    unsuit = "构建缓存不进易失显存（断电丢失会导致重新编译写盘）"
+                if build_like and not unsuit and build_budget > 0 \
+                        and build_vram_used + size_mib > build_budget:
+                    unsuit = "构建缓存超出显存占比上限→降层（为社交缓存留余量）"
                 if unsuit:
                     # 实时性敏感/变为热数据/非冷缓存：从显存降层（内存盘优先，否则物理盘），绝不阻塞
                     if ram_ok and ram_room >= size_mib:
