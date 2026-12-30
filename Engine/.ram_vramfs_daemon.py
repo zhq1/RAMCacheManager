@@ -30,6 +30,7 @@ import time
 AUTO_MIN_MIB = 64
 AUTO_STEP_MIB = 32
 AUTO_MAX_MIB = 2048  # 自动配额最多到设备可用上限（由 hard_limit 裁剪；独显 2048 MiB 默认比例 50% → 上限 1024 MiB）
+AUTO_HARD_SAFE_RATIO = float(os.environ.get("WB_RAM_VRAM_AUTO_SAFE_RATIO", "0.90"))  # 自动配额留 10% 余量，避免 chunk 分配顶满触发 NFS 慢 RPC
 AUTO_GROW_RATIO = 0.85
 AUTO_SHRINK_RATIO = 0.25
 AUTO_SHRINK_HOLD_S = 30.0
@@ -592,8 +593,9 @@ class VramfsDaemon(object):
                 old = self.quota_mib
                 demand = self.read_demand(now)
                 self.demand_mib = demand
+                hard_safe = max(AUTO_MIN_MIB, int(hard_eff * AUTO_HARD_SAFE_RATIO))
                 new_q, self.auto_state = plan_auto(
-                    self.auto_state, used, self.quota_mib, hard_eff, now,
+                    self.auto_state, used, self.quota_mib, hard_safe, now,
                     sample=True, demand_mib=demand)
                 # 迟滞闸门：urgent 跳过两道闸门防 ENOSPC；守护基于真实 p90/需求的扩容
                 # growth_confirm=AUTO_GROWTH_CONFIRM（默认 1）仅受 120s 变更间隔约束，

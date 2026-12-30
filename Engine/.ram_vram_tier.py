@@ -60,7 +60,9 @@ DISCOVER_MIN_MIB = 1.0         # 自动发现最小目录体积
 DISCOVER_MAX_ITEMS = 96        # 容纳超大构建产物拆分出的冷编译单元
 BUILD_UNIT_SPLIT_MIB = 512.0   # 超过此体积的构建产物下钻拆分，避免整体超显存上限被跳过
 BUILD_UNIT_MAX_MIB = 640.0     # 单个冷编译单元上限（需低于显存可分配上限）
-BUILD_VRAM_CAP_RATIO = 0.55    # 冷构建单元在显存中的占比上限，为社交缓存预留空间
+BUILD_VRAM_CAP_RATIO = 0.55    # 冷构建单元在显存中的占比上限（历史兼容；新策略禁止构建进显存）
+SOCIAL_TICK_MAX_MIB = 96.0     # 单轮社交迁入显存字节上限，防止长时占用 NFS 全局锁引发 UI 转圈
+SOCIAL_TICK_MAX_FILES = 300    # 单轮社交迁入显存文件数上限
 LEARN_KEEP_SEC = 7 * 86400.0
 REPO_BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep + "build"
 # 浏览器安全/崩溃上报/证书校验基础设施：体积小、必须留盘，禁止改链到易失显存，
@@ -488,12 +490,14 @@ def _ext_group(filename):
 
 
 def vram_cap_mib():
-    """显存卷硬上限（守护探测的设备可分配上限），未知则 0。"""
+    """显存卷单条目体积上限：取实际生效配额与设备硬上限较小值，避免按未收口硬上限超写。"""
     d = _status_cached()
     try:
-        return max(0.0, float(d.get("hard_limit_mib") or 0)) if isinstance(d, dict) else 0.0
+        hard = max(0.0, float(d.get("hard_limit_mib") or 0)) if isinstance(d, dict) else 0.0
+        quota = max(0.0, float(d.get("quota_mib") or 0)) if isinstance(d, dict) else 0.0
     except (TypeError, ValueError):
         return 0.0
+    return min(quota, hard) if quota > 0 else hard
 
 
 def analyze_dir(path, max_files=1200, now=None, build_context=False):
@@ -1321,7 +1325,8 @@ def _build_context(key, path, is_auto):
     return "/node_modules/.cache" in low or "/dist/" in low
 
 
-def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0):
+def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_mib, cap_mib=0.0,
+                 allow_vram=True):
     """综合文件类型、读写学习、预算给出目标层与原因。返回 (tier, reason)。"""
     why = _unsuit_reason(profile, heat, is_auto, now)
     if why:
@@ -1334,6 +1339,11 @@ def _plan_target(profile, heat, is_auto, now, vram_left, ram_ok, ram_room, size_
         if ram_ok and ram_room >= size_mib:
             return "ram", "体积 %.0f MiB 超过显存卷上限 %.0f MiB→回退内存盘" % (size_mib, cap_mib)
         return "disk", "体积 %.0f MiB 超过显存卷上限 %.0f MiB 且内存盘余量不足，保持物理盘" % (size_mib, cap_mib)
+    if not allow_vram:
+        why_txt = "构建缓存不进易失显存（断电丢失会导致重新编译写盘）"
+        if ram_ok and ram_room >= size_mib:
+            return "ram", why_txt + "→放内存盘"
+        return "disk", why_txt + "（内存盘余量不足，留物理盘）"
     if vram_left >= size_mib:
         return "vram", "冷缓存·优先显存"
     if ram_ok and ram_room >= size_mib:
@@ -1892,6 +1902,28 @@ def social_candidate_entries(m=None, running_map=None, allow_running_cache=True)
     return out
 
 
+def _quick_file_count(path, limit):
+    """只读快速计数（达到 limit 即停），用于单轮批量迁移文件额度控制。"""
+    n = 0
+    for _dp, _dns, fns in os.walk(path, followlinks=False):
+        n += len(fns)
+        if n >= limit:
+            return n
+    return n
+
+
+def _tick_copy_quota(src, size, tick_mib, tick_files):
+    """单轮迁移额度判定；返回 (是否允许, 拒绝原因, 文件数)。"""
+    if tick_mib + size > SOCIAL_TICK_MAX_MIB:
+        return False, "单轮迁移字节上限 %.0f MiB" % SOCIAL_TICK_MAX_MIB, 0
+    if tick_files >= SOCIAL_TICK_MAX_FILES:
+        return False, "单轮迁移文件上限 %d" % SOCIAL_TICK_MAX_FILES, 0
+    n = _quick_file_count(src, SOCIAL_TICK_MAX_FILES - tick_files + 1) if size > 0 else 0
+    if tick_files + n > SOCIAL_TICK_MAX_FILES:
+        return False, "单轮迁移文件上限 %d" % SOCIAL_TICK_MAX_FILES, n
+    return True, "", n
+
+
 def reclaim_vram_orphans(now=None, dry_run=False, ttl_sec=ORPHAN_TTL_SEC):
     """回收显存 `_tier` 下的 `.tier_tmp` 残留与状态已回退的孤儿目录。
 
@@ -2079,6 +2111,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     cap = max(0.0, vram_cap_mib())
     pending = 0.0        # 尚未入显存的候选体积（需额外配额）
     placed = 0
+    tick_mib = 0.0       # 单轮迁移字节额度，避免长时占用 NFS 全局锁
+    tick_files = 0       # 单轮迁移文件额度
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
@@ -2129,6 +2163,11 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                                 "size_mib": round(size, 2),
                                 "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
                 continue
+            ok_tick, why_tick, nfiles = _tick_copy_quota(src, size, tick_mib, tick_files)
+            if not ok_tick:
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": round(size, 2), "reason": why_tick})
+                continue
             if dry_run:
                 actions.append((key, "disk->vram(direct)", "plan"))
                 continue
@@ -2170,6 +2209,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                          "importance": int(ent.get("importance") or 0),
                          "bak": bak if os.path.isdir(bak) else ""}
             placed += 1
+            tick_mib += size
+            tick_files += nfiles
             left = max(0.0, left - size)
             actions.append((key, "disk->vram(direct)", "ok"))
             continue
@@ -2220,6 +2261,12 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                             "size_mib": round(size, 2),
                             "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
             continue
+        ok_tick, why_tick, nfiles = _tick_copy_quota(src if os.path.isdir(src) else cur,
+                                                     size, tick_mib, tick_files)
+        if not ok_tick:
+            skipped.append({"key": key, "path": src, "category": ent["category"],
+                            "size_mib": round(size, 2), "reason": why_tick})
+            continue
         if dry_run:
             actions.append((key, "wx_ramdisk->vram", "plan"))
             continue
@@ -2267,6 +2314,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
                      "size_mib": round(size, 2)}
         placed += 1
+        tick_mib += size
+        tick_files += nfiles
         left = max(0.0, left - size)
         actions.append((key, "wx_ramdisk->vram" if was_linked else "disk->vram", "ok"))
     # demand_mib 语义 = 显存卷目标总容量 = 已迁占用 used + 尚未迁入的候选体积 pending。
@@ -2341,7 +2390,9 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
     for key, ent in list(entries.items()):
         p = ent.get("path") if isinstance(ent, dict) else ""
         if p and p not in seen_paths and os.path.islink(p) and _managed_root(p):
-            cands.append({"key": key, "category": ent.get("category") or "缓存", "path": p, "auto": False})
+            cat_old = str(ent.get("category") or "")
+            cands.append({"key": key, "category": cat_old or "缓存", "path": p,
+                          "auto": bool(ent.get("auto")) or ("构建" in cat_old) or ("自动发现" in cat_old)})
 
     def note_skip(key, path, cat, size_mib, reason, profile, heat, auto):
         if len(skipped) < 24:
@@ -2430,7 +2481,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
             if build_like and build_budget > 0 and build_vram_used + size_mib > build_budget:
                 vram_left_eff = 0.0  # 冷构建超出占比上限：回退内存盘或物理盘
             plan_tier, reason = _plan_target(prof, heat, is_auto, now, vram_left_eff, ram_ok, ram_room,
-                                             size_mib, vram_cap_mib())
+                                             size_mib, vram_cap_mib(), allow_vram=not build_like)
             if build_like and plan_tier == "ram" and "冷构建" in reason:
                 reason = reason + "·冷构建显存占比上限"
             meta = _kv(key, plan_tier, reason, prof, heat, is_auto)
@@ -2487,6 +2538,8 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                 pass
             if cur == "vram":
                 unsuit = _unsuit_reason(prof, heat, is_auto, now)
+                if build_like and not unsuit:
+                    unsuit = "构建缓存不进易失显存（断电丢失会导致重新编译写盘）"
                 if unsuit:
                     # 实时性敏感/变为热数据/非冷缓存：从显存降层（内存盘优先，否则物理盘），绝不阻塞
                     if ram_ok and ram_room >= size_mib:
