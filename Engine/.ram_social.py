@@ -1040,6 +1040,153 @@ def heal_demote_dangling_links(r):
     return fixed
 
 
+def _restore_demote_file_link(p, target):
+    """把容器内指向 .wb_disk_cache 的有效下沉链还原为原路径真实文件/目录（零拷贝优先）。"""
+    try:
+        if os.stat(os.path.dirname(p)).st_dev == os.stat(target).st_dev:
+            os.rename(target, p)  # 同卷原子替换软链为真实文件/目录
+            return True
+    except OSError:
+        pass
+    tmp = p + ".wb_demote_tmp_%d" % os.getpid()
+    try:
+        if os.path.isdir(target):
+            if os.path.lexists(tmp):
+                shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(target, tmp, symlinks=True)
+            os.unlink(p)
+            os.rename(tmp, p)
+            shutil.rmtree(target, ignore_errors=True)
+            return True
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        shutil.copy2(target, tmp)
+        os.replace(tmp, p)
+        os.unlink(target)
+        return True
+    except OSError:
+        try:
+            if os.path.lexists(tmp):
+                if os.path.isdir(tmp) and not os.path.islink(tmp):
+                    shutil.rmtree(tmp, ignore_errors=True)
+                else:
+                    os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _disk_cache_refs(r):
+    """收集仍被软链引用的 .wb_disk_cache 目标（容器真实目录 + 内存盘挂载卷）。"""
+    refs = set()
+    roots = [r.get("data_root") or "", (r.get("annex") or {}).get("appdata") or ""]
+    if mounted(r["mount"]):
+        roots.append(r["mount"])
+    for base in roots:
+        if not base or not os.path.isdir(base):
+            continue
+        for dp, dirs, files in os.walk(base, followlinks=False):
+            dirs[:] = [d for d in dirs
+                       if not os.path.islink(os.path.join(dp, d))
+                       and d not in (".wb_disk_cache", ".wb_ramtest")]
+            for name in list(dirs) + list(files):
+                p = os.path.join(dp, name)
+                if not os.path.islink(p):
+                    continue
+                try:
+                    link = os.readlink(p)
+                except OSError:
+                    continue
+                if ".wb_disk_cache" not in link:
+                    continue
+                tgt = link if os.path.isabs(link) else os.path.normpath(
+                    os.path.join(os.path.dirname(p), link))
+                refs.add(os.path.realpath(tgt))
+    return refs
+
+
+def heal_container_demote_links(r):
+    """还原/清理容器真实目录内残留的逐文件下沉软链（.wb_disk_cache）。
+
+    历史 demote_file 把内存盘内文件搬到 data_root/.wb_disk_cache 并留绝对软链；目录
+    还原为容器真实目录后这些软链成为遗留：悬空链导致 QQ 头像/表情加载失败（不显示），
+    有效链让文件继续滞留在旧缓存目录。本函数只处理容器真实目录（不含挂载卷——挂载卷
+    内有效下沉链是现行机制，由 heal_demote_dangling_links 负责断链清理）：
+    有效链同卷原子搬回原路径，悬空链删除，最后回收 .wb_disk_cache 内无引用残留。
+    """
+    restored = 0
+    removed = 0
+    freed = 0
+    cache_dirs = []
+    roots = [r.get("data_root") or "", (r.get("annex") or {}).get("appdata") or ""]
+    mreal = os.path.realpath(r["mount"]) if r.get("mount") else ""
+    for base in roots:
+        if not base or not os.path.isdir(base):
+            continue
+        if mreal and os.path.realpath(base).startswith(mreal.rstrip("/") + "/"):
+            continue
+        cache_dir = os.path.join(base, ".wb_disk_cache")
+        if os.path.isdir(cache_dir):
+            cache_dirs.append(cache_dir)
+        for dp, dirs, files in os.walk(base, followlinks=False):
+            dirs[:] = [d for d in dirs
+                       if not os.path.islink(os.path.join(dp, d))
+                       and d not in (MOUNT_NAME, ".wb_disk_cache", ".wb_ramtest")
+                       and not d.startswith(".wb_bak_")]
+            for name in list(dirs) + list(files):
+                p = os.path.join(dp, name)
+                if not os.path.islink(p):
+                    continue
+                try:
+                    link = os.readlink(p)
+                except OSError:
+                    continue
+                if ".wb_disk_cache" not in link:
+                    continue
+                tgt = link if os.path.isabs(link) else os.path.normpath(
+                    os.path.join(os.path.dirname(p), link))
+                if os.path.exists(tgt):
+                    if _restore_demote_file_link(p, tgt):
+                        restored += 1
+                else:
+                    try:
+                        os.unlink(p)
+                        removed += 1
+                    except OSError:
+                        pass
+    # 回收 .wb_disk_cache 内无引用残留（跳过刚写入文件避免与正在进行的下沉竞态）
+    refs = _disk_cache_refs(r)
+    now = time.time()
+    for cache_dir in cache_dirs:
+        for dp, dirs, files in os.walk(cache_dir, topdown=False):
+            for name in files:
+                p = os.path.join(dp, name)
+                try:
+                    rp = os.path.realpath(p)
+                    if rp in refs:
+                        continue
+                    st = os.lstat(p)
+                    if os.path.islink(p) or now - st.st_mtime < 300:
+                        continue
+                    os.unlink(p)
+                    freed += st.st_size
+                except OSError:
+                    pass
+            for name in dirs:
+                p = os.path.join(dp, name)
+                try:
+                    if not os.path.islink(p) and not os.listdir(p):
+                        os.rmdir(p)
+                except OSError:
+                    pass
+        try:
+            if os.path.isdir(cache_dir) and not os.listdir(cache_dir):
+                os.rmdir(cache_dir)
+        except OSError:
+            pass
+    return {"restored": restored, "removed": removed, "freed": freed}
+
+
 def _restore_fallback_links(r):
     """按卸载期间记录的回退清单精确恢复托管软链，避免嵌套链因不跟随 symlink 扫描而丢失。"""
     mp = r["mount"]
@@ -3324,6 +3471,7 @@ def daemon():
     last_smart = 0.0
     last_daily = ""
     last_reclaim = 0.0
+    last_container_heal = {}
     last_rebalance = 0.0
     last_premount = 0.0
     while running[0]:
@@ -3349,6 +3497,13 @@ def daemon():
                     nd = heal_demote_dangling_links(r)
                     if nd:
                         log("HEAL_DEMOTE_DANGLING %s %d" % (r["key"], nd))
+                    if time.time() - last_container_heal.get(r["key"], 0) >= 300:
+                        last_container_heal[r["key"]] = time.time()
+                        hc = heal_container_demote_links(r)
+                        if hc["restored"] or hc["removed"] or hc["freed"]:
+                            log("HEAL_CONTAINER_DEMOTE %s restored=%d removed=%d freed=%.1fMiB"
+                                % (r["key"], hc["restored"], hc["removed"],
+                                   hc["freed"] / 1048576.0))
                     if not exact_run.get(r["key"]):
                         n4 = restore_disabled_targets(r)
                         if n4:

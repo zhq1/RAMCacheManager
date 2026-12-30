@@ -2086,6 +2086,80 @@ class TestDemoteDanglingHeal(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_s77_heal_container_demote_links_restores_and_cleans(self):
+        """容器真实目录遗留下沉链：有效链搬回真实文件、断链删除、缓存残留回收。"""
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-container-demote-")
+        try:
+            container = os.path.join(tmp, "QQ")
+            avatar = os.path.join(container, "nt_qq_x", "nt_data", "avatar")
+            cache = os.path.join(container, ".wb_disk_cache", "nt_qq_x", "nt_data", "avatar")
+            mount = os.path.join(tmp, "mp")
+            os.makedirs(avatar)
+            os.makedirs(cache)
+            os.makedirs(os.path.join(mount, "Pic"))
+            # 有效链：目标存在 -> 应搬回真实文件
+            ok_tgt = os.path.join(cache, "s_ok")
+            with open(ok_tgt, "wb") as f:
+                f.write(b"AVATAR-OK")
+            os.symlink(ok_tgt, os.path.join(avatar, "s_ok"))
+            # 断链：目标缺失 -> 应删除
+            os.symlink(os.path.join(cache, "s_gone"), os.path.join(avatar, "s_gone"))
+            # 真实文件与非托管链不动
+            with open(os.path.join(avatar, "s_real"), "wb") as f:
+                f.write(b"REAL")
+            os.symlink(os.path.join(tmp, "other_missing"), os.path.join(avatar, "other"))
+            # 无引用旧缓存文件 -> 回收
+            stale = os.path.join(cache, "s_stale")
+            with open(stale, "wb") as f:
+                f.write(b"STALE" * 100)
+            old = time.time() - 3600
+            os.utime(stale, (old, old))
+            # 挂载卷内有效下沉链（现行机制）引用的目标必须保留
+            mount_tgt = os.path.join(cache, "s_mount")
+            with open(mount_tgt, "wb") as f:
+                f.write(b"MOUNT-OK")
+            os.utime(mount_tgt, (old, old))
+            os.symlink(mount_tgt, os.path.join(mount, "Pic", "s_mount"))
+            r = {"key": "qq", "data_root": container, "mount": mount}
+            with mock.patch.object(m, "mounted", return_value=True):
+                res = m.heal_container_demote_links(r)
+            self.assertEqual(res["restored"], 1)
+            self.assertEqual(res["removed"], 1)
+            self.assertGreaterEqual(res["freed"], 500)
+            ok_p = os.path.join(avatar, "s_ok")
+            self.assertFalse(os.path.islink(ok_p))
+            self.assertEqual(open(ok_p, "rb").read(), b"AVATAR-OK")
+            self.assertFalse(os.path.lexists(os.path.join(avatar, "s_gone")))
+            self.assertEqual(open(os.path.join(avatar, "s_real"), "rb").read(), b"REAL")
+            self.assertTrue(os.path.islink(os.path.join(avatar, "other")))
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.islink(os.path.join(mount, "Pic", "s_mount")))
+            self.assertTrue(os.path.isfile(mount_tgt))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_s78_heal_container_demote_links_idempotent(self):
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb-container-demote2-")
+        try:
+            container = os.path.join(tmp, "QQ")
+            avatar = os.path.join(container, "nt_data", "avatar")
+            os.makedirs(avatar)
+            os.makedirs(os.path.join(container, ".wb_disk_cache"))
+            os.symlink(os.path.join(container, ".wb_disk_cache", "missing"),
+                       os.path.join(avatar, "s_x"))
+            r = {"key": "qq", "data_root": container, "mount": os.path.join(tmp, "mp")}
+            with mock.patch.object(m, "mounted", return_value=False):
+                res = m.heal_container_demote_links(r)
+            self.assertEqual(res["removed"], 1)
+            with mock.patch.object(m, "mounted", return_value=False):
+                res2 = m.heal_container_demote_links(r)
+            self.assertEqual(res2["removed"], 0)
+            self.assertEqual(res2["restored"], 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestCopyToRam(unittest.TestCase):
     """显存卷 NFS 回灌改用 cp -R；普通内存盘沿用 rsync -a。"""
