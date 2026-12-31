@@ -520,6 +520,7 @@ ensure_volatile_volume() {
   fi
   mkdir -p "$VOLATILE_MNT" 2>/dev/null || true
   if /sbin/mount -t hfs -o nobrowse,noowners "$dev" "$VOLATILE_MNT" 2>/dev/null; then
+    : > "$VOLATILE_MNT/.metadata_never_index" 2>/dev/null || true
     log "独立可变卷已挂载：${VOLATILE_MNT}（${VOLATILE_TIER_MIB}MiB，与 Chrome 解耦）"
     return 0
   fi
@@ -1001,6 +1002,7 @@ mount_ram() {
   # 空卷必须预建 Default/Default：ensure_profile_cache_links 依赖该目录，
   # 否则卸载后重建卷会导致 Chrome 缓存永久滞留物理盘
   mkdir -p "$MNT/Default/Default" "$MNT/ChromeProfiles" 2>/dev/null || true
+  : > "$MNT/.metadata_never_index" 2>/dev/null || true
   log "已挂载 ${tier}MiB 共享内存盘（${dev}，整卷峰值 ${PEAK_TOTAL_MIB}MiB，其它项目峰值 ${PEAK_OTHER_MIB}MiB）"
   return 0
 }

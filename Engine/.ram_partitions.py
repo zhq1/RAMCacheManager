@@ -198,6 +198,15 @@ def _mounted_of_dev(dev):
     return ""
 
 
+def _mark_no_index(mnt):
+    """禁止 Spotlight 索引易失 RAM 卷：避免 mds 在内存盘里写索引并长期持有句柄阻塞缩容。"""
+    try:
+        with open(os.path.join(mnt, ".metadata_never_index"), "wb"):
+            pass
+    except OSError:
+        pass
+
+
 def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
     """创建并挂载每程序独立 ram:// 小卷，登记索引。"""
     idx = idx if idx is not None else load_index()
@@ -238,6 +247,7 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
                 _run(["/sbin/umount", auto2], timeout=10)
             _run(["/usr/bin/hdiutil", "detach", dev], timeout=20)
             return {"ok": False, "error": "mount failed: %s" % (err or "").strip()[:160]}
+    _mark_no_index(mnt)
     rec = {"key": key, "dev": dev, "mount": mnt, "size_mib": size,
            "created_at": int(time.time()), "status": "active"}
     idx["volumes"][key] = rec

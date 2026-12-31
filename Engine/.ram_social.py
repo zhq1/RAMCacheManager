@@ -483,6 +483,15 @@ def log_throttled(key, msg, interval=600):
     return True
 
 
+def _mark_no_index(mp):
+    """禁止 Spotlight 索引易失 RAM 卷（避免 mds 索引写内存盘并长期持有句柄阻塞缩容）。"""
+    try:
+        with open(os.path.join(mp, ".metadata_never_index"), "wb"):
+            pass
+    except OSError:
+        pass
+
+
 def _run(cmd, timeout=20):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -906,6 +915,7 @@ def mount_root(r, size_mib=None, gate=True):
         return False, "mount failed: %s" % err2
     # 参考项目关键步骤：挂载后 ram 卷默认属主/权限偏严，chmod 777 + 写入校验
     _run(["/bin/chmod", "777", mp])
+    _mark_no_index(mp)
     probe = os.path.join(mp, ".wb_write_test")
     try:
         with open(probe, "w", encoding="utf-8") as f:
@@ -3014,6 +3024,7 @@ def _attach_ram_at(r, size_mib, mp):
         _run(["/usr/bin/hdiutil", "detach", dev, "-force"])
         return False, "", "mount failed: %s" % err2
     _run(["/bin/chmod", "777", mp])
+    _mark_no_index(mp)
     return True, dev, ""
 
 
@@ -3107,6 +3118,7 @@ def _live_resize_root_impl(r, want_mib):
         if rc != 0 or not mounted(mp):
             raise RuntimeError("remount new failed: %s" % err)
         _run(["/bin/chmod", "777", mp])
+        _mark_no_index(mp)
         if dangling_links(r):
             raise RuntimeError("dangling after resize")
         if old_dev:

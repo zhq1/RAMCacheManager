@@ -2681,5 +2681,19 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(big))
 
 
+class TestNoIndexMarker(unittest.TestCase):
+    def test_p01_mark_no_index_file_created_and_best_effort(self):
+        tmp = tempfile.mkdtemp(prefix="wb_noidx_")
+        try:
+            m = load_mod()
+            m._mark_no_index(tmp)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, ".metadata_never_index")))
+            self.assertEqual(os.path.getsize(os.path.join(tmp, ".metadata_never_index")), 0)
+            # 重复调用幂等；目录不存在不抛异常
+            m._mark_no_index(tmp)
+            m._mark_no_index(os.path.join(tmp, "no_such_dir"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

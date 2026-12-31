@@ -2424,5 +2424,19 @@ class LegacyBackingAndVramLinkTests(unittest.TestCase):
         self.assertTrue(os.path.islink(src2), "显存层直放链不得被还原为物理目录")
 
 
+class TestNoIndexMarker(unittest.TestCase):
+    def test_m01_mark_no_index_file_created_and_best_effort(self):
+        m = load_mod("wb_ram_social_noidx")
+        tmp = tempfile.mkdtemp(prefix="wb_soc_noidx_")
+        try:
+            m._mark_no_index(tmp)
+            p = os.path.join(tmp, ".metadata_never_index")
+            self.assertTrue(os.path.isfile(p))
+            self.assertEqual(os.path.getsize(p), 0)
+            m._mark_no_index(tmp)
+            m._mark_no_index(os.path.join(tmp, "missing"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
