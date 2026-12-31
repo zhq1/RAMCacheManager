@@ -479,6 +479,21 @@ class BrowserCacheTests(unittest.TestCase):
             B._grow_slice(40)
         self.assertEqual(calls[-1], ("s_browser_1", 64))
 
+    def test_b19_empty_real_cache_dir_not_migrated(self):
+        """B19：空缓存目录不迁移（无数据可加速，减少条目/卷 churn）；写入数据后再纳管。"""
+        src = os.path.join(self.home, ".app/session/empty/Cache")
+        os.makedirs(src, exist_ok=True)
+        rep = B.tick(refresh=True)
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(any(x.get("src") == src and x.get("reason") == "empty"
+                            for x in rep["skipped"]), rep)
+        self.assertEqual(rep["migrated"], [])
+        with open(os.path.join(src, "data_0"), "wb") as f:
+            f.write(b"cache")
+        rep2 = B.tick(refresh=True)
+        self.assertTrue(os.path.islink(src), rep2["actions"] if "actions" in rep2 else rep2)
+        self.assertEqual(len(rep2["migrated"]), 1)
+
     def test_b18_browser_proc_match_generic(self):
         """B18：浏览器进程按应用名通用识别；Electron 应用（WorkBuddy/Slack）不算浏览器进程。"""
         yes = [

@@ -1302,6 +1302,11 @@ def tick(now=None, dry_run=False, max_items=40, max_move_mib=192.0, refresh=Fals
     moved_mib = 0.0
     moved_count = 0
     for sz, p, kind, detail in sized:
+        if kind == "dir" and sz <= 0.0:
+            # 空缓存目录（0 字节）不迁移：没有可加速的数据，迁移只会增加条目与卷 churn；
+            # 等应用真正写入缓存后再纳管（悬空旧链仍需修复，不走此分支）
+            summ["skipped"].append({"src": p, "reason": "empty"})
+            continue
         if moved_count >= max_items:
             summ["skipped"].append({"src": p, "reason": "round_item_limit"})
             continue
