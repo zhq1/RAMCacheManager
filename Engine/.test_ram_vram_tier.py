@@ -1888,13 +1888,25 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
                          [os.path.realpath(v) for v in self.vols])
 
     def test_q1_b_ram_budget_sums_all_volumes(self):
-        """Q1-b：ram_budget_mib 汇总所有卷余量（每卷按容量比例保留，上限 16MiB）。"""
-        # 三个卷各 1073741824 bytes (1024MiB) 临时文件系统，实际占用由 fill 决定
-        avail = [a for _, a in self.t._ram_volumes()]
-        expect = sum(max(0.0, a - self.t._volume_reserve_mib(a)) for a in avail)
-        self.assertGreater(expect, 100.0)
-        with mock.patch.object(self.t, "mem_avail_mib", return_value=1000000.0):
-            self.assertAlmostEqual(self.t.ram_budget_mib(), expect, delta=1.0)
+        """Q1-b：ram_budget_mib 汇总所有卷余量（每卷按容量比例保留，上限 16MiB）。
+
+        三个卷目录位于宿主磁盘，余量必须用确定性桩隔离（否则 CI runner 磁盘余量远大于
+        本机/内存上限，fs_budget 与 mem_budget 的 min 结果会随机器变化）。
+        """
+        avails = {self.vols[0]: 80.0, self.vols[1]: 200.0, self.vols[2]: 400.0}
+        with mock.patch.object(self.t, "_fs_avail_mib",
+                               side_effect=lambda p: avails.get(p, avails.get(os.path.realpath(p), 0.0))):
+            avail = [a for _, a in self.t._ram_volumes()]
+            self.assertEqual(avail, [80.0, 200.0, 400.0])
+            expect = sum(max(0.0, a - self.t._volume_reserve_mib(a)) for a in avail)
+            self.assertGreater(expect, 100.0)
+            with mock.patch.object(self.t, "mem_avail_mib", return_value=1000000.0):
+                got = self.t.ram_budget_mib()
+            self.assertAlmostEqual(got, expect, delta=1.0)
+            # 内存预算更紧时取内存预算（两路 min 均覆盖）
+            with mock.patch.object(self.t, "mem_avail_mib", return_value=100.0):
+                got2 = self.t.ram_budget_mib()
+            self.assertLessEqual(got2, 100.0 * self.t.RAM_SHARE + 1.0)
 
     def test_q1_c_target_for_picks_volume_by_size(self):
         """Q1-c：_target_for 按体积选择装得下的内存卷，超限时回退共享根。"""
