@@ -42,6 +42,8 @@ pub struct Node {
     pub ctime: FTime,
     pub parent: u64,
     pub children: HashMap<Vec<u8>, u64>,
+    /// READDIR 排序名缓存（目录项变更时置 None 失效）
+    pub sorted_names: Option<Vec<Vec<u8>>>,
     pub chunks: Vec<Option<u64>>,
     pub size: u64,
     pub target: Vec<u8>,
@@ -109,10 +111,11 @@ impl Vfs {
             ctime: t,
             parent: 1,
             children: HashMap::new(),
+            sorted_names: None,
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
-            nlink: 1,
+            nlink: 2,
         };
         let mut nodes = HashMap::new();
         nodes.insert(1, root);
@@ -133,12 +136,10 @@ impl VfsInner {
             Some(n) => n,
             None => return,
         };
+        // 目录 nlink 在 create/unlink/rename 时增量维护（2 + 子目录数），
+        // 不再每次属性回复都遍历全部 children（大目录上每个 LOOKUP 都是 O(n)）。
         let nlink: u32 = if n.kind == Kind::Dir {
-            2 + n
-                .children
-                .values()
-                .filter(|&&c| self.nodes.get(&c).map(|x| x.kind == Kind::Dir).unwrap_or(false))
-                .count() as u32
+            n.nlink.max(2)
         } else {
             n.nlink.max(1)
         };
@@ -253,14 +254,19 @@ impl VfsInner {
             ctime: t,
             parent,
             children: HashMap::new(),
+            sorted_names: None,
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
-            nlink: 1,
+            nlink: if kind == Kind::Dir { 2 } else { 1 },
         };
         self.nodes.insert(ino, node);
         if let Some(d) = self.nodes.get_mut(&parent) {
             d.children.insert(name.to_vec(), ino);
+            if kind == Kind::Dir {
+                d.nlink = d.nlink.saturating_add(1);
+            }
+            d.sorted_names = None;
             d.touch();
         }
         Ok(ino)
@@ -293,6 +299,7 @@ impl VfsInner {
             };
             if let Some(d) = self.nodes.get_mut(&dir) {
                 d.children.remove(name);
+                d.sorted_names = None;
                 d.touch();
             }
             if remaining > 0 {
@@ -312,6 +319,10 @@ impl VfsInner {
         self.nodes.remove(&ino);
         if let Some(d) = self.nodes.get_mut(&dir) {
             d.children.remove(name);
+            if kind == Kind::Dir {
+                d.nlink = d.nlink.saturating_sub(1);
+            }
+            d.sorted_names = None;
             d.touch();
         }
         for c in chunks {
@@ -348,6 +359,7 @@ impl VfsInner {
         }
         if let Some(d) = self.nodes.get_mut(&dir) {
             d.children.insert(name.to_vec(), src_ino);
+            d.sorted_names = None;
             d.touch();
         }
         Ok(())

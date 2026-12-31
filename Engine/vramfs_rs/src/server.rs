@@ -24,6 +24,34 @@ const SOCK_BUF: i32 = 4 << 20;
 
 extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+    #[link_name = "read"]
+    fn posix_read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+}
+
+/// 直接 recv 进 Vec 的 spare capacity，避免每次 RPC 先 memset 整块（256KiB）再覆盖写。
+/// 只有 read 完整成功后才 set_len，失败/EOF 时长度保持不变，不暴露未初始化内存。
+fn read_exact_raw(stream: &TcpStream, dst: *mut u8, len: usize) -> std::io::Result<()> {
+    let fd = stream.as_raw_fd();
+    let mut got = 0usize;
+    while got < len {
+        let n = unsafe { posix_read(fd, dst.add(got) as *mut c_void, len - got) };
+        if n > 0 {
+            got += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof",
+            ));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn tune_socket(stream: &TcpStream) {
@@ -134,8 +162,10 @@ fn read_record(stream: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<boo
         }
         if len > 0 {
             let start = buf.len();
-            buf.resize(start + len, 0);
-            stream.read_exact(&mut buf[start..start + len])?;
+            buf.reserve(len);
+            let ptr = unsafe { buf.as_mut_ptr().add(start) };
+            read_exact_raw(stream, ptr, len)?;
+            unsafe { buf.set_len(start + len) };
         }
         if h & 0x8000_0000 != 0 {
             return Ok(true);

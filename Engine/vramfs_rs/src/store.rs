@@ -422,16 +422,58 @@ impl Store {
         }
     }
 
-    pub fn execute_read(&self, pieces: &[ReadPiece], out: &mut [u8], stage: &mut Stage) -> Result<(), String> {
+    /// VRAM 直读开关：默认经 pinned stage 中转（实测比直接 DMA 入可分页 Vec 输出快约 20%，
+    /// 因 pageable 缓冲在驱动内部仍需 bounce 拷贝）；`WB_VRAM_READ_DIRECT=1` 可切直读做 A/B 验证。
+    pub fn read_direct(&self) -> bool {
+        use std::sync::OnceLock;
+        static V: OnceLock<bool> = OnceLock::new();
+        self.cl.is_some()
+            && *V.get_or_init(|| {
+                std::env::var("WB_VRAM_READ_DIRECT")
+                    .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+            })
+    }
+
+    /// 将 `pieces` 按 `dst_off` 连续覆盖 `0..total_len` 写入 `dst`。
+    /// 空洞/未写槽写 0；`direct=true` 时 VRAM 直接 DMA 到 `dst`，否则先 DMA 到 pinned stage 再拷贝。
+    /// 调用方保证 dst 指向至少 total_len 字节的可写内存（如 Vec::reserve 后的 spare）。
+    pub fn execute_read_into(
+        &self,
+        pieces: &[ReadPiece],
+        dst: *mut u8,
+        total_len: usize,
+        mut stage: Option<&mut Stage>,
+        direct: bool,
+    ) -> Result<(), String> {
+        // pieces 必须连续覆盖 0..total_len，确保返回后 dst 每个字节均已初始化
+        let mut cur = 0usize;
+        for p in pieces {
+            if p.dst_off != cur || p.dst_off.saturating_add(p.len) > total_len {
+                return Err("invalid read plan".to_string());
+            }
+            cur += p.len;
+        }
+        if cur != total_len {
+            return Err("read plan incomplete".to_string());
+        }
         match &self.cl {
             None => {
                 for p in pieces {
-                    if let Some(h) = &p.handle {
-                        if let Some(host) = &h.slab.host {
-                            let v = host.lock().unwrap_or_else(|e| e.into_inner());
-                            let base = h.slot_idx * self.chunk + p.slot_off;
-                            out[p.dst_off..p.dst_off + p.len].copy_from_slice(&v[base..base + p.len]);
+                    let d = unsafe { dst.add(p.dst_off) };
+                    match &p.handle {
+                        Some(h) => {
+                            if let Some(host) = &h.slab.host {
+                                let v = host.lock().unwrap_or_else(|e| e.into_inner());
+                                let base = h.slot_idx * self.chunk + p.slot_off;
+                                unsafe {
+                                    ptr::copy_nonoverlapping(v[base..base + p.len].as_ptr(), d, p.len);
+                                }
+                            } else {
+                                unsafe { ptr::write_bytes(d, 0, p.len) };
+                            }
                         }
+                        None => unsafe { ptr::write_bytes(d, 0, p.len) },
                     }
                 }
                 Ok(())
@@ -443,6 +485,7 @@ impl Store {
                     let h = match &p.handle {
                         Some(h) => h,
                         None => {
+                            unsafe { ptr::write_bytes(dst.add(p.dst_off), 0, p.len) };
                             i += 1;
                             continue;
                         }
@@ -450,6 +493,7 @@ impl Store {
                     let run_start = h.slot_idx * self.chunk + p.slot_off;
                     let mut run_len = p.len;
                     let mut cur_end = run_start + p.len;
+                    let run_dst_off = p.dst_off;
                     let mut j = i + 1;
                     while j < pieces.len() {
                         let q = &pieces[j];
@@ -464,27 +508,50 @@ impl Store {
                         if qmem != cur_end || run_len + q.len > self.slab_bytes {
                             break;
                         }
+                        if q.dst_off != run_dst_off + run_len {
+                            break;
+                        }
                         run_len += q.len;
                         cur_end += q.len;
                         j += 1;
                     }
-                    if run_len > stage.len {
-                        return Err("stage too small".to_string());
+                    if run_len > self.slab_bytes {
+                        return Err("slab run too large".to_string());
                     }
-                    cl.read_sync(h.slab.mem as ClMem, run_start, run_len, stage.ptr)?;
-                    for k in i..j {
-                        let q = &pieces[k];
-                        let qh = q.handle.as_ref().unwrap();
-                        let qmem = qh.slot_idx * self.chunk + q.slot_off;
-                        let off_in_run = qmem - run_start;
-                        let src = unsafe { std::slice::from_raw_parts(stage.ptr.add(off_in_run), q.len) };
-                        out[q.dst_off..q.dst_off + q.len].copy_from_slice(src);
+                    if direct {
+                        cl.read_sync(h.slab.mem as ClMem, run_start, run_len, unsafe {
+                            dst.add(run_dst_off)
+                        })?;
+                    } else {
+                        let st = stage
+                            .as_deref_mut()
+                            .ok_or_else(|| "read stage required".to_string())?;
+                        if run_len > st.len {
+                            return Err("stage too small".to_string());
+                        }
+                        cl.read_sync(h.slab.mem as ClMem, run_start, run_len, st.ptr)?;
+                        unsafe {
+                            ptr::copy_nonoverlapping(st.ptr, dst.add(run_dst_off), run_len);
+                        }
                     }
                     i = j;
                 }
                 Ok(())
             }
         }
+    }
+
+    pub fn execute_read(
+        &self,
+        pieces: &[ReadPiece],
+        out: &mut [u8],
+        stage: &mut Stage,
+    ) -> Result<(), String> {
+        let total: usize = pieces.iter().map(|p| p.len).sum();
+        if total > out.len() {
+            return Err("out too small".to_string());
+        }
+        self.execute_read_into(pieces, out.as_mut_ptr(), total, Some(stage), false)
     }
 
     pub fn execute_write(&self, pieces: &[WritePiece], data: &[u8], stage: &mut Stage) -> Result<(), String> {

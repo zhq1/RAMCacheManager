@@ -653,12 +653,21 @@ impl Handler {
                         let _ = v.unlink(store, td_ino, tname);
                     }
                 }
+                let moved_is_dir = v.nodes.get(&n_ino).map(|n| n.kind == Kind::Dir).unwrap_or(false);
                 if let Some(fd) = v.nodes.get_mut(&fd_ino) {
                     fd.children.remove(fname);
+                    if moved_is_dir {
+                        fd.nlink = fd.nlink.saturating_sub(1);
+                    }
+                    fd.sorted_names = None;
                     fd.touch();
                 }
                 if let Some(td) = v.nodes.get_mut(&td_ino) {
                     td.children.insert(tname.to_vec(), n_ino);
+                    if moved_is_dir {
+                        td.nlink = td.nlink.saturating_add(1);
+                    }
+                    td.sorted_names = None;
                     td.touch();
                 }
                 if let Some(n) = v.nodes.get_mut(&n_ino) {
@@ -685,7 +694,7 @@ impl Handler {
                         v.post_attr(store, ino.filter(|i| v.nodes.contains_key(i)), out);
                     }
                     Some(d) => {
-                        readdir(&v, store, d, cookie, count, plus, out);
+                        readdir(&mut v, store, d, cookie, count, plus, out);
                     }
                 }
             }
@@ -840,12 +849,26 @@ impl Handler {
         put_u32(out, if roff + total >= size { 1 } else { 0 });
         put_u32(out, total as u32);
         let data_start = out.len();
-        let pad = pad4(total as usize);
-        out.resize(data_start + total as usize + pad, 0);
-        if total > 0 {
-            let stage = ctx.get_stage(store).map_err(|_| ())?;
-            let data_slice = &mut out[data_start..data_start + total as usize];
-            store.execute_read(&plan, data_slice, stage).map_err(|_| ())?;
+        let total_usize = total as usize;
+        let pad = pad4(total_usize);
+        out.reserve(total_usize + pad);
+        if total_usize > 0 {
+            let dst = unsafe { out.as_mut_ptr().add(data_start) };
+            if store.read_direct() {
+                store
+                    .execute_read_into(&plan, dst, total_usize, None, true)
+                    .map_err(|_| ())?;
+            } else {
+                let stage = ctx.get_stage(store).map_err(|_| ())?;
+                store
+                    .execute_read_into(&plan, dst, total_usize, Some(stage), false)
+                    .map_err(|_| ())?;
+            }
+        }
+        // execute_read_into 已覆盖 0..total_usize 全部字节（空洞写 0），此处才提升长度
+        unsafe { out.set_len(data_start + total_usize) };
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 3][..pad]);
         }
         Ok(())
     }
@@ -950,7 +973,7 @@ impl Handler {
 }
 
 fn readdir(
-    v: &VfsInner,
+    v: &mut VfsInner,
     store: &Store,
     d_ino: u64,
     cookie: u64,
@@ -958,11 +981,21 @@ fn readdir(
     plus: bool,
     out: &mut Vec<u8>,
 ) {
-    let mut entries: Vec<(Vec<u8>, u64)> = match v.nodes.get(&d_ino) {
-        Some(d) => d.children.iter().map(|(k, &val)| (k.clone(), val)).collect(),
-        None => Vec::new(),
-    };
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    // 按名排序目录项缓存：目录项多时（编译 target/依赖目录上千项）避免每次
+    // READDIR 都克隆全部名字 + 排序，目录项变更时在各修改点置 None 失效。
+    if let Some(d) = v.nodes.get_mut(&d_ino) {
+        if d.sorted_names.is_none() {
+            let mut ns: Vec<Vec<u8>> = d.children.keys().cloned().collect();
+            ns.sort();
+            d.sorted_names = Some(ns);
+        }
+    }
+    let entries_len = v
+        .nodes
+        .get(&d_ino)
+        .and_then(|d| d.sorted_names.as_ref())
+        .map(|n| n.len())
+        .unwrap_or(0);
     let start = cookie as usize;
     let base_mark = out.len();
     put_u32(out, NFS_OK);
@@ -971,21 +1004,26 @@ fn readdir(
     let base_len = out.len() - base_mark;
     let budget: i64 = std::cmp::max(64, count as i64 - base_len as i64 - 64);
     let mut used: i64 = 0;
-    let mut chosen: Vec<(usize, Vec<u8>, u64)> = Vec::new();
-    for idx in start..entries.len() {
-        let (name, ino) = &entries[idx];
-        if !v.nodes.contains_key(ino) {
-            continue;
+    let mut chosen: Vec<(usize, &Vec<u8>, u64)> = Vec::new();
+    if let Some(dnode) = v.nodes.get(&d_ino) {
+        if let Some(names) = dnode.sorted_names.as_ref() {
+            for idx in start..names.len() {
+                let name = &names[idx];
+                let ino = match dnode.children.get(name.as_slice()).copied() {
+                    Some(i) if v.nodes.contains_key(&i) => i,
+                    _ => continue,
+                };
+                let mut eb_len = 8usize + 4 + name.len() + pad4(name.len());
+                if plus {
+                    eb_len += 88 + 16;
+                }
+                used += eb_len as i64 + 4 + 16;
+                if !chosen.is_empty() && used > budget {
+                    break;
+                }
+                chosen.push((idx, name, ino));
+            }
         }
-        let mut eb_len = 8usize + 4 + name.len() + pad4(name.len());
-        if plus {
-            eb_len += 88 + 16;
-        }
-        used += eb_len as i64 + 4 + 16;
-        if !chosen.is_empty() && used > budget {
-            break;
-        }
-        chosen.push((idx, name.clone(), *ino));
     }
     if chosen.is_empty() {
         put_u32(out, 0);
@@ -1005,5 +1043,5 @@ fn readdir(
         put_u32(out, if i + 1 < total_chosen { 1 } else { 0 });
     }
     let last_idx = chosen.last().unwrap().0;
-    put_u32(out, if last_idx + 1 >= entries.len() { 1 } else { 0 });
+    put_u32(out, if last_idx + 1 >= entries_len { 1 } else { 0 });
 }

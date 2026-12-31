@@ -778,6 +778,59 @@ class ProtocolTests(BaseCase):
         self.assertEqual(self.remove(self.root, b"p09_used"), 0)
 
 
+    def test_p10_dir_nlink_and_readdir_cache_invalidation(self):
+        """P10：目录 nlink 增量维护（mkdir/rmdir/rename 目录）且 READDIR 排序名缓存随增删改失效。"""
+        def nlink(fh):
+            st, a = self.getattr(fh)
+            self.assertEqual(st, 0)
+            return a["nlink"]
+
+        def names(d):
+            b = self.nfs_call(16, V.pop_(d) + V.p64(0) + b"\0" * 8 + V.p32(4096))
+            st, ents, eof = V.decode_readdir(b, False)
+            self.assertEqual(st, 0)
+            return [e[1].decode() for e in ents]
+
+        base = nlink(self.root)
+        d1 = self.mkdir(b"p10_d1")
+        self.assertEqual(nlink(self.root), base + 1)
+        self.assertEqual(nlink(d1), 2)
+        d2 = self.mkdir(b"p10_d2")
+        self.assertEqual(nlink(self.root), base + 2)
+        self.assertEqual(nlink(d2), 2)
+        # 文件不增加目录 nlink；子目录 +1
+        self.create(b"f", parent=d1)
+        self.assertEqual(nlink(d1), 2)
+        self.mkdir(b"sub", parent=d1)
+        self.assertEqual(nlink(d1), 3)
+        # rename 目录跨父目录：源 -1，目标 +1
+        b = self.nfs_call(14, V.pop_(d1) + V.pstr(b"sub") + V.pop_(d2) + V.pstr(b"sub"))
+        self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
+        self.assertEqual(nlink(d1), 2)
+        self.assertEqual(nlink(d2), 3)
+        # READDIR 缓存建立后，新增/改名/删除都必须失效并反映新排序
+        self.assertEqual(names(d1), ["f"])
+        self.assertEqual(names(d2), ["sub"])
+        self.create(b"g", parent=d1)
+        self.assertEqual(names(d1), ["f", "g"])
+        b = self.nfs_call(14, V.pop_(d1) + V.pstr(b"f") + V.pop_(d2) + V.pstr(b"f"))
+        self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
+        self.assertEqual(names(d1), ["g"])
+        self.assertEqual(names(d2), ["f", "sub"])
+        # 文件改名不改变目录 nlink；删除文件不改 nlink；删除子目录 -1
+        self.assertEqual((nlink(d1), nlink(d2)), (2, 3))
+        self.assertEqual(self.remove(d2, b"f"), 0)
+        self.assertEqual(names(d2), ["sub"])
+        self.assertEqual(self.remove(d2, b"sub", proc=13), 0)
+        self.assertEqual(nlink(d2), 2)
+        self.assertEqual(names(d2), [])
+        # cleanup
+        self.assertEqual(self.remove(d1, b"g"), 0)
+        self.assertEqual(self.remove(self.root, b"p10_d1", proc=13), 0)
+        self.assertEqual(self.remove(self.root, b"p10_d2", proc=13), 0)
+        self.assertEqual(nlink(self.root), base)
+
+
 class QuotaStatsTests(unittest.TestCase):
     def test_q01_quota_nospc_recovery_and_hot_update(self):
         tmp = tempfile.mkdtemp(prefix="vramfs_rs_quota_")
@@ -1181,6 +1234,79 @@ class VramBackendTests(unittest.TestCase):
             nfs.close()
             mount.close()
             srv.stop()
+
+
+    def test_v03_vram_sparse_hole_read_direct_and_stage(self):
+        """V03：显存读路径（直接 DMA 与 pinned-stage 中转两条分支）对稀疏空洞与跨块读一致清零。"""
+        devs = self._probe()
+        if not devs:
+            self.skipTest("no discrete OpenCL GPU")
+        for direct in ("1", "0"):
+            tmp = tempfile.mkdtemp(prefix="vramfs_rs_v03_")
+            stats = os.path.join(tmp, "stats.json")
+            quota = os.path.join(tmp, "quota.txt")
+            with open(quota, "w") as f:
+                f.write("96\n")
+            srv = ServerProc([
+                "--serve", "--store", "vram", "--size-mib", "128",
+                "--port", "0", "--mount-port", "0",
+                "--quota-file", quota, "--stats-file", stats,
+            ], env={"WB_VRAM_READ_DIRECT": direct})
+            nfs = Rpc(srv.ports["nfs"], timeout=30)
+            mount = Rpc(srv.ports["mount"], timeout=30)
+            try:
+                b = mount.call(PROG_MOUNT, 3, 1, V.pstr(b"/"))
+                st, o = V.u32(b, 0)
+                self.assertEqual(st, 0)
+                root, o = V.uopaque(b, o)
+                b = nfs.call(PROG_NFS, 3, 8, V.pop_(root) + V.pstr(b"hole.bin") + V.p32(0) + sattr())
+                self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
+                fh, _ = V.uopaque(b, 4)
+                # 写段：0..4K、跨块 64K+100..300K 各一段，中间留空洞
+                p1 = bytes((i * 7) & 0xFF for i in range(4096))
+                p2 = bytes((i * 11) & 0xFF for i in range(256 * 1024))
+                for off, data in ((0, p1), (65536 + 100, p2)):
+                    b = nfs.call(PROG_NFS, 3, 7, V.pop_(fh) + V.p64(off) + V.p32(len(data)) + V.p32(0) + V.pop_(data))
+                    self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0, "write direct=%s" % direct)
+                # 跨空洞读完整文件（单次 READ RPC >256KiB 验证多 slab/多 run）
+                total = 65536 + 100 + len(p2)
+                b = nfs.call(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(total))
+                st, o = V.u32(b, 0)
+                self.assertEqual(st, 0, "read direct=%s" % direct)
+                fa, o = V.u32(b, o)
+                if fa:
+                    o += 84
+                cnt, o = V.u32(b, o)
+                eof, o = V.u32(b, o)
+                data, o = V.uopaque(b, o)
+                self.assertEqual(cnt, total)
+                self.assertTrue(eof)
+                self.assertEqual(data[:4096], p1)
+                self.assertEqual(data[4096:65536 + 100], b"\0" * (65536 + 100 - 4096))
+                self.assertEqual(data[65536 + 100:65536 + 100 + len(p2)], p2)
+                # 跨多 slab 的大读（>1MiB，验证多 run 拼接）
+                big_off = 4 * 1024 * 1024
+                seg = b"Z" * 700000
+                b = nfs.call(PROG_NFS, 3, 7, V.pop_(fh) + V.p64(big_off) + V.p32(len(seg)) + V.p32(0) + V.pop_(seg))
+                self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
+                b = nfs.call(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(big_off - 1000) + V.p32(len(seg) + 2000))
+                st, o = V.u32(b, 0)
+                self.assertEqual(st, 0)
+                fa, o = V.u32(b, o)
+                if fa:
+                    o += 84
+                cnt2, o = V.u32(b, o)
+                eof2, o = V.u32(b, o)
+                got, o = V.uopaque(b, o)
+                self.assertEqual(cnt2, len(seg) + 1000)
+                self.assertTrue(eof2)
+                self.assertEqual(got, b"\0" * 1000 + seg)
+            finally:
+                nfs.close()
+                mount.close()
+                srv.stop()
+                import shutil as _sh
+                _sh.rmtree(tmp, ignore_errors=True)
 
 
 class DaemonBackendTests(unittest.TestCase):
