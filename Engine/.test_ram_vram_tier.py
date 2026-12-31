@@ -40,6 +40,8 @@ class VramTierTests(unittest.TestCase):
         os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
         os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
         os.environ["WB_VRAM_TIER_REPORT"] = os.path.join(self.state, "vram_tier_report.json")
+        # 固定 swap 口径：预算断言不随宿主当前 swap 水位（如主机构建后 300+MiB）波动
+        os.environ["WB_VRAM_TIER_SWAP_USED_MIB"] = "0"
 
     def tearDown(self):
         for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_TEST_MOUNT",
@@ -49,7 +51,7 @@ class VramTierTests(unittest.TestCase):
                   "WB_VRAM_TIER_MEM_AVAIL_MIB", "WB_VRAM_TIER_RAM_BUDGET_MIB",
                   "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_RAM_SHARE",
                   "WB_VRAM_TIER_DISCOVER_MIN_MIB",
-                  "WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB"):
+                  "WB_VRAM_TIER_DISCOVER_GENERIC_MIN_MIB", "WB_VRAM_TIER_SWAP_USED_MIB"):
             os.environ.pop(k, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -308,6 +310,30 @@ class VramTierTests(unittest.TestCase):
         t, why = m._plan_target(big, "cold", False, now, 56.0, True, 64.0, 2000.0, cap_mib=460.0)
         self.assertEqual(t, "disk")
         self.assertIn("超过显存卷上限", why)
+
+    def test_t11b_rule_build_cache_uses_file_level_not_whole_dir(self):
+        """规则命中的构建缓存（auto=False，如 cargo_registry）也必须文件级差异化，禁止整目录搬显存。"""
+        m = self.m
+        self._status(quota=128.0, used=0.0)
+        src = self._files(os.path.join(self.home, "cargo_registry"),
+                          {"pkg/a.crate": b"x" * (64 * 1024), "index/b.json": b"y" * 4096},
+                          mtime=time.time() - 7200)
+        ent = {"key": "cargo_registry", "category": "构建缓存", "path": src,
+               "auto": False, "size_mib": 10.0}
+        with mock.patch.object(m, "social_enforce", return_value={
+                "candidates": 0, "placed": 0, "demand_mib": 0.0,
+                "actions": [], "errors": [], "skipped": []}), \
+             mock.patch.object(m, "candidate_entries", return_value=[ent]), \
+             mock.patch.object(m, "_migrate_real_to", return_value=(True, "")) as mig:
+            rep = m.enforce(now=time.time())
+        self.assertEqual(mig.call_args_list, [], "规则构建缓存不得整目录复制到显存")
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isfile(os.path.join(src, "pkg", "a.crate")))
+        st = self._state()
+        e = st["entries"]["cargo_registry"]
+        self.assertEqual(e["tier"], "disk")
+        self.assertEqual(e["status"], "file_level")
+        self.assertEqual(rep["errors"], [])
 
     def test_t12_learning_ewma_hot_cold_and_prune(self):
         m = self.m

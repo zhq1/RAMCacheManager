@@ -3985,7 +3985,10 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     prof["total_bytes"] = real_size
                     size_mib = real_size / 1048576.0
             heat = update_learn(learn, p, prof, now)
-            build_like = is_auto and ("构建" in cat or _build_context(key, p, is_auto))
+            # 规则命中的构建缓存（RULES 的 pip/cargo_registry/yarn/homebrew 等，auto=False）
+            # 同样必须走文件级差异化：整目录搬进显存会因大量小文件按块取整膨胀到 2 倍以上，
+            # 1.1GiB cargo registry 会把 1.3GiB 显存卷撑满失败并残留 .tier_tmp，形成反复重试。
+            build_like = ("构建" in str(cat)) or _build_context(key, p, is_auto)
             if build_like:
                 # 构建/编译缓存统一走文件级差异化（.ram_build_hotfiles）：
                 # 固定文件留物理盘、只把热写文件放进显存/内存盘并按差异回写；
