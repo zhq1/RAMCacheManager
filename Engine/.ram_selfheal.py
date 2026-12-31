@@ -152,7 +152,7 @@ def heal_legacy_volume(idx=None, mounts=None):
     """H02：旧卷名残留 → 仅当新卷已挂载且旧卷未挂载时重写索引与软链；绝不盲改。"""
     idx = idx if idx is not None else _read_json(os.path.join(RAM_HOME, "partition_index.json"), {})
     mounts = mounts if mounts is not None else _parse_mounts()
-    mnt = shared_mount(idx)
+    mnt = shared_mount(idx, mounts=mounts)
     old = os.path.join("/Volumes", LEGACY_VOL_NAME)
     fixed, blocked = [], []
     s = (idx.get("volumes") or {}).get("shared") or {}

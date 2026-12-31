@@ -236,6 +236,19 @@ def grow(idx, logical, want_mib, apply=False, pm=None):
     if not apply:
         return {"ok": True, "created": ["plan:%s+%d" % (logical, pl["grow_slices"])], "plan": pl}
     pm = pm or _pm()
+    # 扩容前必须过内存压力/活跃 swap 门控（与分区卷/社交卷同口径），
+    # 避免 slice 无限新建把真实内存吃掉、反过来触发系统 swap 写入。
+    gg = getattr(pm, "_growth_gate", None)
+    if callable(gg):
+        try:
+            ok_g, info_g = gg(float(pl["slice_mib"]))
+        except Exception as e:
+            ok_g, info_g = True, {"reason": repr(e)}
+        if not ok_g:
+            return {"ok": False, "created": created, "skipped": "growth_gate",
+                    "error": "memory pressure blocked grow: %s" % (
+                        (info_g or {}).get("reason") or "insufficient memory headroom"),
+                    "plan": pl}
     for _ in range(pl["grow_slices"]):
         key = slice_key(logical, next_slice_index(idx, logical))
         r = pm.create_volume(key, int(pl["slice_mib"]), idx)
@@ -461,6 +474,15 @@ def split_base_step(idx, logical, apply=False, pm=None, slice_mib=None):
         if not apply:
             return {"ok": True, "plan": {"logical": logical, "target": tk,
                                          "new_slice": key, "slice_mib": size}}
+        gg = getattr(pm, "_growth_gate", None)
+        if callable(gg):
+            try:
+                ok_g, info_g = gg(float(size))
+            except Exception as e:
+                ok_g, info_g = True, {"reason": repr(e)}
+            if not ok_g:
+                return {"ok": False, "error": "memory pressure blocked grow: %s" % (
+                    (info_g or {}).get("reason") or "insufficient memory headroom")}
         r = pm.create_volume(key, size, idx)
         if not (r and r.get("ok")):
             return {"ok": False, "error": str((r or {}).get("error"))}

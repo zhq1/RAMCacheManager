@@ -300,6 +300,49 @@ class SlicePoolTests(unittest.TestCase):
         self.assertTrue(rep["actions"])
         self.assertEqual(pm.detached, ["s_system_0", "s_system_1", "s_system_2"])
 
+    def test_s17_grow_blocked_by_memory_gate(self):
+        """S17：内存压力/活跃 swap 门控拒绝时不得新建 slice（不清空既有 slice、不记冷却动作）。"""
+        pm = FakePM(self.idx)
+        pm._growth_gate = lambda delta: (False, {"reason": "active swap 600MiB/s"})
+        # system 当前 96 MiB 且有 2 个 slice；目标学习值 80？用直接 grow 验证
+        want = 96 + 16 + 16 + 32
+        r = SP.grow(self.idx, "system", want, apply=True, pm=pm)
+        self.assertFalse(r.get("ok"))
+        self.assertEqual(r.get("skipped"), "growth_gate")
+        self.assertIn("memory pressure blocked grow", r.get("error", ""))
+        self.assertIn("active swap", r.get("error", ""))
+        self.assertEqual(pm.created, [], "门控拒绝时绝不能创建 slice")
+        # 门控放行后可正常创建
+        pm._growth_gate = lambda delta: (True, {"reason": "ok"})
+        r2 = SP.grow(self.idx, "system", want, apply=True, pm=pm)
+        self.assertTrue(r2.get("ok"), r2)
+        self.assertEqual(len(pm.created), 1)
+        self.assertTrue(pm.created[0][0].startswith("s_system_"))
+
+    def test_s18_split_blocked_by_memory_gate(self):
+        """S18：拆分 base 卷需要新建 slice 时同样受内存门控约束，拒绝则不创建、不迁移目标。"""
+        self.idx["volumes"]["system"]["mount"] = os.path.join(self.tmp, "system")
+        os.makedirs(self.idx["volumes"]["system"]["mount"], exist_ok=True)
+        self._mk_target("t1", "system", "t1")
+        self.idx["volumes"]["s_system_0"]["status"] = "released"
+        self.idx["volumes"]["s_system_1"]["status"] = "released"
+        pm = FakePM(self.idx)
+        pm._growth_gate = lambda delta: (False, {"reason": "mem avail low"})
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            r = SP.split_base_step(self.idx, "system", apply=True, pm=pm)
+        self.assertFalse(r.get("ok"))
+        self.assertIn("memory pressure blocked grow", r.get("error", ""))
+        self.assertEqual(pm.created, [])
+        self.assertEqual(pm.moved, [])
+        # 门控放行后可拆分并创建
+        pm._growth_gate = lambda delta: (True, {"reason": "ok"})
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            r2 = SP.split_base_step(self.idx, "system", apply=True, pm=pm)
+        self.assertTrue(r2.get("ok"), r2)
+        self.assertEqual(len(pm.created), 1)
+        self.assertEqual(len(pm.moved), 1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
