@@ -257,6 +257,38 @@ class BuildRamTests(unittest.TestCase):
         self.assertTrue(m._vram_posix_ok(time.time(), refresh=True))
         self.assertTrue(m._needs_local_fs("/x/target/debug/incremental/wb-1"))
 
+    def test_12_rule_paths_isolated_to_scan_home_not_host_home(self):
+        """12：RULES 的 ~/... 候选必须绑定 WB_VRAM_TIER_SCAN_HOME（隔离测试不被 CI 真实 HOME 缓存污染）。"""
+        m = self.m
+        os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "0"
+        os.environ["WB_VRAM_TIER_AUTO_DISCOVER"] = "1"
+        os.environ["WB_VRAM_TIER_DISCOVER_TTL"] = "0"
+        # 隔离扫描根内造一个 pip 缓存；真实 HOME 即使有 pip/Homebrew/Yarn 也不得入选
+        iso_pip = os.path.join(self.home, "Library", "Caches", "pip")
+        os.makedirs(iso_pip, exist_ok=True)
+        with open(os.path.join(iso_pip, "wheel.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        self.assertEqual(m._rule_path("~/Library/Caches/pip"), iso_pip)
+        cands = m.candidate_entries(refresh_discover=False)
+        pip_paths = [e["path"] for e in cands if e["key"] == "pip"]
+        self.assertIn(iso_pip, pip_paths)
+        real_pip = os.path.join(os.path.expanduser("~"), "Library", "Caches", "pip")
+        if real_pip != iso_pip:
+            self.assertNotIn(real_pip, pip_paths, "真实宿主 HOME 的缓存不得进入隔离候选")
+        for e in cands:
+            if e.get("auto"):
+                continue
+            if e["key"] in ("pip", "yarn", "homebrew", "ccache", "npm", "pnpm_cache", "pnpm_store"):
+                self.assertTrue(e["path"].startswith(self.home + os.sep),
+                                "规则候选必须在隔离扫描根内: %s" % e["path"])
+        # 未设置 SCAN_HOME 时回落到真实 HOME（生产语义不变）
+        old = os.environ.pop("WB_VRAM_TIER_SCAN_HOME", None)
+        try:
+            self.assertEqual(m._rule_path("~/Library/Caches/pip"), os.path.abspath(real_pip))
+        finally:
+            if old is not None:
+                os.environ["WB_VRAM_TIER_SCAN_HOME"] = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

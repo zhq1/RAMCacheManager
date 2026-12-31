@@ -519,7 +519,7 @@ def classify(path):
         return None, None
     for key, cat, pats in RULES:
         for pat in pats:
-            q = os.path.abspath(os.path.expanduser(pat))
+            q = _rule_path(pat)
             if p == q or p.startswith(q + os.sep):
                 return cat, key
     base = os.path.basename(p).lower()
@@ -737,6 +737,19 @@ def _heat_of(learn, path):
 
 def _scan_home():
     return os.path.abspath(os.environ.get("WB_VRAM_TIER_SCAN_HOME") or os.path.expanduser("~"))
+
+
+def _rule_path(pat):
+    """规则内 `~/...` 统一绑定到扫描根（生产=真实 HOME；测试可隔离到临时目录）。
+
+    旧的 expanduser 直接读进程 HOME，CI runner 真实 HOME 下的 pip/Homebrew/Yarn 缓存
+    会漏进隔离测试并被当成候选迁入显存，导致测试结果依赖机器环境。
+    """
+    if pat == "~":
+        return _scan_home()
+    if pat.startswith("~/"):
+        return os.path.abspath(os.path.join(_scan_home(), pat[2:]))
+    return os.path.abspath(os.path.expanduser(pat))
 
 
 def auto_key(path):
@@ -1072,13 +1085,6 @@ def candidate_entries(refresh_discover=False):
     out = []
     seen = set()
     only_custom = os.environ.get("WB_VRAM_TIER_ONLY_CUSTOM") == "1"
-    if not only_custom:
-        for key, cat, pats in RULES:
-            for pat in pats:
-                p = os.path.abspath(os.path.expanduser(pat))
-                if p not in seen:
-                    seen.add(p)
-                    out.append({"key": key, "category": cat, "path": p, "auto": False})
     cfg = _load_json(targets_path(), {})
     if isinstance(cfg, dict):
         for item in (cfg.get("targets") or []):
@@ -1087,7 +1093,8 @@ def candidate_entries(refresh_discover=False):
             p = os.path.abspath(os.path.expanduser(str(item.get("path") or "")))
             key = str(item.get("key") or "")
             cat = str(item.get("category") or "自定义缓存")
-            if not p or not key or not (p.startswith(os.path.expanduser("~") + os.sep) or p.startswith("/tmp/")):
+            _homes = (os.path.expanduser("~") + os.sep, _scan_home().rstrip(os.sep) + os.sep)
+            if not p or not key or not (any(p.startswith(h) for h in _homes) or p.startswith("/tmp/")):
                 continue
             if is_sensitive(p) or p in seen or _is_backup_path(p):
                 continue
@@ -1105,6 +1112,14 @@ def candidate_entries(refresh_discover=False):
                 continue
             seen.add(p)
             out.append({"key": key, "category": cat, "path": p, "auto": True})
+    # 固定规则兜底：自动发现已覆盖同一路径时保留发现项（带 auto 标记与体积），避免重复
+    if not only_custom:
+        for key, cat, pats in RULES:
+            for pat in pats:
+                p = _rule_path(pat)
+                if p not in seen:
+                    seen.add(p)
+                    out.append({"key": key, "category": cat, "path": p, "auto": False})
     return out
 
 
