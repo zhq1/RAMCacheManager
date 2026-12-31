@@ -1145,7 +1145,8 @@ def _restore_demote_file_link(p, target):
         if os.path.isdir(target):
             if os.path.lexists(tmp):
                 shutil.rmtree(tmp, ignore_errors=True)
-            shutil.copytree(target, tmp, symlinks=True)
+            shutil.copytree(target, tmp, symlinks=True,
+                            ignore=shutil.ignore_patterns(".TemporaryItems", ".Trashes", ".fseventsd"))
             os.unlink(p)
             os.rename(tmp, p)
             shutil.rmtree(target, ignore_errors=True)
