@@ -487,6 +487,24 @@ class ProtocolTests(BaseCase):
         self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
         self.assertEqual(self.remove(self.root, b"p04_big.bin"), 0)
 
+    def test_p04b_single_1mib_rpc_write_read(self):
+        """P04b：单个 1MiB WRITE/READ RPC（16 个 64KiB chunk）必须一次成功且内容一致。"""
+        fh = self.create(b"p04b_1mib.bin")
+        payload = bytes((i * 37 + 11) & 0xFF for i in range(1 << 20))
+        st, cnt = self.write(fh, 0, payload)
+        self.assertEqual((st, cnt), (0, 1 << 20))
+        st, got, eof = self.read(fh, 0, 1 << 20)
+        self.assertEqual(st, 0)
+        self.assertTrue(eof)
+        self.assertEqual(got, payload)
+        payload2 = bytes((i * 13 + 7) & 0xFF for i in range(1 << 20))
+        st, cnt = self.write(fh, 1 << 20, payload2)
+        self.assertEqual((st, cnt), (0, 1 << 20))
+        st, got2, eof2 = self.read(fh, 1 << 20, 1 << 20)
+        self.assertEqual((st, eof2), (0, True))
+        self.assertEqual(got2, payload2)
+        self.assertEqual(self.remove(self.root, b"p04b_1mib.bin"), 0)
+
     def test_p05_sparse_holes_and_truncate(self):
         fh = self.create(b"p05_sparse.bin")
         off = (1 << 20) + 123
@@ -724,9 +742,9 @@ class ProtocolTests(BaseCase):
         self.assertEqual(st, 0)
         _a, o = post_attr(b, o)
         rtmax, rtpref, rtmult, wtmax, wtpref, wtmult, dtpref, maxfsize, tprop, fprop, flags = struct.unpack_from(">7IQ3I", b, o)
-        self.assertEqual(rtpref, 65536)
-        self.assertEqual(wtpref, 65536)
-        self.assertEqual(rtmult, 4096)
+        # 最大传输 256KiB（独立于 64KiB chunk）：顺序吞吐接近 DMA 上限且混合负载最优
+        self.assertEqual((rtmax, rtpref, wtmax, wtpref), (262144, 262144, 262144, 262144))
+        self.assertEqual((rtmult, wtmult, dtpref), (4096, 4096, 16384))
         self.assertEqual((tprop, fprop, flags), (0, 1000000, 0x1A))
         self.assertEqual(o + 48, len(b))
         b = self.nfs_call(20, V.pop_(self.root))
@@ -1014,6 +1032,44 @@ class ConcurrencyAndFailureTests(BaseCase):
             self.assertEqual(st, 0)
         finally:
             c.close()
+
+
+class FsInfoConfigTests(unittest.TestCase):
+    """FSINFO 最大传输尺寸可通过环境变量配置并夹取范围。"""
+
+    def _fsinfo(self, env):
+        with ServerProc([
+            "--serve", "--store", "host", "--size-mib", "4",
+            "--port", "0", "--mount-port", "0",
+        ], env=env) as srv:
+            m = Rpc(srv.ports["mount"])
+            n = Rpc(srv.ports["nfs"])
+            try:
+                b = m.call(PROG_MOUNT, 3, 1, V.pstr(b"/"))
+                st, o = V.u32(b, 0)
+                self.assertEqual(st, 0)
+                root, o = V.uopaque(b, o)
+                b = n.call(PROG_NFS, 3, 19, V.pop_(root))
+                st, o = V.u32(b, 0)
+                self.assertEqual(st, 0)
+                fa, o = V.u32(b, o)
+                if fa:
+                    o += 84
+                return struct.unpack_from(">7I", b, o)
+            finally:
+                m.close()
+                n.close()
+
+    def test_f01_env_override_and_clamp(self):
+        vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "128"})
+        self.assertEqual(vals[:6], (131072, 131072, 4096, 131072, 131072, 4096))
+        self.assertEqual(vals[6], 16384)
+        vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "9999999"})
+        self.assertEqual((vals[0], vals[3]), (4 << 20, 4 << 20))
+        vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "1"})
+        self.assertEqual((vals[0], vals[3]), (4096, 4096))
+        vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "not-a-number"})
+        self.assertEqual((vals[0], vals[3]), (262144, 262144))
 
 
 class VramBackendTests(unittest.TestCase):

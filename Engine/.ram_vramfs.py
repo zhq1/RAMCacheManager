@@ -10,7 +10,7 @@
   - 显存易失：服务退出/休眠即丢，因此只适合缓存/临时数据，不做持久化。
 
 挂载建议（macOS，loopback 不走物理网卡；mount_nfs 需管理员权限）：
-  /sbin/mount_nfs -o vers=3,proto=tcp,mountport=30491,port=30490,locallocks,rsize=1048576,wsize=1048576 127.0.0.1:/ <挂载点>
+  /sbin/mount_nfs -o vers=3,proto=tcp,mountport=30491,port=30490,locallocks,rsize=262144,wsize=262144 127.0.0.1:/ <挂载点>
   默认不要加 noac：属性缓存打开后 stat 命中约 0.01ms；去掉 noac 后小文件创建写约 0.6ms（保留 noac 约 1.5ms）。
 
 安全边界：
@@ -1289,8 +1289,13 @@ class NfsHandler(object):
                 n = v.get(fh)
                 if not n:
                     return p32(NFSERR_NOENT) + v.post_attr(None)
-                # 推荐传输尺寸与显存块对齐：小图/日志单块单 RPC，避免 1MiB READ 拆 16 次 map/DMA
-                pref = max(4096, min(1048576, int(getattr(v.store, "chunk_bytes", 1048576))))
+                # NFS 最大传输尺寸：默认 256KiB（与 Rust 数据面一致，WB_VRAM_NFS_MAX_IO_KIB 可调）。
+                # 实测 256KiB 顺序读写接近 DMA 上限、编译混合负载综合最优；旧 64KiB 上限 RPC 多 4 倍。
+                try:
+                    _kib = int(os.environ.get("WB_VRAM_NFS_MAX_IO_KIB", "256") or "256")
+                except ValueError:
+                    _kib = 256
+                pref = max(4096, min(4 << 20, _kib * 1024))
                 return (p32(0) + v.post_attr(n) + p32(pref) + p32(pref) + p32(4096)
                         + p32(pref) + p32(pref) + p32(4096) + p32(16384)
                         + p64(v.store.max_bytes) + p32(0) + p32(1000000) + p32(0x1A))

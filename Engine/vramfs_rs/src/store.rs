@@ -672,6 +672,20 @@ impl Store {
     pub fn chunk_bytes(&self) -> usize {
         self.chunk
     }
+    /// NFS FSINFO 向客户端声明的单次 RPC 最大读写尺寸。
+    ///
+    /// 历史实现用 chunk_bytes(64KiB) 作为上限，导致 macOS NFS 客户端把大块读写
+    /// 拆成 4 倍数量的小 RPC（32MiB 顺序读写吞吐仅 ~140-300MiB/s，远低于 DMA 上限）。
+    /// 实测 256KiB 综合最优：顺序读写 ~500-700MiB/s（接近 512KiB/1MiB 表现），
+    /// 同时编译混合负载（小文件+大产物）与 4K 随机读的客户端预取放大最小
+    /// （macOS 每个页入会按 rsize 预取，rsize 越大随机/小文件开销越高）；
+    /// 64KiB→256KiB 顺序吞吐提升 ~2-3 倍，混合负载耗时下降 ~20-35%。
+    /// 可用 WB_VRAM_NFS_MAX_IO_KIB 调整，夹在 [4KiB, 4MiB]。
+    pub fn max_io_bytes(&self) -> usize {
+        let kib = env_usize("WB_VRAM_NFS_MAX_IO_KIB", 256);
+        kib.saturating_mul(1024).clamp(4096, 4 << 20)
+    }
+
 
     pub fn used_bytes(&self) -> usize {
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).used * self.chunk

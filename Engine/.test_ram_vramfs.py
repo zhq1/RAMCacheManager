@@ -319,6 +319,10 @@ class VramfsTests(unittest.TestCase):
         self.assertEqual(len(st), 4 + 88 + 48 + 4)
         fi = self.nfs(19, self.v.pop_(fh))
         self.assertEqual(len(fi), 4 + 88 + 7 * 4 + 8 + 8 + 4)
+        # FSINFO 最大传输默认 256KiB（不再受 64KiB chunk 限制）
+        vals = struct.unpack_from(">7I", fi, 4 + 88)
+        self.assertEqual(vals[:6], (262144, 262144, 4096, 262144, 262144, 4096))
+        self.assertEqual(vals[6], 16384)
         pc = self.nfs(20, self.v.pop_(fh))
         self.assertEqual(len(pc), 4 + 88 + 24)
         # NFS NULL
@@ -701,7 +705,7 @@ class VramfsTests(unittest.TestCase):
         # 需求超过设备硬上限时被封顶
         q4, _ = dm.plan_auto({}, 0.0, 64, 128, 1000.0, sample=False, demand_mib=900.0)
         self.assertEqual(q4, 128)
-        # 20KiB 社交图片在 64KiB 块下占 64KiB（旧 1MiB 块浪费 98%）；FSINFO 推荐尺寸与块对齐
+        # 20KiB 社交图片在 64KiB 块下占 64KiB（旧 1MiB 块浪费 98%）；存储块保持 64KiB
         store = self.v.HostStore(max_bytes=8 << 20, chunk_bytes=v.CHUNK_BYTES)
         vfs = self.v.Vfs(store)
         node = vfs.create(vfs.nodes[1], b"avatar.jpg", "file")
@@ -713,8 +717,10 @@ class VramfsTests(unittest.TestCase):
         hd = v.NfsHandler(vfs)
         fi, err = hd.handle(v.PROG_NFS, 3, 19, v.pop_(vfs.fh(node)))
         self.assertIsNone(err)
-        pref = struct.unpack_from(">I", fi, 4 + 88)[0]
-        self.assertEqual(pref, 65536)
+        # FSINFO 最大传输与 chunk 解耦：大块编译缓存按 256KiB RPC 合并 DMA，小文件仍占 64KiB 块
+        vals = struct.unpack_from(">7I", fi, 4 + 88)
+        self.assertEqual(vals[0], 262144)
+        self.assertEqual(vals[3], 262144)
         # 挂载选项契约：与块对齐 + noatime 减元数据写
         dm = load("wb_vramfs_daemon_v23", ".ram_vramfs_daemon.py")
         src = open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8").read()

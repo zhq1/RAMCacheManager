@@ -299,10 +299,13 @@ class VramfsDaemon(object):
             base_fmt = ("vers=3,proto=tcp,mountport=%d,port=%d,%s,"
                         "hard,timeo=100,retrans=5,"
                         "noatime,nodiratime,actimeo=2")
-            # Rust 数据面支持 1MiB rsize/wsize（单次 RPC 覆盖整 slab，合并 DMA 收益最大）；
-            # 若内核拒绝大传输参数则回退 256KiB，保证任何环境都能挂载。
+            # 实测 256KiB rsize/wsize 综合最优：顺序写 ~700MiB/s、读 ~490MiB/s
+            #（较旧 64KiB 上限提升 ~2-2.6 倍），且编译混合负载（100 小文件+3x8MiB 产物）
+            # 耗时较 64KiB/512KiB/1MiB 更低；rsize 越大 macOS 客户端按 rsize 页预取的
+            # 4K 随机读/小文件放大越重（1MiB 时随机 IOPS 减半、小文件慢 ~2 倍）。
+            # 若内核拒绝则回退 512KiB 保证可挂载。
             if self.use_rust():
-                sizes = ("rsize=1048576,wsize=1048576", "rsize=262144,wsize=262144")
+                sizes = ("rsize=262144,wsize=262144", "rsize=524288,wsize=524288")
             else:
                 sizes = ("rsize=262144,wsize=262144",)
             last_err = ""

@@ -37,7 +37,8 @@ class MountTests(unittest.TestCase):
              mock.patch.object(D.time, "sleep"):
             self.assertTrue(self.d.mount())
         self.assertIn("locallocks", opts[0])
-        self.assertIn("rsize=1048576", opts[0])
+        self.assertIn("rsize=262144", opts[0])
+        self.assertIn("wsize=262144", opts[0])
         self.assertEqual(self.d.mount_lockmode, "locallocks")
 
     def test_m02_fallback_to_nolocks(self):

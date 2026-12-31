@@ -724,16 +724,18 @@ impl Handler {
                         v.post_attr(store, None, out);
                     }
                     Some(i) => {
-                        let pref = store.chunk_bytes().clamp(4096, 1048576) as u32;
+                        // 声明 256KiB（可配）最大传输：顺序吞吐接近 DMA 上限，且避免
+                        // 大 rsize 页预取放大 4K 随机读/小文件开销（旧 64KiB 上限 RPC 多 4 倍）。
+                        let max_io = store.max_io_bytes() as u32;
                         put_u32(out, NFS_OK);
                         v.post_attr(store, Some(i), out);
-                        put_u32(out, pref);
-                        put_u32(out, pref);
-                        put_u32(out, 4096);
-                        put_u32(out, pref);
-                        put_u32(out, pref);
-                        put_u32(out, 4096);
-                        put_u32(out, 16384);
+                        put_u32(out, max_io); // rtmax
+                        put_u32(out, max_io); // rtpref
+                        put_u32(out, 4096);   // rtmult
+                        put_u32(out, max_io); // wtmax
+                        put_u32(out, max_io); // wtpref
+                        put_u32(out, 4096);   // wtmult
+                        put_u32(out, 16384);  // dtpref
                         put_u64(out, store.max_bytes() as u64);
                         put_u32(out, 0);
                         put_u32(out, 1000000);
