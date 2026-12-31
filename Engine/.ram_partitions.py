@@ -281,6 +281,22 @@ def _mounted_of_dev(dev):
     return ""
 
 
+def _dev_of_mount(mnt):
+    """挂载点对应的设备节点（如 /dev/disk18）；找不到返回空串。"""
+    rc, out, _ = _run(["/sbin/mount"], timeout=5)
+    if rc != 0:
+        return ""
+    target = os.path.abspath(mnt)
+    for line in out.splitlines():
+        if " on " not in line:
+            continue
+        left, rest = line.split(" on ", 1)
+        mp = rest.split(" (", 1)[0]
+        if os.path.abspath(mp) == target:
+            return left.strip()
+    return ""
+
+
 def _mark_no_index(mnt):
     """禁止 Spotlight/FSEvents 索引易失 RAM 卷：避免 mds/fseventsd 在内存盘写索引并长期持有句柄阻塞缩容。"""
     try:
@@ -306,6 +322,23 @@ def create_volume(key, size_mib, idx=None, label_prefix="WBPart"):
     key = str(key)
     mnt = mount_path(key)
     if is_mounted(mnt):
+        rec0 = (idx.get("volumes") or {}).get(key)
+        if isinstance(rec0, dict) and rec0.get("status") == "active" and rec0.get("mount") == mnt:
+            return {"ok": True, "volume": rec0, "already": True}
+        # 孤儿挂载（卷已挂载但索引被并发写覆盖/旧版本残留）：识别设备并接管登记，
+        # 不重复创建、不丢卷内数据；避免每次扩容都报 volume already mounted 卡死
+        dev0 = _dev_of_mount(mnt)
+        if dev0:
+            try:
+                stv = os.statvfs(mnt)
+                real_size = int(round(stv.f_blocks * stv.f_frsize / 1048576.0)) or size
+            except OSError:
+                real_size = size
+            rec = {"key": key, "dev": dev0, "mount": mnt, "size_mib": real_size,
+                   "created_at": int(time.time()), "status": "active", "adopted": True}
+            idx.setdefault("volumes", {})[key] = rec
+            save_index(idx)
+            return {"ok": True, "volume": rec, "adopted": True}
         return {"ok": False, "error": "volume already mounted", "key": key, "mount": mnt}
     os.makedirs(part_root(), exist_ok=True)
     os.makedirs(mnt, exist_ok=True)
@@ -1006,7 +1039,9 @@ def _move_linked_dir(t, vol_key, dest, rp, idx):
     防止运行中目录被搬移造成数据分裂/损坏；忙时返回 busy 由调用方稍后重试。
     """
     src = t["src"]
-    tkey = str(t["key"])
+    # 索引里的 target 可能没有 "key" 字段（历史/借用目标只有 name/dest），不能假设必有 key
+    tkey = str(t.get("key") or t.get("name")
+               or os.path.basename(str(t.get("dest") or "").rstrip("/")) or "")
     if not os.path.isdir(rp):
         return {"ok": False, "error": "source directory missing", "src": rp}
     if os.path.realpath(src) == os.path.realpath(dest):

@@ -2906,5 +2906,62 @@ class OnlineGrowAndPoolCleanupTests(unittest.TestCase):
         self.assertNotIn(202, [p for p, _ in killed])
 
 
+    def test_create_volume_adopts_orphan_mounted_volume(self):
+        """孤儿挂载（卷已挂但索引缺失/被并发覆盖）→ create_volume 识别设备并接管登记，不重复创建不报错。"""
+        m = self.m
+        m.PART_ROOT = os.path.join(self.tmp, "Partitions")
+        m.RAM_HOME = self.tmp
+        idx = {"volumes": {}, "targets": {}}
+        mnt = m.mount_path("s_system_9")
+        os.makedirs(mnt, exist_ok=True)
+        class St:
+            f_blocks = 16384
+            f_frsize = 512
+        with mock.patch.object(m, "is_mounted", return_value=True), \
+             mock.patch.object(m, "_dev_of_mount", return_value="/dev/disk99"), \
+             mock.patch.object(m.os, "statvfs", return_value=St()), \
+             mock.patch.object(m, "save_index") as sv, \
+             mock.patch.object(m, "sync_finder_root"):
+            r = m.create_volume("s_system_9", 8, idx)
+        self.assertTrue(r.get("ok"), r)
+        self.assertTrue(r.get("adopted"))
+        rec = idx["volumes"]["s_system_9"]
+        self.assertEqual(rec["dev"], "/dev/disk99")
+        self.assertEqual(rec["size_mib"], 8)
+        self.assertEqual(rec["status"], "active")
+        self.assertTrue(sv.called)
+        # 已有 active 记录且同挂载点：幂等返回已有卷
+        idx2 = {"volumes": {"x": {"status": "active", "mount": m.mount_path("x"),
+                                  "dev": "/dev/d1", "size_mib": 8}}, "targets": {}}
+        with mock.patch.object(m, "is_mounted", return_value=True), \
+             mock.patch.object(m, "_dev_of_mount", side_effect=AssertionError("不应再识别设备")):
+            r2 = m.create_volume("x", 8, idx2)
+        self.assertTrue(r2.get("ok"))
+        self.assertTrue(r2.get("already"))
+
+    def test_move_linked_dir_accepts_target_without_key_field(self):
+        """历史/借用 target 没有 key 字段时 _move_linked_dir 不得 KeyError（用 name/dest 回退）。"""
+        m = self.m
+        m.RAM_HOME = self.tmp
+        src_real = os.path.join(self.tmp, "src_real")
+        os.makedirs(src_real, exist_ok=True)
+        with open(os.path.join(src_real, "f.bin"), "wb") as f:
+            f.write(b"x" * 256)
+        link = os.path.join(self.tmp, "link_qq")
+        os.symlink(src_real, link)
+        dest = os.path.join(self.tmp, "s_slice", "qq_caches")
+        t = {"name": "qq_caches", "src": link, "dest": src_real, "vol_key": "mb01",
+             "app_key": "mb01", "borrowed_from": None}
+        idx = {"volumes": {}, "targets": {"qq_caches": dict(t)}}
+        with mock.patch.dict(os.environ, {"WB_RAM_PARTITIONS_FAKE": "1"}), \
+             mock.patch.object(m, "save_index"), mock.patch.object(m, "sync_finder_root"):
+            r = m._move_linked_dir(dict(t), "s_mb01_0", dest, src_real, idx)
+        self.assertTrue(r.get("ok"), r)
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "f.bin")))
+        self.assertEqual(idx["targets"]["qq_caches"]["vol_key"], "s_mb01_0")
+        self.assertEqual(idx["targets"]["qq_caches"]["dest"], dest)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
