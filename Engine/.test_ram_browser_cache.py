@@ -241,5 +241,68 @@ class BrowserCacheTests(unittest.TestCase):
             self.assertEqual(f.read(), "secret")
 
 
+    def test_b10_cleanup_stale_tier_baks_only_invalid_ones(self):
+        """B10：仅清理失效的 .wb_direct_bak（源为真目录/指向内存盘/源缺失不做清理的保留）；
+        仍指向显存的备份位保留；编号备份位同样清理；受单轮文件预算限制。"""
+        base = os.path.join(self.tmp, "baks")
+        os.makedirs(base)
+
+        def mkdir_files(p, n, size=65536):
+            os.makedirs(p, exist_ok=True)
+            for i in range(n):
+                with open(os.path.join(p, "f%d.bin" % i), "wb") as f:
+                    f.write(b"X" * size)
+
+        # 1) 源为真实目录（已回物理盘）：清理
+        real = os.path.join(base, "leaf_real")
+        mkdir_files(real, 2)
+        real_bak = real + ".wb_direct_bak"
+        mkdir_files(real_bak, 3)
+        # 2) 源软链指向内存盘（非显存）：清理
+        ram_tgt = os.path.join(base, "ram_target")
+        mkdir_files(ram_tgt, 1)
+        link_ram = os.path.join(base, "leaf_ram")
+        os.symlink(ram_tgt, link_ram)
+        ram_bak = link_ram + ".wb_direct_bak"
+        mkdir_files(ram_bak, 4)
+        # 3) 源软链仍指向显存卷：保留
+        vram_tgt = os.path.join(self.vram, "t1")
+        mkdir_files(vram_tgt, 1)
+        link_vram = os.path.join(base, "leaf_vram")
+        os.symlink(vram_tgt, link_vram)
+        vram_bak = link_vram + ".wb_direct_bak"
+        mkdir_files(vram_bak, 2)
+        # 4) 编号备份位（源真目录）：清理
+        num = os.path.join(base, "leaf_num")
+        mkdir_files(num, 2)
+        num_bak = num + ".wb_direct_bak.1"
+        mkdir_files(num_bak, 1)
+        # 5) 源缺失：保留备份（悬空恢复用）
+        miss = os.path.join(base, "leaf_missing")
+        miss_bak = miss + ".wb_direct_bak"
+        mkdir_files(miss_bak, 2)
+        cands = [real, link_ram, link_vram, num, miss]
+        out = B._cleanup_stale_tier_baks(cands, max_files=1000)
+        self.assertFalse(os.path.exists(real_bak))
+        self.assertFalse(os.path.exists(ram_bak))
+        self.assertFalse(os.path.exists(num_bak))
+        self.assertTrue(os.path.isdir(vram_bak), "仍指向显存的回滚位必须保留")
+        self.assertEqual(len(os.listdir(vram_bak)), 2)
+        self.assertTrue(os.path.isdir(miss_bak), "源缺失时备份必须保留")
+        self.assertEqual(out["files"], 3 + 4 + 1)
+        self.assertGreater(out["mib"], 0.0)
+        # 6) 预算限制：单轮最多删 max_files 个文件
+        budget_dir = os.path.join(base, "leaf_budget")
+        mkdir_files(budget_dir, 2)
+        budget_bak = budget_dir + ".wb_direct_bak"
+        mkdir_files(budget_bak, 10)
+        out2 = B._cleanup_stale_tier_baks([budget_dir], max_files=3)
+        self.assertEqual(out2["files"], 3)
+        self.assertTrue(os.path.isdir(budget_bak))
+        self.assertEqual(sum(len(fs) for _, _, fs in os.walk(budget_bak)), 7)
+        out3 = B._cleanup_stale_tier_baks([budget_dir], max_files=100)
+        self.assertEqual(out3["files"], 7)
+        self.assertFalse(os.path.exists(budget_bak))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

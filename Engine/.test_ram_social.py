@@ -2310,6 +2310,31 @@ class TestResizeLoadGuard(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("load", why)
 
+    def test_k04_resize_cooldown_persists_across_process_restart(self):
+        """K04：调容时间戳落盘，进程重启/另一守护读取后仍生效（防止跨进程反复换卷）。"""
+        m = self.m
+        tmp = tempfile.mkdtemp(prefix="wb_soc_rs_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(m, "STATE", os.path.join(tmp, "ram_social.state")):
+            m._LIVE_RESIZE_AT.clear()
+            m._LAST_ANY_RESIZE[0] = 0.0
+            m._RESIZE_STATE_CACHE["data"] = None
+            m._RESIZE_STATE_CACHE["ts"] = 0
+            m._LIVE_RESIZE_AT["wechat-k"] = 1777000000.0
+            m._LAST_ANY_RESIZE[0] = 1777000123.0
+            m._resize_state_save()
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "social_resize_state.json")))
+            # 模拟新进程：内存态清空，仅靠磁盘状态
+            m._LIVE_RESIZE_AT.clear()
+            m._LAST_ANY_RESIZE[0] = 0.0
+            m._RESIZE_STATE_CACHE["data"] = None
+            m._RESIZE_STATE_CACHE["ts"] = 0
+            self.assertEqual(m._live_resize_at("wechat-k"), 1777000000.0)
+            self.assertEqual(m._live_resize_at("other"), 0.0)
+            self.assertEqual(m._last_any_resize_at(), 1777000123.0)
+            # 内存值更新时取 max，不被旧磁盘值回退
+            m._LIVE_RESIZE_AT["wechat-k"] = 1777000999.0
+            self.assertEqual(m._live_resize_at("wechat-k"), 1777000999.0)
 
 
 class LegacyBackingAndVramLinkTests(unittest.TestCase):

@@ -449,46 +449,47 @@ def _discovery_roots():
 
 
 def _raw_discover(now=None):
+    """遍历发现缓存叶子目录：scandir 直接递归，去掉 os.walk+relpath 的重复字符串/stat 开销。"""
     out = []
     seen = set()
     for base, maxd in _discovery_roots():
-        if not os.path.isdir(base):
-            continue
-        for dp, dn, fn in os.walk(base, followlinks=False):
-            rel = os.path.relpath(dp, base)
-            depth = 0 if rel == "." else rel.count(os.sep) + 1
-            if depth >= maxd:
-                dn[:] = []
+        try:
+            if not os.path.isdir(base):
                 continue
-            names = list(dn)
-            # 悬空目录软链会出现在 fn 里（scandir is_dir 跟随失败）；只检查缓存叶子名
-            for f in fn:
-                if f in CACHE_LEAF_NAMES:
-                    p = os.path.join(dp, f)
-                    if os.path.islink(p):
-                        names.append(f)
-            keep_dn = []
-            seen_names = set()
-            for n in names:
-                if n in seen_names:
-                    continue
-                seen_names.add(n)
-                p = os.path.join(dp, n)
+        except OSError:
+            continue
+        stack = [(base, 0)]
+        while stack:
+            dp, depth = stack.pop()
+            if depth >= maxd:
+                continue
+            try:
+                with os.scandir(dp) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            keep = []
+            for e in entries:
+                n = e.name
+                p = e.path
                 if n in CACHE_LEAF_NAMES:
+                    # 目录/有效软链/悬空软链均按叶子候选检查（悬空链 is_dir 失败也需纳入自愈）
                     if _skip_path(p) or p in seen:
                         continue
                     seen.add(p)
                     out.append(p)
                     continue
-                if os.path.islink(p):
-                    continue
-                if not os.path.isdir(p):
+                try:
+                    if e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
                     continue
                 if n in SKIP_WALK_NAMES:
                     continue
                 if depth + 1 < maxd:
-                    keep_dn.append(n)
-            dn[:] = keep_dn
+                    keep.append((p, depth + 1))
+            if keep:
+                stack.extend(reversed(keep))
     return sorted(out)
 
 
@@ -835,6 +836,80 @@ def _heal_state(st, now):
     return changed
 
 
+def _cleanup_stale_tier_baks(cands, max_files=120):
+    """清理浏览器缓存叶子旁残留的旧显存直放备份目录（.wb_direct_bak / .wb_direct_bak.N）。
+
+    仅删除已失效的回滚副本：
+      - 源为真实目录（已回到物理盘/内存盘直管，备份位不再需要）；
+      - 源为软链但目标不是显存卷（例如已改由内存盘 browser 卷接管，或源已自愈为真实目录）。
+    保留：源软链仍指向显存卷（显存直放的回滚位仍有效）或源缺失（保留备份用于悬空恢复）。
+    每轮限量删除（默认 120 个文件），避免一次性批量删除引发系统卡顿。
+    """
+    out = {"files": 0, "mib": 0.0}
+    budget = int(max_files)
+    if budget <= 0:
+        return out
+    try:
+        vreal = os.path.realpath(_vram_mnt() or "/Volumes/RAMCacheVRAM")
+    except OSError:
+        vreal = "/Volumes/RAMCacheVRAM"
+    vpref = vreal.rstrip("/") + os.sep
+    for p in cands:
+        if budget <= 0:
+            break
+        d = os.path.dirname(p)
+        bn = os.path.basename(p)
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for nm in names:
+            if nm != bn + ".wb_direct_bak" and not nm.startswith(bn + ".wb_direct_bak."):
+                continue
+            bak = os.path.join(d, nm)
+            try:
+                if os.path.islink(bak) or not os.path.isdir(bak):
+                    continue
+            except OSError:
+                continue
+            if os.path.islink(p):
+                try:
+                    tgt = os.path.realpath(p)
+                except OSError:
+                    continue
+                if tgt == vreal.rstrip("/") or tgt.startswith(vpref):
+                    continue  # 仍指向显存：回滚位有效
+            elif not os.path.lexists(p):
+                continue  # 源缺失：保留备份供悬空链恢复
+            for dp, dns, fns in os.walk(bak, topdown=False, followlinks=False):
+                for fn in fns:
+                    if budget <= 0:
+                        break
+                    fp = os.path.join(dp, fn)
+                    try:
+                        sz = os.lstat(fp).st_size
+                        if os.path.islink(fp) or not os.path.isfile(fp):
+                            continue
+                        os.unlink(fp)
+                        budget -= 1
+                        out["files"] += 1
+                        out["mib"] += sz / 1048576.0
+                    except OSError:
+                        pass
+                for dn in dns:
+                    try:
+                        os.rmdir(os.path.join(dp, dn))
+                    except OSError:
+                        pass
+            if budget > 0:
+                try:
+                    os.rmdir(bak)
+                except OSError:
+                    pass
+    out["mib"] = round(out["mib"], 2)
+    return out
+
+
 def tick(now=None, dry_run=False, max_items=40, max_move_mib=192.0, refresh=False):
     """执行一轮：发现 → 安全换链到内存盘 → 低余量 LRU 清理 → 状态对齐。"""
     now = time.time() if now is None else float(now)
@@ -849,6 +924,10 @@ def tick(now=None, dry_run=False, max_items=40, max_move_mib=192.0, refresh=Fals
         summ["healed"] = 1
     entries = st.setdefault("entries", {})
     cands = discover_candidates(now=now, refresh=refresh)
+    try:
+        summ["stale_baks"] = _cleanup_stale_tier_baks(cands)
+    except Exception as e:
+        summ["errors"].append({"stale_bak": repr(e)})
     actions = []  # (path, kind, detail)
     pending = []
     for p in cands:

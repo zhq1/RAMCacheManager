@@ -31,6 +31,26 @@ MAX_SLICES_PER_LV = 8
 LOAD_BLOCK = 12.0
 
 
+_MG_CACHE = {"mtime": None, "mod": None}
+
+
+def _mount_guard():
+    import importlib.util
+    gp = os.path.join(ENGINE, ".ram_mount_guard.py")
+    try:
+        mt = os.path.getmtime(gp)
+    except OSError:
+        return None, ""
+    if _MG_CACHE["mod"] is None or _MG_CACHE["mtime"] != mt:
+        sp = importlib.util.spec_from_file_location("wb_slice_mg", gp)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        _MG_CACHE.update({"mtime": mt, "mod": mod})
+    base = os.environ.get("WB_RAM_MOUNT_LOCK_DIR") or os.path.join(
+        getattr(_pm(), "RAM_HOME", ""), "日志")
+    return _MG_CACHE["mod"], base
+
+
 def _pm():
     import importlib.util
     p = os.path.join(ENGINE, ".ram_partitions.py")
@@ -333,15 +353,30 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
         if now - float(last.get(lv, 0) or 0) < COOLDOWN_SEC:
             continue
         pl = plan(idx, lv, want)
+        mg, mg_base = _mount_guard()
         if pl["grow_slices"] > 0:
-            r = grow(idx, lv, want, apply=apply, pm=pm)
+            fd = mg.try_acquire("slice-grow:" + lv, base_dir=mg_base) if mg else None
+            if mg and fd is None:
+                continue
+            try:
+                r = grow(idx, lv, want, apply=apply, pm=pm)
+            finally:
+                if mg and fd is not None:
+                    mg.release(fd)
             if r.get("created"):
                 last[lv] = now
                 actions.append({"logical": lv, "action": "grow", "created": r["created"]})
                 if apply:
                     break
         elif pl["shrink_slices"] > 0:
-            r = shrink(idx, lv, want, apply=apply, pm=pm, now=now)
+            fd = mg.try_acquire("slice-shrink:" + lv, base_dir=mg_base) if mg else None
+            if mg and fd is None:
+                continue
+            try:
+                r = shrink(idx, lv, want, apply=apply, pm=pm, now=now)
+            finally:
+                if mg and fd is not None:
+                    mg.release(fd)
             if r.get("dropped"):
                 last[lv] = now
                 actions.append({"logical": lv, "action": "shrink", "dropped": r["dropped"]})
@@ -360,7 +395,15 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
                 continue
             if now - float(last.get(lv, 0) or 0) < COOLDOWN_SEC:
                 continue
-            r = split_base_step(idx, lv, apply=apply, pm=pm)
+            mg, mg_base = _mount_guard()
+            fd = mg.try_acquire("slice-split:" + lv, base_dir=mg_base) if mg else None
+            if mg and fd is None:
+                continue
+            try:
+                r = split_base_step(idx, lv, apply=apply, pm=pm)
+            finally:
+                if mg and fd is not None:
+                    mg.release(fd)
             if r.get("detached_base") or r.get("to_slice"):
                 last[lv] = now
                 actions.append({"logical": lv, "action": "split", "result": r})

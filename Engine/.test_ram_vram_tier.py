@@ -1308,6 +1308,266 @@ class VramSocialTierTests(unittest.TestCase):
 
 
 
+    def _mk_direct_hot(self, t, m):
+        """隔离宿主微信运行态并准备可直放显存的热目录，返回 (src, target)。"""
+        orig_running = m.identity_running_map
+        self.addCleanup(setattr, m, "identity_running_map", orig_running)
+        m.identity_running_map = lambda roots: {}
+        orig_lsof = t._lsof_open_paths
+        self.addCleanup(setattr, t, "_lsof_open_paths", orig_lsof)
+        t._lsof_open_paths = lambda: set()
+        orig_idle = t.DIRECT_EVICT_IDLE_SEC
+        self.addCleanup(setattr, t, "DIRECT_EVICT_IDLE_SEC", orig_idle)
+        appdata = os.path.join(self.home, "Library/Containers/com.tencent.xinWeChat.inst",
+                               "Data/Documents/app_data")
+        hot = os.path.join(appdata, "radium/users/u_hot")
+        src = os.path.join(hot, "xworker/mpxworker/local")
+        f = os.path.join(src, "tmpl/4/a.html")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "wb") as fh:
+            fh.write(b"<!DOCTYPE html><html><body>" + b"x" * 2000 + b"</body></html>")
+        return src, f
+
+    def test_t32_cold_direct_cache_evicts_zero_write_and_tombstone(self):
+        """T32：直放显存缓存冷却 6h 无写入 → 零写盘回滚物理目录（bak rename）、释放显存、
+        记墓碑不再重复直放；有新写入后重新具备直放资格。"""
+        m, t = self.social, self.tier
+        src, f = self._mk_direct_hot(t, m)
+        html = open(f, "rb").read()
+        now = time.time()
+        rep = t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertEqual(rep["errors"], [])
+        self.assertTrue(os.path.islink(src), rep["actions"])
+        tgt = os.path.realpath(src)
+        bak = src + ".wb_direct_bak"
+        self.assertTrue(os.path.isdir(bak))
+        smap = json.load(open(t.social_map_path(), encoding="utf-8"))
+        self.assertIn(src, smap)
+        # 1) 刚写入的热目录不得迁出
+        t.DIRECT_EVICT_IDLE_SEC = 3600.0
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        t.social_enforce(now=now + 1, dry_run=False, active=True)
+        self.assertTrue(os.path.islink(src), "热目录不得迁出")
+        self.assertTrue(os.path.isdir(bak))
+        # 2) 冷目录（2h 无写入）→ 迁回物理目录
+        for dp, dns, fns in os.walk(tgt):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                os.utime(fp, (now - 7200, now - 7200))
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        rep2 = t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertEqual(rep2["errors"], [])
+        self.assertIn("vram->disk(cold)", [a[1] for a in rep2["actions"]], rep2["actions"])
+        self.assertFalse(os.path.islink(src), "冷目录应迁回物理目录")
+        self.assertTrue(os.path.isdir(src))
+        self.assertEqual(open(f, "rb").read(), html, "原始备份原样恢复，内容不变")
+        self.assertFalse(os.path.exists(bak), "备份位已 rename 回原路径，零写盘")
+        self.assertFalse(os.path.exists(tgt), "显存副本应删除以释放显存")
+        smap2 = json.load(open(t.social_map_path(), encoding="utf-8"))
+        self.assertNotIn(src, smap2)
+        ev = json.load(open(t._direct_evicted_path(), encoding="utf-8"))
+        self.assertIn(src, ev)
+        # 3) 墓碑生效：仍处 72h 活跃窗口内也不再复制上显存
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        rep3 = t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertFalse(os.path.islink(src), "无新写入不得重复直放")
+        self.assertNotIn("disk->vram(direct)", [a[1] for a in rep3["actions"]])
+        self.assertTrue(any("冷目录已迁回" in str(sk.get("reason", "")) for sk in rep3["skipped"]))
+        # 4) 新写入发生 → 重新具备直放资格
+        with open(os.path.join(src, "tmpl/4/b.html"), "wb") as fh:
+            fh.write(b"<!DOCTYPE html><html><body>" + b"y" * 2000 + b"</body></html>")
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        rep4 = t.social_enforce(now=now + 2, dry_run=False, active=True)
+        self.assertTrue(os.path.islink(src), "新写入后应重新直放显存")
+        self.assertIn("disk->vram(direct)", [a[1] for a in rep4["actions"]])
+
+    def test_t33_cold_direct_open_refs_blocks_evict(self):
+        """T33：冷目录仍有进程打开句柄时不得迁出（避免应用读写中断）。"""
+        m, t = self.social, self.tier
+        src, f = self._mk_direct_hot(t, m)
+        now = time.time()
+        t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertTrue(os.path.islink(src))
+        tgt = os.path.realpath(src)
+        for dp, dns, fns in os.walk(tgt):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                os.utime(fp, (now - 7200, now - 7200))
+        t.DIRECT_EVICT_IDLE_SEC = 3600.0
+        t._lsof_open_paths = lambda: {os.path.join(tgt, "tmpl/4/a.html")}
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        rep = t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertTrue(os.path.islink(src), "有打开句柄不得迁出")
+        self.assertNotIn("vram->disk(cold)", [a[1] for a in rep["actions"]])
+        # 句柄释放后（下一次扫描冷却外）可正常迁出
+        t._lsof_open_paths = lambda: set()
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        rep2 = t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertFalse(os.path.islink(src))
+        self.assertIn("vram->disk(cold)", [a[1] for a in rep2["actions"]])
+
+    def test_t34_cold_direct_evict_dry_run_throttle_and_missing_backup(self):
+        """T34：冷迁出 dry-run 仅计划不动作；扫描节流期内不重复扫；缺原始备份时跳过不丢数据。"""
+        m, t = self.social, self.tier
+        src, f = self._mk_direct_hot(t, m)
+        now = time.time()
+        t.social_enforce(now=now, dry_run=False, active=True)
+        self.assertTrue(os.path.islink(src))
+        tgt = os.path.realpath(src)
+        for dp, dns, fns in os.walk(tgt):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                os.utime(fp, (now - 7200, now - 7200))
+        t.DIRECT_EVICT_IDLE_SEC = 3600.0
+        smap = json.load(open(t.social_map_path(), encoding="utf-8"))
+        acts, errs = [], []
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        freed = t._evict_cold_direct(smap, now, lambda: set(), True, acts, errs)
+        self.assertEqual(freed, 0.0)
+        self.assertTrue(any(a[1] == "vram->disk(cold)" and a[2].startswith("plan") for a in acts), acts)
+        self.assertTrue(os.path.islink(src), "dry-run 不得改动")
+        self.assertIn(src, smap)
+        # 节流期（< DIRECT_EVICT_SWEEP_SEC）内不再扫描
+        acts2, errs2 = [], []
+        freed2 = t._evict_cold_direct(smap, now + 10, lambda: set(), True, acts2, errs2)
+        self.assertEqual(freed2, 0.0)
+        self.assertEqual(acts2, [])
+        # 缺原始备份（bak 不存在）→ 不迁出（避免丢失数据）
+        bak = src + ".wb_direct_bak"
+        shutil.rmtree(bak, ignore_errors=True)
+        acts3, errs3 = [], []
+        t._LAST_DIRECT_SWEEP[0] = 0.0
+        freed3 = t._evict_cold_direct(smap, now, lambda: set(), True, acts3, errs3)
+        self.assertEqual(freed3, 0.0)
+        self.assertEqual(acts3, [])
+        self.assertTrue(os.path.islink(src))
+
+    def test_t35_direct_smap_reconcile_restores_backup_and_drops_stale(self):
+        """T35：直放登记表与实际目录分歧校正——源缺失/空壳时零写盘恢复原始备份；
+        源已在用时清理过期备份位；落墓碑避免无新写入重复直放。"""
+        t = self.tier
+        now = time.time()
+        base = os.path.join(self.state, "reconcile")
+        os.makedirs(base)
+
+        def mk(name, files=None, age=0.0):
+            p = os.path.join(base, name)
+            os.makedirs(p, exist_ok=True)
+            for fn, data in (files or {}).items():
+                fp = os.path.join(p, fn)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "wb") as f:
+                    f.write(data)
+                if age:
+                    os.utime(fp, (now - age, now - age))
+            return p
+
+        # a) 源被删除，原始备份仍在 → 备份 rename 回源
+        a = os.path.join(base, "a_src")
+        a_bak = mk("a_src.wb_direct_bak", {"x/1.bin": b"A" * 100, "x/2.bin": b"B" * 50}, age=3600)
+        # b) 源被重建为空壳，原始备份仍在 → 删空壳 + rename 恢复
+        b = mk("b_src")
+        os.makedirs(os.path.join(b, "old/sub"), exist_ok=True)
+        b_bak = mk("b_src.wb_direct_bak", {"1.bin": b"C" * 200}, age=7200)
+        # c) 源已被应用重写（非空），旧备份是过期回滚副本 → 清备份、留源
+        c = mk("c_src", {"new.bin": b"D" * 30}, age=60)
+        c_bak = mk("c_src.wb_direct_bak", {"old.bin": b"E" * 40}, age=90000)
+        # d) 真目录 + 无备份 → 仅移除陈旧登记
+        d = mk("d_src", {"k.bin": b"F" * 10}, age=60)
+        smap = {}
+        for p, bak in ((a, a_bak), (b, b_bak), (c, c_bak), (d, "")):
+            smap[p] = {"target": os.path.join(base, "vram_missing", os.path.basename(p)),
+                       "rkey": "wechat-t", "rel": "direct/x/" + os.path.basename(p),
+                       "kind": "vramcache", "size_mib": 1.0, "direct": True,
+                       "hot": False, "importance": 0, "bak": bak}
+        # dry-run：只计划不改动
+        acts0, errs0 = [], []
+        n0 = t._reconcile_direct_smap(dict(smap), now, acts0, errs0, dry_run=True)
+        self.assertEqual(n0, 0)
+        self.assertEqual(len(acts0), 4, acts0)
+        self.assertFalse(os.path.lexists(a))
+        self.assertTrue(os.path.isdir(a_bak))
+        acts, errs = [], []
+        n = t._reconcile_direct_smap(smap, now, acts, errs, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertEqual(n, 4, acts)
+        # a 恢复
+        self.assertTrue(os.path.isfile(os.path.join(a, "x/1.bin")))
+        self.assertEqual(open(os.path.join(a, "x/2.bin"), "rb").read(), b"B" * 50)
+        self.assertFalse(os.path.exists(a_bak))
+        # b 空壳被替换为备份内容
+        self.assertFalse(os.path.exists(os.path.join(b, "old")))
+        self.assertEqual(open(os.path.join(b, "1.bin"), "rb").read(), b"C" * 200)
+        self.assertFalse(os.path.exists(b_bak))
+        # c 源保留、备份清掉
+        self.assertTrue(os.path.isfile(os.path.join(c, "new.bin")))
+        self.assertFalse(os.path.exists(c_bak))
+        # d 源保留
+        self.assertTrue(os.path.isfile(os.path.join(d, "k.bin")))
+        self.assertEqual(smap, {})
+        self.assertTrue(any(x[1] == "direct_restore_bak" for x in acts))
+        self.assertTrue(any(x[1] == "direct_drop_stale_bak" for x in acts))
+        # 墓碑生效：恢复后目录在无新写入时不再入选直放；有新写入后可再次入选
+        ev = json.load(open(t._direct_evicted_path(), encoding="utf-8"))
+        for p in (a, b, c, d):
+            self.assertIn(p, ev)
+        self.assertTrue(t._direct_recently_evicted(ev, a, None))
+        self.assertTrue(t._direct_recently_evicted(ev, c, None))
+        with open(os.path.join(c, "newer.bin"), "wb") as f:
+            f.write(b"Z" * 10)
+        self.assertFalse(t._direct_recently_evicted(ev, c, None))
+
+    def test_t36_reconcile_restores_backup_when_vram_target_empty(self):
+        """T36：源链指向已被清空的显存目标、原始备份非空 → 零写盘恢复备份到源目录；
+        换链失败时重建软链保证源可用；dry-run 只计划不改动。"""
+        t = self.tier
+        now = time.time()
+        base = os.path.join(self.state, "rec2")
+        os.makedirs(base)
+        vroot = t.social_vram_root()
+        os.makedirs(vroot, exist_ok=True)
+        src = os.path.join(base, "crx_cache")
+        bak = src + ".wb_direct_bak"
+        os.makedirs(bak)
+        with open(os.path.join(bak, "blob.bin"), "wb") as f:
+            f.write(b"B" * 128)
+        tgt = os.path.join(vroot, "_importance", "empty_target")
+        os.makedirs(tgt, exist_ok=True)
+        os.symlink(tgt, src)
+        smap = {src: {"target": tgt, "rkey": "codex", "rel": "component_crx_cache",
+                      "kind": "vramcache", "size_mib": 0.0, "direct": True,
+                      "hot": False, "importance": 0, "bak": bak}}
+        acts0, errs0 = [], []
+        t._reconcile_direct_smap(dict(smap), now, acts0, errs0, dry_run=True)
+        self.assertTrue(any(a[1] == "direct_restore_bak" for a in acts0), acts0)
+        self.assertTrue(os.path.islink(src), "dry-run 不得改动")
+        acts, errs = [], []
+        n = t._reconcile_direct_smap(smap, now, acts, errs, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertEqual(n, 1)
+        self.assertFalse(os.path.islink(src), "应恢复为真实目录")
+        self.assertTrue(os.path.isfile(os.path.join(src, "blob.bin")))
+        self.assertFalse(os.path.exists(bak), "备份已 rename 回源")
+        self.assertFalse(os.path.exists(tgt), "空的显存目标副本应清理")
+        self.assertEqual(smap, {})
+        ev = json.load(open(t._direct_evicted_path(), encoding="utf-8"))
+        self.assertIn(src, ev)
+        # 目标非空（有效直放）不动
+        src2 = os.path.join(base, "valid_cache")
+        bak2 = src2 + ".wb_direct_bak"
+        tgt2 = os.path.join(vroot, "_importance", "nonempty_target")
+        os.makedirs(bak2); os.makedirs(tgt2)
+        with open(os.path.join(bak2, "a"), "wb") as f: f.write(b"1")
+        with open(os.path.join(tgt2, "a"), "wb") as f: f.write(b"1")
+        os.symlink(tgt2, src2)
+        smap2 = {src2: smap and {"target": tgt2, "rkey": "x", "rel": "valid", "kind": "vramcache",
+                                 "size_mib": 0.0, "direct": True, "bak": bak2}}
+        acts2 = []
+        t._reconcile_direct_smap(smap2, now, acts2, [], dry_run=False)
+        self.assertTrue(os.path.islink(src2))
+        self.assertIn(src2, smap2)
+        self.assertEqual(acts2, [])
+
 
 class VramPriorityAndBudgetTests(unittest.TestCase):
     """P1–P3：社交优先、冷构建显存占比上限、预算逐项扣减与多轮临时位清理。"""

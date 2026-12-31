@@ -503,7 +503,9 @@ def _maybe_release_volatile(summ, refs, now):
                     return
             except OSError:
                 pass
-    # 3) 仍有文件或打开句柄 → 保留
+    # 3) 仍有文件或打开句柄 → 保留（仅到这一步才查 lsof，避免无谓 subprocess 开销）
+    if refs is None:
+        refs = _open_paths()
     if refs is None or _has_open_refs(mnt, refs):
         return
     for dp, dn, fn in os.walk(mnt, followlinks=False):
@@ -536,8 +538,16 @@ def tick(now=None, dry_run=False, refresh=True):
             "cleanup": [], "already": 0}
     st = _load_state()
     actions, errors = [], []
+    _refs_cache = []
+
+    def _refs():
+        if not _refs_cache:
+            _refs_cache.append(_open_paths())
+        return _refs_cache[0]
+
+    has_cleanup = bool(st.get("cleanup"))
     try:
-        changed = _cleanup_old(st, _open_paths(), now, actions, errors)
+        changed = _cleanup_old(st, _refs() if has_cleanup else set(), now, actions, errors)
         if changed:
             _save_state(st)
     except Exception as e:
@@ -545,7 +555,7 @@ def tick(now=None, dry_run=False, refresh=True):
     summ["cleanup"] = [a for a in actions if a.get("action") == "cleanup"]
     summ["errors"].extend(errors)
     try:
-        _maybe_release_volatile(summ, _open_paths(), now)
+        _maybe_release_volatile(summ, _refs() if has_cleanup else None, now)
     except Exception as e:
         errors.append({"action": "release_volatile", "error": repr(e)})
     if not _vram_writable():

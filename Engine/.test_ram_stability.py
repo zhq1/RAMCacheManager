@@ -196,9 +196,32 @@ class StabilityTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
-    def test_s1_running_identity_never_shrinks(self):
+    def test_s1_running_high_util_never_shrinks(self):
+        """S1：运行中高利用卷不得缩容换卷（低利用才允许在线缩容释放内存）。"""
         m = self._social()
         root = {"key": "wechat-test", "mount": os.path.join(self.tmp, "smnt"),
+                "data_root": self.tmp, "mib": 192, "kind": "wechat"}
+        os.makedirs(root["mount"], exist_ok=True)
+        m.roots = lambda *a, **k: [root]
+        m.mounted = lambda p: True
+        m.mounted_stats = lambda p: (192, 100)
+        m.learned_quota = lambda r: (0, "keep")
+        m.identity_running = lambda r: True
+        m.live_open_refs = lambda p: (0, set())
+        called = []
+        m.live_resize_root = lambda r, w: called.append(w) or (True, "resized")
+        m.unmount_root = lambda r: called.append("umount") or True
+        with mock.patch.object(m, "active_floor_mib", lambda r: 48):
+            res = m.rebalance(apply=True, allow_running=True)
+        item = res[0]
+        self.assertFalse(item["applied"])
+        self.assertIn("running shrink", item.get("error", ""))
+        self.assertEqual(called, [], "运行中高利用卷不得缩容换卷")
+
+    def test_s1b_running_low_util_idle_shrinks_online(self):
+        """S1b：运行中低利用且静默的卷允许在线缩容（RAM→RAM），释放真实内存。"""
+        m = self._social()
+        root = {"key": "wechat-test", "mount": os.path.join(self.tmp, "smnt1b"),
                 "data_root": self.tmp, "mib": 192, "kind": "wechat"}
         os.makedirs(root["mount"], exist_ok=True)
         m.roots = lambda *a, **k: [root]
@@ -213,9 +236,33 @@ class StabilityTests(unittest.TestCase):
         with mock.patch.object(m, "active_floor_mib", lambda r: 48):
             res = m.rebalance(apply=True, allow_running=True)
         item = res[0]
+        self.assertTrue(item["applied"], item)
+        self.assertEqual(item["target_mib"], 22)
+        self.assertEqual(called, [22], "走在线换卷，不得卸载")
+        self.assertEqual(item.get("mode"), "live")
+
+    def test_s1c_running_low_util_recent_write_blocked(self):
+        """S1c：运行中低利用卷刚有写入（未静默 60s）时不得缩容。"""
+        m = self._social()
+        root = {"key": "wechat-test", "mount": os.path.join(self.tmp, "smnt1c"),
+                "data_root": self.tmp, "mib": 192, "kind": "wechat"}
+        os.makedirs(root["mount"], exist_ok=True)
+        with open(os.path.join(root["mount"], "hot.bin"), "wb") as f:
+            f.write(b"x")
+        m.roots = lambda *a, **k: [root]
+        m.mounted = lambda p: True
+        m.mounted_stats = lambda p: (192, 10)
+        m.learned_quota = lambda r: (0, "keep")
+        m.identity_running = lambda r: True
+        m.live_open_refs = lambda p: (0, set())
+        called = []
+        m.live_resize_root = lambda r, w: called.append(w) or (True, "resized")
+        with mock.patch.object(m, "active_floor_mib", lambda r: 48):
+            res = m.rebalance(apply=True, allow_running=True)
+        item = res[0]
         self.assertFalse(item["applied"])
-        self.assertIn("running shrink", item.get("error", ""))
-        self.assertEqual(called, [], "运行中身份不得缩容换卷")
+        self.assertIn("not idle", item.get("error", ""))
+        self.assertEqual(called, [])
 
     def test_s2_offline_shrink_requires_idle_and_hysteresis(self):
         m = self._social()

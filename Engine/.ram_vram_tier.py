@@ -371,9 +371,16 @@ def _unified_pause_vram_intake():
     if os.environ.get("WB_UNIFIED_POOL") == "0":
         return False
     try:
-        p = os.path.join(ram_home(), "WBVolatileLogs", "ram_unified_pool.json")
-        d = _load_json(p, {})
-        return bool((d.get("watermark") or {}).get("pause_vram_intake")) if isinstance(d, dict) else False
+        cands = (
+            os.path.join(ram_home(), "Partitions", "hot_io", "ram_unified_pool.json"),
+            os.path.join(ram_home(), "logs", "ram_unified_pool.json"),
+            os.path.join(ram_home(), "WBVolatileLogs", "ram_unified_pool.json"),
+        )
+        for p in cands:
+            d = _load_json(p, {})
+            if isinstance(d, dict) and isinstance(d.get("watermark"), dict):
+                return bool(d["watermark"].get("pause_vram_intake"))
+        return False
     except Exception:
         return False
 
@@ -2220,6 +2227,12 @@ def _is_browser_kernel_cache(path):
     return os.path.basename(str(path or "").rstrip("/")) in WEB_KERNEL_CACHE_NAMES
 DIRECT_ACTIVE_SEC = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_ACTIVE_H", "72")) * 3600.0
 DIRECT_TTL_HOURS = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_TTL_H", "72"))
+# 显存只留高频写：直放缓存目录长时间（默认 6h）无任何写入即零写盘回滚到原始物理目录（bak rename），
+# 释放显存与 SSD 备份副本；记录墓碑避免冷却后立刻被重新复制上显存（有新的写入才可再次直放）。
+DIRECT_EVICT_IDLE_SEC = float(os.environ.get("WB_VRAM_DIRECT_EVICT_IDLE_H", "6")) * 3600.0
+DIRECT_EVICT_SWEEP_SEC = float(os.environ.get("WB_VRAM_DIRECT_EVICT_SWEEP", "300"))
+DIRECT_EVICT_KEEP_SEC = float(os.environ.get("WB_VRAM_DIRECT_EVICT_KEEP_H", "168")) * 3600.0
+_LAST_DIRECT_SWEEP = [0.0]
 
 
 def _social_direct_entries(m, run, now):
@@ -2284,7 +2297,7 @@ def _social_direct_entries(m, run, now):
             out.append({"key": social_key(rkey, rel), "category": "社交缓存直放显存",
                         "path": src, "auto": True, "social": True, "direct": True,
                         "rkey": rkey, "rel": rel, "kind": "vramcache",
-                        "linked": linked, "running": running,
+                        "linked": linked, "running": running, "newest": newest,
                         "hot_safe": hot_safe, "root": r})
     return out
 
@@ -2472,6 +2485,386 @@ def _owner_running(owner, bundle_running, family_running=None, rel="", procs=Non
                 if s in cmd.lower():
                     return True
     return False
+
+
+def _direct_evicted_path():
+    return os.path.join(ram_home(), "logs", "vram_direct_evict.json")
+
+
+def _load_direct_evicted():
+    d = _load_json(_direct_evicted_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def _save_direct_evicted(d):
+    try:
+        _atomic_write(_direct_evicted_path(), d)
+    except Exception:
+        pass
+
+
+def _dir_newest_mtime(path, limit=20000):
+    """目录内最新文件 mtime（不含软链），无文件返回 0；超上限停止遍历返回已见最大值。"""
+    newest = 0.0
+    seen = 0
+    try:
+        for dp, dns, fns in os.walk(path, followlinks=False):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    continue
+                seen += 1
+                if st.st_mtime > newest:
+                    newest = st.st_mtime
+                if seen >= limit:
+                    return newest
+    except OSError:
+        pass
+    return newest
+
+
+def _dir_quick_stats(path, limit=5000):
+    """快速统计目录内普通文件数与字节数（不含软链），超上限提前返回。"""
+    n = 0
+    total = 0
+    try:
+        for dp, dns, fns in os.walk(path, followlinks=False):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                try:
+                    if os.path.islink(fp) or not os.path.isfile(fp):
+                        continue
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                n += 1
+                total += st.st_size
+                if n >= limit:
+                    return n, total
+    except OSError:
+        pass
+    return n, total
+
+
+def _rmdir_empty_tree(path):
+    """删除只含空目录的树（任何文件存在则抛 OSError，不丢数据）。"""
+    for dp, dns, fns in os.walk(path, topdown=False, followlinks=False):
+        if fns:
+            raise OSError("not empty: %s" % dp)
+        for d in dns:
+            os.rmdir(os.path.join(dp, d))
+    os.rmdir(path)
+
+
+def _direct_bak_slots(src, rec_bak=""):
+    """列出源目录旁的所有直放回滚备份槽（.wb_direct_bak 及 .wb_direct_bak.N）。"""
+    out = []
+    d = os.path.dirname(src)
+    bn = os.path.basename(src) + ".wb_direct_bak"
+    try:
+        for nm in os.listdir(d):
+            if nm == bn or nm.startswith(bn + "."):
+                p = os.path.join(d, nm)
+                try:
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        out.append(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    if rec_bak and rec_bak != src and rec_bak not in out:
+        try:
+            if os.path.isdir(rec_bak) and not os.path.islink(rec_bak):
+                out.append(rec_bak)
+        except OSError:
+            pass
+    return out
+
+
+def _retire_bak_slot(bak, now, errors, label=""):
+    """分批清理过期备份槽：先小批删（≤80 文件），剩余入后台慢删队列，避免批量删除卡顿。"""
+    try:
+        _remove_tree(bak, rounds=2)
+        if os.path.lexists(bak):
+            mc = _load_media_cleanup()
+            mc[bak] = {"ts": now, "src": label, "kind": "direct_bak"}
+            _save_media_cleanup(mc)
+    except Exception as e:
+        errors.append((label, "直放旧备份清理失败: %r" % (e,)))
+
+
+def _pick_nonempty_bak(slots):
+    best, best_n, best_b = "", 0, 0
+    for b in slots:
+        n, tot = _dir_quick_stats(b, limit=5000)
+        if n > best_n or (n == best_n and tot > best_b):
+            best, best_n, best_b = b, n, tot
+    return (best if best_n > 0 else ""), best_n, best_b
+
+
+def _reconcile_direct_smap(smap, now, actions, errors, dry_run=False):
+    """校正直放显存登记表与实际源目录的分歧（显存丢失/悬空链修复后的残留）。
+
+    典型场景：显存卷重建后直放源被回滚/应用重建为空目录，而 smap 仍登记为 direct，
+    旧 `.wb_direct_bak[.N]` 成为占用真实磁盘的过期回滚副本。处理原则（零写盘优先）：
+      - 源缺失/空壳或显存目标为空壳、原始备份仍在 → 删空壳/直接 rename 备份回源（0 写盘恢复数据）；
+      - 源已由应用重写（非空真目录）→ 清理全部过期备份槽（小批删除 + 后台慢删队列），保留源；
+      - 均落墓碑（以恢复后源目录最新 mtime 为准），无新写入不再重复复制上显存。
+    """
+    if not isinstance(smap, dict):
+        return 0
+    try:
+        evicted = _load_direct_evicted()
+    except Exception:
+        evicted = {}
+    ev_changed = False
+    fixed = 0
+    for src, rec in list(smap.items()):
+        if not isinstance(rec, dict) or not rec.get("direct"):
+            continue
+        label = rec.get("rel") or src
+        if os.path.islink(src):
+            # 源链指向的显存目标已成空壳、而原始备份非空 → 零写盘恢复备份到源目录
+            tgt = rec.get("target") or ""
+            try:
+                same_tgt = bool(tgt) and os.path.realpath(src) == os.path.realpath(tgt)
+            except OSError:
+                same_tgt = False
+            if not (same_tgt and os.path.isdir(tgt)):
+                continue
+            tn, _tb = _dir_quick_stats(tgt, limit=1)
+            if tn > 0:
+                continue
+            slots = _direct_bak_slots(src, rec.get("bak") or "")
+            pick, bn, bb = _pick_nonempty_bak(slots)
+            if not pick:
+                continue
+            if dry_run:
+                actions.append((label, "direct_restore_bak", "plan"))
+                continue
+            try:
+                os.unlink(src)
+                os.rename(pick, src)
+            except OSError as e:
+                try:
+                    if not os.path.lexists(src) and os.path.isdir(tgt):
+                        os.symlink(tgt, src)
+                except OSError:
+                    pass
+                errors.append((label, "直放源恢复失败: %r" % (e,)))
+                continue
+            _remove_tree(tgt, rounds=4)
+            for other in slots:
+                if other != pick and os.path.isdir(other):
+                    _retire_bak_slot(other, now, errors, label)
+            smap.pop(src, None)
+            evicted[src] = {"mtime": _dir_newest_mtime(src), "ts": now}
+            ev_changed = True
+            fixed += 1
+            actions.append((label, "direct_restore_bak", "ok (%.2fMiB)" % (bb / 1048576.0)))
+            continue
+        if os.path.lexists(src) and (os.path.islink(src) or not os.path.isdir(src)):
+            continue
+        slots = _direct_bak_slots(src, rec.get("bak") or "")
+        if not os.path.lexists(src):
+            pick, bn, bb = _pick_nonempty_bak(slots)
+            if pick:
+                if dry_run:
+                    actions.append((label, "direct_restore_bak", "plan"))
+                    continue
+                try:
+                    os.rename(pick, src)
+                except OSError as e:
+                    errors.append((label, "直放源恢复失败: %r" % (e,)))
+                    continue
+                for other in slots:
+                    if other != pick and os.path.isdir(other):
+                        _retire_bak_slot(other, now, errors, label)
+                smap.pop(src, None)
+                evicted[src] = {"mtime": _dir_newest_mtime(src), "ts": now}
+                ev_changed = True
+                fixed += 1
+                actions.append((label, "direct_restore_bak", "ok (%.2fMiB)" % (bb / 1048576.0)))
+                continue
+            if dry_run:
+                actions.append((label, "direct_smap_drop", "plan"))
+                continue
+            for b in slots:
+                _retire_bak_slot(b, now, errors, label)
+            smap.pop(src, None)
+            evicted[src] = {"mtime": 0.0, "ts": now}
+            ev_changed = True
+            fixed += 1
+            actions.append((label, "direct_smap_drop", "ok"))
+            continue
+        # 源为真实目录
+        sn, sb = _dir_quick_stats(src, limit=1)
+        if sn == 0 and slots:
+            pick, bn, bb = _pick_nonempty_bak(slots)
+            if pick:
+                if dry_run:
+                    actions.append((label, "direct_restore_bak", "plan"))
+                    continue
+                try:
+                    _rmdir_empty_tree(src)
+                    os.rename(pick, src)
+                except OSError as e:
+                    errors.append((label, "直放源恢复失败: %r" % (e,)))
+                    continue
+                for other in slots:
+                    if other != pick and os.path.isdir(other):
+                        _retire_bak_slot(other, now, errors, label)
+                smap.pop(src, None)
+                evicted[src] = {"mtime": _dir_newest_mtime(src), "ts": now}
+                ev_changed = True
+                fixed += 1
+                actions.append((label, "direct_restore_bak", "ok (%.2fMiB)" % (bb / 1048576.0)))
+                continue
+        if slots:
+            if dry_run:
+                actions.append((label, "direct_drop_stale_bak", "plan"))
+                continue
+            for b in slots:
+                _retire_bak_slot(b, now, errors, label)
+            actions.append((label, "direct_drop_stale_bak", "ok (%d slots)" % len(slots)))
+        else:
+            if dry_run:
+                actions.append((label, "direct_smap_drop", "plan"))
+                continue
+            actions.append((label, "direct_smap_drop", "ok"))
+        smap.pop(src, None)
+        evicted[src] = {"mtime": _dir_newest_mtime(src), "ts": now}
+        ev_changed = True
+        fixed += 1
+    if ev_changed and not dry_run:
+        try:
+            _save_direct_evicted(evicted)
+        except Exception:
+            pass
+    return fixed
+
+
+def _direct_recently_evicted(evicted, src, newest=None):
+    """墓碑判定：自上次冷迁出后无新写入（newest <= 墓碑 mtime）则不再入选直放。"""
+    ev = (evicted or {}).get(src)
+    if not isinstance(ev, dict):
+        return False
+    cut_m = float(ev.get("mtime") or 0.0)
+    if newest is None:
+        newest = _dir_newest_mtime(src)
+    return float(newest or 0.0) <= cut_m
+
+
+def _evict_cold_direct(smap, now, refs_fn, dry_run, actions, errors):
+    """冷直放缓存零写盘迁回物理盘：删除软链 → 原始备份目录 rename 回原路径 → 删显存副本。
+
+    仅对「显存目标内仍有文件且最新写入已超过 DIRECT_EVICT_IDLE_SEC」「无进程打开句柄」
+    「原始备份目录存在」的直放条目执行；先落墓碑，避免下一轮候选再次复制到显存。
+    """
+    if DIRECT_EVICT_IDLE_SEC <= 0 or not isinstance(smap, dict):
+        return 0.0
+    if _LAST_DIRECT_SWEEP[0] and now - _LAST_DIRECT_SWEEP[0] < DIRECT_EVICT_SWEEP_SEC:
+        return 0.0
+    _LAST_DIRECT_SWEEP[0] = now
+    try:
+        refs = refs_fn()
+    except Exception:
+        refs = None
+    if refs is None:
+        return 0.0  # 无法确认句柄时保守不迁出
+    refs = list(refs)
+    evicted = _load_direct_evicted()
+    changed = False
+    freed = 0.0
+    for src, rec in list(smap.items()):
+        if not isinstance(rec, dict) or not rec.get("direct"):
+            continue
+        target = rec.get("target") or ""
+        if not target or not os.path.islink(src):
+            continue
+        try:
+            if os.path.realpath(src) != os.path.realpath(target):
+                continue
+        except OSError:
+            continue
+        if not os.path.isdir(target) or os.path.islink(target):
+            continue
+        bak = rec.get("bak") or (src + ".wb_direct_bak")
+        if not bak or not os.path.isdir(bak) or os.path.islink(bak):
+            continue
+        newest = 0.0
+        nfiles = 0
+        total = 0
+        try:
+            for dp, dns, fns in os.walk(target, followlinks=False):
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if os.path.islink(fp) or not os.path.isfile(fp):
+                        continue
+                    nfiles += 1
+                    total += st.st_size
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+        except OSError:
+            continue
+        if nfiles == 0 or now - newest < DIRECT_EVICT_IDLE_SEC:
+            continue
+        try:
+            prefixes = tuple(x.rstrip(os.sep) + os.sep for x in
+                             {target, os.path.realpath(target), src, os.path.realpath(src)})
+            exact = {target, os.path.realpath(target), src, os.path.realpath(src)}
+        except OSError:
+            prefixes = (target.rstrip(os.sep) + os.sep, src.rstrip(os.sep) + os.sep)
+            exact = {target, src}
+        open_hit = False
+        for rp in refs:
+            if rp in exact or rp.startswith(prefixes):
+                open_hit = True
+                break
+        if open_hit:
+            continue
+        label = rec.get("rel") or src
+        if dry_run:
+            actions.append((label, "vram->disk(cold)", "plan freed=%.1fMiB" % (total / 1048576.0)))
+            continue
+        try:
+            os.unlink(src)
+            os.rename(bak, src)
+        except OSError as e:
+            try:
+                if not os.path.lexists(src) and os.path.isdir(target):
+                    os.symlink(target, src)
+            except OSError:
+                pass
+            errors.append((label, "显存直放冷迁出失败: %r" % (e,)))
+            continue
+        _remove_tree(target, rounds=4)
+        smap.pop(src, None)
+        # 墓碑取「显存副本最新写入」与「恢复后的物理目录最新 mtime」的较大值：
+        # 仅当后续出现更新的写入（恢复到物理盘之后又被写）才允许再次直放，避免来回搬移抖动。
+        restored_newest = _dir_newest_mtime(src)
+        evicted[src] = {"mtime": max(newest, restored_newest), "ts": now}
+        changed = True
+        freed += total / 1048576.0
+        actions.append((label, "vram->disk(cold)", "freed=%.1fMiB" % (total / 1048576.0)))
+    # 清理过期/失效墓碑，避免状态无限增长
+    for k in list(evicted.keys()):
+        v = evicted.get(k)
+        if not isinstance(v, dict) or float(v.get("ts") or 0) < now - DIRECT_EVICT_KEEP_SEC \
+                or not os.path.exists(k):
+            evicted.pop(k, None)
+            changed = True
+    if changed and not dry_run:
+        _save_direct_evicted(evicted)
+    return freed
 
 
 def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
@@ -3019,6 +3412,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     smap = _load_json(social_map_path(), {})
     if not isinstance(smap, dict):
         smap = {}
+    try:
+        _reconcile_direct_smap(smap, now, actions, errors, dry_run=dry_run)
+    except Exception as e:
+        errors.append(("direct_smap_reconcile", repr(e)))
     vroot = social_vram_root()
     st = _status_cached(now) or {}
     try:
@@ -3089,6 +3486,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         _remove_media_pending(_refs(), now, actions, errors)
     except Exception as e:
         errors.append(("media_ram_cleanup", repr(e)))
+    try:
+        evicted_direct = _load_direct_evicted()
+    except Exception:
+        evicted_direct = {}
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
@@ -3120,6 +3521,11 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 placed += 1
                 continue
             if not os.path.isdir(src) or os.path.islink(src):
+                continue
+            if _direct_recently_evicted(evicted_direct, src, ent.get("newest")):
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": 0.0,
+                                "reason": "冷目录已迁回物理盘，等待新写入再直放"})
                 continue
             if fast_mode:
                 continue  # 暂停迁入/显存不可用：不做新放置
@@ -3395,6 +3801,10 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     # 不再叠加 smap 中的 direct 体积，避免「配额涨→used 涨→demand 涨」正反馈。
     demand = used if pause_intake else max(used, used + pending)
     if not dry_run:
+        try:
+            _evict_cold_direct(smap, now, _refs, dry_run, actions, errors)
+        except Exception as e:
+            errors.append(("direct_cold_evict", repr(e)))
         try:
             cl = cleanup_direct_caches(smap, now)
             if cl.get("deleted"):

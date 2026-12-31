@@ -258,11 +258,51 @@ def hot_limits(root, layer=None):
     return MAX_HOT_FILES, max_mib
 
 
+def _hot_io_mounted():
+    d = os.path.join(RAM_HOME, "Partitions", "hot_io")
+    try:
+        return os.path.isdir(d) and os.path.ismount(d)
+    except OSError:
+        return False
+
+
 def state_path():
-    volatile = os.path.join(RAM_HOME, "WBVolatileLogs", "build_hotfiles.json")
-    if os.path.isdir(os.path.dirname(volatile)):
-        return os.environ.get("WB_BUILD_HOT_STATE", volatile)
-    return os.environ.get("WB_BUILD_HOT_STATE", os.path.join(RAM_HOME, "build_hotfiles.json"))
+    """状态文件优先放 hot_io RAM 卷（每 tick 可能重写，零 SSD 写入），不再占用 96MiB 易失卷。
+
+    旧版状态放在 WBVolatileLogs/build_hotfiles.json，会阻止易失卷自动卸载释放真实内存；
+    首次调用时一次性迁移到新路径（保留已学习记录），读不到时回退 logs/。
+    """
+    env = os.environ.get("WB_BUILD_HOT_STATE")
+    if env:
+        return env
+    log_dir = os.path.join(RAM_HOME, "logs")
+    hot = os.path.join(RAM_HOME, "Partitions", "hot_io")
+    if _hot_io_mounted():
+        new = os.path.join(hot, "build_hotfiles.json")
+        fallback = os.path.join(log_dir, "build_hotfiles.json")
+    else:
+        new = os.path.join(log_dir, "build_hotfiles.json")
+        fallback = ""
+    legacy = os.path.join(RAM_HOME, "WBVolatileLogs", "build_hotfiles.json")
+    if not os.path.isfile(new):
+        for src in (legacy, fallback):
+            if not src or not os.path.isfile(src):
+                continue
+            try:
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                tmp = new + ".wb_mig_tmp"
+                with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                    shutil.copyfileobj(fi, fo)
+                os.replace(tmp, new)
+                if src == legacy:
+                    try:
+                        os.unlink(src)
+                    except OSError:
+                        pass
+                break
+            except OSError:
+                pass
+    return new
 
 
 def vram_active(vroot=None):
@@ -374,32 +414,49 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
     roots = [home] + list(extra)
     out = []
     seen = set()
+    # 直接用 scandir 迭代（不再 os.walk + relpath + 每目录 islink 多次 lstat）：
+    # 4.9 万目录扫描从 ~0.7s 降到 ~0.25s，降低协调器 45s 周期 CPU 峰值。
     for root in roots:
         if not os.path.isdir(root):
             continue
-        for dp, dns, _fns in os.walk(root, followlinks=False):
-            rel = dp[len(root):].strip(os.sep)
-            depth = rel.count(os.sep) if rel else 0
+        stack = [(root, 0)]
+        while stack:
+            dp, depth = stack.pop()
             if depth >= max_depth or len(out) >= max_dirs:
-                dns[:] = []
                 continue
-            dns[:] = [d for d in dns if d not in SKIP_NAMES
-                      and not os.path.islink(os.path.join(dp, d))
-                      and (not d.startswith(".") or d in BUILD_DIR_NAMES)
-                      and not d.endswith(BASENAME_SUFFIX)
-                      and not d.endswith(".wb_direct_bak")
-                      and not d.endswith(".wb_tier_bak")]
-            base = os.path.basename(dp)
-            if base in BUILD_DIR_NAMES and dp not in seen:
-                seen.add(dp)
-                out.append(dp)
+            try:
+                with os.scandir(dp) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            subdirs = []
+            for e in entries:
+                n = e.name
+                if n in SKIP_NAMES or n.endswith(BASENAME_SUFFIX) \
+                        or n.endswith(".wb_direct_bak") or n.endswith(".wb_tier_bak"):
+                    continue
+                if n.startswith(".") and n not in BUILD_DIR_NAMES:
+                    continue
+                try:
+                    if e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                subdirs.append((e.path, depth + 1))
+            for cp, cd in subdirs:
+                if cd >= max_depth:
+                    continue
+                if os.path.basename(cp) in BUILD_DIR_NAMES and cp not in seen:
+                    seen.add(cp)
+                    out.append(cp)
+                stack.append((cp, cd))
     out = sorted(out)
     if ttl > 0:
         _DISCOVER_CACHE[ckey] = (now, list(out))
     return out
 
 
-def is_build_artifact(path, imp=None):
+def is_build_artifact(path, imp=None, check_link=True):
     """仅允许可重建编译产物；源码/配置/数据库/凭据/PERSIST/READONLY 一律拒绝。"""
     low = os.path.abspath(path).replace("\\", "/").lower()
     if any(part in low for part in PROTECTED_PARTS):
@@ -411,7 +468,7 @@ def is_build_artifact(path, imp=None):
     suffix_ok = low.endswith(ARTIFACT_SUFFIXES)
     if not (suffix_ok or any(part in low for part in ARTIFACT_PARTS)):
         return False
-    if os.path.islink(path):
+    if check_link and os.path.islink(path):
         return False
     # 不再逐个打开文件嗅探内容：构建目录内后缀白名单/构建路径特征已足够判定为可重建产物，
     # 源码/配置/数据库/凭据/备份文件已由上面的路径与后缀规则一票否决；
@@ -642,34 +699,46 @@ def iter_build_artifacts(roots, max_files=4000, imp=None, seen_out=None):
             break
         if not root or not os.path.isdir(root) or os.path.islink(root):
             continue
-        for dp, dns, fns in os.walk(root, followlinks=False):
-            if count >= max_files:
-                break
-            keep = []
-            for d in dns:
-                s = os.path.join(dp, d)
-                if _skip_dir_name(d) or os.path.islink(s):
-                    continue
-                keep.append(d)
-            dns[:] = keep
-            for fn in fns:
-                if count >= max_files:
-                    break
-                if fn.endswith(BASENAME_SUFFIX) or ".wb_" in fn:
-                    continue
-                p = os.path.join(dp, fn)
-                if os.path.islink(p):
-                    continue
-                if not is_build_artifact(p, imp=imp):
+        stack = [root]
+        while stack and count < max_files:
+            dp = stack.pop()
+            try:
+                with os.scandir(dp) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            subdirs = []
+            for e in entries:
+                fn = e.name
+                p = e.path
+                try:
+                    if e.is_symlink():
+                        continue
+                except OSError:
                     continue
                 try:
-                    st = os.stat(p)
+                    if e.is_dir(follow_symlinks=False):
+                        if not _skip_dir_name(fn):
+                            subdirs.append(p)
+                        continue
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if fn.endswith(BASENAME_SUFFIX) or ".wb_" in fn:
+                    continue
+                if not is_build_artifact(p, imp=imp, check_link=False):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
                 count += 1
                 if seen_out is not None:
                     seen_out.add(p)
                 yield p, st
+            if subdirs:
+                stack.extend(reversed(subdirs))
 
 
 def _refresh_embedded(rec, target, now):
@@ -706,6 +775,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     st_path = state_file or state_path()
     state = load_state(st_path)
     files = state["files"]
+    dirty = False
     imp = imp if imp is not None else _importance()
     active = hot_active(vroot, layer)
     actions = []
@@ -719,6 +789,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     for path, rec in list(files.items()):
         if not isinstance(rec, dict):
             files.pop(path, None)
+            dirty = True
             continue
         if not rec.get("vram"):
             continue  # 尚未嵌入：仅累计写入热度，不能清除记录
@@ -730,16 +801,19 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                 ok, why = restore_on_missing(path, rec)
                 (actions if ok else errors).append((path, "restore", why))
                 files.pop(path, None)
+                dirty = True
                 continue
             if lay in used:
                 used[lay] += float(rec.get("size") or 0) / 1048576.0
                 count[lay] += 1
             # 文件正在被编译写入：刷新活跃时间，活跃期间绝不回写
-            _refresh_embedded(rec, target, now)
+            if _refresh_embedded(rec, target, now):
+                dirty = True
             # 显存已具备本地锁/硬链接能力时，把旧版落在内存盘的副本迁往显存，释放真实内存
             if lay == "ram" and used["vram"] <= MAX_HOT_MIB and count["vram"] <= MAX_HOT_FILES:
                 ok_m, why_m = migrate_to_vram(path, rec, used["vram"], count["vram"], dry_run=dry_run)
                 if ok_m and not dry_run:
+                    dirty = True
                     used["ram"] = max(0.0, used["ram"] - float(rec.get("size") or 0) / 1048576.0)
                     count["ram"] = max(0, count["ram"] - 1)
                     used["vram"] += float(rec.get("size") or 0) / 1048576.0
@@ -754,6 +828,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             ok, why = flush(path, rec, dry_run=False)
             (actions if ok else errors).append((path, "flush", why))
             files.pop(path, None)
+            dirty = True
             if lay in used:
                 used[lay] = max(0.0, used[lay] - float(rec.get("size") or 0) / 1048576.0)
                 count[lay] = max(0, count[lay] - 1)
@@ -765,6 +840,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                 ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
                 (actions if ok else errors).append((path, "reembed", why))
                 if ok and not dry_run:
+                    dirty = True
                     try:
                         st = os.stat(path)
                         rec["size"], rec["mtime_ns"], rec["sig"] = st.st_size, st.st_mtime_ns, list(_sig(st))
@@ -777,6 +853,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                     continue
         # 无法重嵌入：以物理文件为准，结束追踪
         files.pop(path, None)
+        dirty = True
 
     # 2) 文件差异化：仅「变更过/刚写入」的热产物进易失层，未变更文件始终从物理盘读；
     #    小体积高频写→内存盘，其余（大体积/增量会话）→显存优先。
@@ -789,7 +866,9 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             rec0 = files.get(path)
             if isinstance(rec0, dict) and rec0.get("vram"):
                 continue
-            record_writes(state, path, now=now, st=st)
+            had = path in files
+            if record_writes(state, path, now=now, st=st) or not had:
+                dirty = True
             rec = files.get(path)
             if not is_hot(rec, now):
                 continue
@@ -810,6 +889,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
             (actions if ok else errors).append((path, "embed", why))
             if ok and not dry_run:
+                dirty = True
                 count[lay] += 1
                 used[lay] += size_mib
                 tick_files += 1
@@ -823,17 +903,19 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         rec = files.get(path)
         if not isinstance(rec, dict):
             files.pop(path, None)
+            dirty = True
             continue
         if rec.get("vram"):
             continue
         if path not in seen or float(rec.get("last_write") or 0) < stale_cut:
             files.pop(path, None)
+            dirty = True
 
     hot_count = count["ram"] + count["vram"]
     hot_used = used["ram"] + used["vram"]
-    if not dry_run:
+    if not dry_run and dirty:
         save_state(state, st_path)
-    return {"ts": now, "active": active, "layer": layer,
+    return {"ts": now, "active": active, "layer": layer, "state_dirty": bool(dirty),
             "layers": {"ram": {"files": count["ram"], "mib": round(used["ram"], 2)},
                        "vram": {"files": count["vram"], "mib": round(used["vram"], 2)}},
             "hot_files": hot_count, "hot_mib": round(hot_used, 2),

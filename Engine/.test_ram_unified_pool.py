@@ -189,7 +189,7 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertTrue(rep["watermark"]["pause_vram_intake"])
         self.assertEqual(rep["executed"], [])
         self.assertEqual(len(rep["shrink_plans"]), 1)
-        self.assertTrue(os.path.isfile(os.path.join(base, "WBVolatileLogs", "ram_unified_pool.json")))
+        self.assertTrue(os.path.isfile(os.path.join(base, "logs", "ram_unified_pool.json")))
 
     def test_u22_busy_volume_skipped(self):
         v = self._vol()
@@ -274,6 +274,54 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertEqual(U.shrink_candidates([vol2], {}, quiet_age_sec=300.0), [])
         vol3 = dict(vol, quiet_age_sec=10.0)
         self.assertEqual(U.shrink_candidates([vol3], {}, quiet_age_sec=300.0), [])
+
+    def test_u26_busy_volume_sets_last_busy_not_last_shrink(self):
+        """U26：卷被占用时只记 busy 退避，绝不刷新 last_shrink 冷却。"""
+        base = os.path.join(self.tmp, "state_busy")
+        os.makedirs(os.path.join(base, "日志"))
+        os.makedirs(os.path.join(base, "logs"))
+        os.makedirs(os.path.join(base, "WBVolatileLogs"))
+        json.dump({"learned": {"part:system": {"p90": 8, "peak": 24, "samples": 288}}},
+                  open(os.path.join(base, "日志", "ram_coordinator.json"), "w"))
+        json.dump({"used_mib": 600, "quota_mib": 1474},
+                  open(os.path.join(base, "vramfs_status.json"), "w"))
+        pm_mod = mock.Mock()
+        pm_mod.resize_volume.return_value = {"ok": True}
+        slice_mod = mock.Mock()
+        slice_mod.reconcile.return_value = {"ok": True, "actions": [], "last_action": {}}
+        def fake_load(name, fname):
+            if "tier" in fname:
+                return mock.Mock(swap_used_mib=lambda: 30.0, mem_avail_mib=lambda: 6000.0)
+            if "partitions" in fname:
+                return pm_mod
+            return slice_mod
+        with mock.patch.object(U, "state_dir", return_value=base), \
+             mock.patch.object(U, "_ram_volumes", return_value=[self._vol()]), \
+             mock.patch.object(U, "volume_open_files", return_value=3), \
+             mock.patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)), \
+             mock.patch.object(U, "_load_mod", side_effect=fake_load):
+            rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
+        self.assertEqual(rep["busy_volumes"].get("part:system"), 3)
+        self.assertNotIn("part:system", rep["last_shrink"])
+        self.assertEqual(rep["last_busy"].get("part:system"), 1000.0)
+        self.assertEqual(rep["executed"], [])
+        pm_mod.resize_volume.assert_not_called()
+        st = json.load(open(os.path.join(base, "ram_unified_pool.json")))
+        self.assertEqual(st["last_busy"].get("part:system"), 1000.0)
+        self.assertNotIn("part:system", st["last_shrink"])
+
+    def test_u27_adaptive_shrink_busy_cooldown_expires(self):
+        """U27：busy 退避期内不再是候选，退避到期后恢复候选。"""
+        vol = {"key": "part:hot_io", "short": "hot_io", "mount": "/tmp/hot_io",
+               "size_mib": 256.0, "used_mib": 6.0, "quiet_age_sec": 900.0, "eligible": True}
+        now = 100000.0
+        got = U.adaptive_shrink_candidates([vol], {}, now=now, last_busy={"part:hot_io": now - 100.0})
+        self.assertEqual(got, [])
+        got2 = U.adaptive_shrink_candidates(
+            [vol], {}, now=now, last_busy={"part:hot_io": now - U.ADAPT_BUSY_COOLDOWN_SEC - 1.0})
+        self.assertEqual(len(got2), 1, got2)
+        # 无 busy 记录时正常入选（对照）
+        self.assertEqual(len(U.adaptive_shrink_candidates([vol], {}, now=now)), 1)
 
 
 if __name__ == "__main__":

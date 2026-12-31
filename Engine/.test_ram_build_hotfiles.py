@@ -529,6 +529,68 @@ class BuildHotfilesV2Tests(unittest.TestCase):
         self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
         self.assertFalse(os.path.exists(old_real), "内存盘旧副本已释放")
 
+    def test_h18_state_path_migrates_legacy_to_hot_io(self):
+        """H18：状态文件从 WBVolatileLogs 一次性迁到 hot_io 卷并删旧文件（释放易失卷）。"""
+        os.environ.pop("WB_BUILD_HOT_STATE", None)
+        try:
+            hotdir = os.path.join(self.root, "Partitions", "hot_io")
+            os.makedirs(hotdir, exist_ok=True)
+            legacy_dir = os.path.join(self.root, "WBVolatileLogs")
+            os.makedirs(legacy_dir, exist_ok=True)
+            legacy = os.path.join(legacy_dir, "build_hotfiles.json")
+            payload = json.dumps({"files": {"/x/a.o": {"writes": 5, "last_write": 123.0}}})
+            with open(legacy, "w", encoding="utf-8") as f:
+                f.write(payload)
+            with mock.patch.object(self.m, "_hot_io_mounted", return_value=True):
+                p = self.m.state_path()
+                self.assertEqual(p, os.path.join(hotdir, "build_hotfiles.json"))
+                self.assertTrue(os.path.isfile(p))
+                self.assertEqual(open(p, encoding="utf-8").read(), payload)
+                self.assertFalse(os.path.exists(legacy), "迁移后旧易失卷文件必须删除")
+                # 已有新文件时不再重复迁移
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump({"files": {"new": {"writes": 1}}}, f)
+                self.assertEqual(self.m.state_path(), p)
+                self.assertEqual(json.load(open(p, encoding="utf-8"))["files"].keys(), {"new"})
+        finally:
+            os.environ["WB_BUILD_HOT_STATE"] = self.state
+
+    def test_h19_state_path_fallback_logs_when_hot_io_unmounted(self):
+        """H19：hot_io 未挂载时回退 logs/，同样清理 legay 文件避免占用易失卷。"""
+        os.environ.pop("WB_BUILD_HOT_STATE", None)
+        try:
+            logs = os.path.join(self.root, "logs")
+            legacy_dir = os.path.join(self.root, "WBVolatileLogs")
+            os.makedirs(legacy_dir, exist_ok=True)
+            legacy = os.path.join(legacy_dir, "build_hotfiles.json")
+            with open(legacy, "w", encoding="utf-8") as f:
+                json.dump({"files": {"old": {}}}, f)
+            with mock.patch.object(self.m, "_hot_io_mounted", return_value=False):
+                p = self.m.state_path()
+                self.assertEqual(p, os.path.join(logs, "build_hotfiles.json"))
+                self.assertTrue(os.path.isfile(p))
+                self.assertFalse(os.path.exists(legacy))
+        finally:
+            os.environ["WB_BUILD_HOT_STATE"] = self.state
+
+    def test_h20_tick_skips_state_save_when_clean(self):
+        """H20：无状态变化时 tick 不重写状态文件（避免每 8s 无效写）。"""
+        with mock.patch.object(self.m, "discover_build_dirs", return_value=[]), \
+             mock.patch.object(self.m, "save_state") as sv:
+            rep = self.m.tick(now=time.time(), home=self.home, vroot=self.vram,
+                              state_file=self.state)
+        self.assertFalse(rep["state_dirty"])
+        sv.assert_not_called()
+        # 存在损坏记录时需清理并落盘
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"files": {"bad": 5}}, f)
+        with mock.patch.object(self.m, "discover_build_dirs", return_value=[]), \
+             mock.patch.object(self.m, "save_state") as sv2:
+            rep2 = self.m.tick(now=time.time(), home=self.home, vroot=self.vram,
+                               state_file=self.state)
+        self.assertTrue(rep2["state_dirty"])
+        sv2.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

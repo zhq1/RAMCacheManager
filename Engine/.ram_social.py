@@ -122,6 +122,79 @@ def _load_avg_1():
 
 def _resize_load_ok():
     return _load_avg_1() < SOCIAL_RESIZE_MAX_LOAD
+
+
+_RESIZE_STATE_CACHE = {"ts": 0.0, "data": None}
+_MOUNT_GUARD_CACHE = {"mtime": None, "mod": None}
+
+
+def _resize_state_path():
+    """跨进程共享调容时间戳（缩容/扩容防抖，CLI 与守护进程同样生效）。"""
+    return os.path.join(os.path.dirname(STATE), "social_resize_state.json")
+
+
+def _resize_state_load():
+    now = time.time()
+    c = _RESIZE_STATE_CACHE
+    if c["data"] is not None and now - c["ts"] < 2.0:
+        return c["data"]
+    data = {"live_at": {}, "last_any": 0.0}
+    try:
+        with open(_resize_state_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            if isinstance(d.get("live_at"), dict):
+                data["live_at"] = {str(k): float(v or 0) for k, v in d["live_at"].items()}
+            data["last_any"] = float(d.get("last_any") or 0)
+    except (OSError, ValueError, TypeError):
+        pass
+    c["data"], c["ts"] = data, now
+    return data
+
+
+def _resize_state_save():
+    try:
+        p = _resize_state_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp.%d" % os.getpid()
+        data = {"live_at": {str(k): float(v) for k, v in _LIVE_RESIZE_AT.items()},
+                "last_any": float(_LAST_ANY_RESIZE[0] or 0)}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, p)
+        _RESIZE_STATE_CACHE["data"] = data
+        _RESIZE_STATE_CACHE["ts"] = time.time()
+    except OSError:
+        pass
+
+
+def _live_resize_at(key):
+    ts = float(_LIVE_RESIZE_AT.get(key, 0) or 0)
+    dis = float((_resize_state_load().get("live_at") or {}).get(key, 0) or 0)
+    return max(ts, dis)
+
+
+def _last_any_resize_at():
+    return max(float(_LAST_ANY_RESIZE[0] or 0),
+               float(_resize_state_load().get("last_any") or 0))
+
+
+def _mount_guard():
+    p = os.path.join(HERE, ".ram_mount_guard.py")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return None
+    if _MOUNT_GUARD_CACHE["mod"] is None or _MOUNT_GUARD_CACHE["mtime"] != mt:
+        sp = importlib.util.spec_from_file_location("wb_social_mg", p)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        _MOUNT_GUARD_CACHE.update({"mtime": mt, "mod": mod})
+    return _MOUNT_GUARD_CACHE["mod"]
+
+
+def _mount_guard_base():
+    return os.environ.get("WB_RAM_MOUNT_LOCK_DIR") or os.path.dirname(STATE)
 _FS_NOISE = frozenset((".TemporaryItems", ".Trashes", ".fseventsd", ".DS_Store"))
 
 # 复用 .ram_apps.py 中已验证的白名单/两级黑名单/父子去重/相对路径计算
@@ -2961,6 +3034,23 @@ def _media_backing_complete(r):
 
 
 def live_resize_root(r, want_mib):
+    """在线换卷入口：高负载/跨守护互斥门控 + 内部实现（失败完整回滚）。"""
+    if not _resize_load_ok():
+        return False, "load %.1f too high" % _load_avg_1()
+    mg = _mount_guard()
+    fd = None
+    if mg is not None:
+        fd = mg.try_acquire("social:%s" % r.get("key"), base_dir=_mount_guard_base())
+        if fd is None:
+            return False, "mount op busy (another resize/hdiutil in progress)"
+    try:
+        return _live_resize_root_impl(r, want_mib)
+    finally:
+        if mg is not None and fd is not None:
+            mg.release(fd)
+
+
+def _live_resize_root_impl(r, want_mib):
     """运行中在线右调：仅 0 活跃 fd/mmap 时建新卷→RAM→RAM 复制→切挂载点，失败完整回滚。
 
     挂载点与所有托管软链保持不变，应用无感知；任何一步异常均恢复旧设备，0 悬空。
@@ -2974,9 +3064,9 @@ def live_resize_root(r, want_mib):
         return True, "unchanged"
     if want < SIZE_MIN_MIB or want > int(r["mib"]):
         return False, "out of range"
-    if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < LIVE_RESIZE_COOLDOWN_SEC:
+    if time.time() - _live_resize_at(r["key"]) < LIVE_RESIZE_COOLDOWN_SEC:
         return False, "cooldown"
-    if time.time() - _LAST_ANY_RESIZE[0] < SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC:
+    if time.time() - _last_any_resize_at() < SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC:
         return False, "global cooldown"
     if want > cur:
         ok_gate, ginfo = _growth_gate(want - cur)
@@ -3023,6 +3113,7 @@ def live_resize_root(r, want_mib):
             _run(["/usr/bin/hdiutil", "detach", old_dev, "-force"], timeout=20)
         _LIVE_RESIZE_AT[r["key"]] = time.time()
         _LAST_ANY_RESIZE[0] = time.time()
+        _resize_state_save()
         log("LIVE_RESIZE %s %dMiB -> %dMiB (used %dMiB)" % (r["key"], cur, want, used))
         return True, "resized"
     except (OSError, RuntimeError) as e:
@@ -3077,7 +3168,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         if not _resize_load_ok():
             break  # 高负载时不做任何换卷式调容，避免系统卡顿
         # 刚做过在线调容的卷进入稳定期，禁止立刻 REBALANCE 缩回造成抖动
-        if time.time() - _LIVE_RESIZE_AT.get(r["key"], 0) < SOCIAL_RESIZE_SETTLE_SEC:
+        if time.time() - _live_resize_at(r["key"]) < SOCIAL_RESIZE_SETTLE_SEC:
             continue
         cur, used = mounted_stats(r["mount"])
         lq, la = learned_quota(r)
@@ -3144,7 +3235,9 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
                 if idle_sec < SOCIAL_RUNNING_SHRINK_IDLE_SEC:
                     item["error"] = "running shrink not idle (%.0fs)" % idle_sec
                     continue
-            if delta < min_delta:
+            # 增长防抖只约束扩容；缩容增量为负，不能套用 grow hysteresis（否则运行中缩容
+            # 永远被误判为 grow hysteresis 而无法执行，低利用卷长期空占真实内存）。
+            if delta > 0 and delta < min_delta:
                 item["error"] = "grow hysteresis"
                 continue
             try:
@@ -3152,7 +3245,7 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
                 free_ratio = (st.f_bavail * st.f_frsize) / max(1.0, st.f_blocks * st.f_frsize)
             except OSError:
                 free_ratio = 1.0
-            if free_ratio >= 0.25 and delta < max(16, int(cur * 0.5)):
+            if free_ratio >= 0.25 and abs(delta) < max(16, int(cur * 0.5)):
                 item["error"] = "headroom sufficient"
                 continue
         else:

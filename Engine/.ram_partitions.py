@@ -48,6 +48,28 @@ SHRINK_THRESHOLD_RATIO = 0.40
 SHRINK_HEADROOM_MIB = 1
 
 
+_MOUNT_GUARD_CACHE = {"mtime": None, "mod": None}
+
+
+def _mount_guard():
+    """跨守护挂载/换卷互斥锁（非阻塞）。"""
+    gp = os.path.join(HERE, ".ram_mount_guard.py")
+    try:
+        mt = os.path.getmtime(gp)
+    except OSError:
+        return None
+    if _MOUNT_GUARD_CACHE["mod"] is None or _MOUNT_GUARD_CACHE["mtime"] != mt:
+        sp = importlib.util.spec_from_file_location("wb_mount_guard", gp)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        _MOUNT_GUARD_CACHE.update({"mtime": mt, "mod": mod})
+    return _MOUNT_GUARD_CACHE["mod"]
+
+
+def _mount_guard_base():
+    return os.environ.get("WB_RAM_MOUNT_LOCK_DIR") or os.path.join(RAM_HOME, "日志")
+
+
 def adaptive_step_mib(need, cap=None):
     """按需求自适应档位步长：小缓存 1MiB 起，逐级放宽到 TIER_STEP_MIB 上限。"""
     cap = cap if cap is not None else TIER_STEP_MIB
@@ -735,8 +757,8 @@ def _restore_old_mount(old, idx):
     return False
 
 
-def resize_volume(key, new_size_mib, idx=None):
-    """独立卷在线换卷：严格复制→切换挂载点；任一步失败都优先恢复旧卷。"""
+def _resize_volume_impl(key, new_size_mib, idx=None):
+    """独立卷在线换卷实现：严格复制→切换挂载点；任一步失败都优先恢复旧卷。"""
     idx = idx if idx is not None else load_index()
     old = idx["volumes"].get(key)
     if not old or old.get("status") != "active" or not is_mounted(old["mount"]):
@@ -813,6 +835,21 @@ def resize_volume(key, new_size_mib, idx=None):
     sync_finder_root(idx)
     return {"ok": True, "volume": new, "old_size_mib": old["size_mib"]}
 
+
+
+def resize_volume(key, new_size_mib, idx=None):
+    """独立卷在线换卷（带跨守护互斥锁，防止并发 hdiutil/umount 造成系统卡顿）。"""
+    mg = _mount_guard()
+    fd = None
+    if mg is not None:
+        fd = mg.try_acquire("partition:%s" % key, base_dir=_mount_guard_base())
+        if fd is None:
+            return {"ok": False, "error": "mount op busy (another resize in progress)", "key": key}
+    try:
+        return _resize_volume_impl(key, new_size_mib, idx=idx)
+    finally:
+        if mg is not None and fd is not None:
+            mg.release(fd)
 
 def linked_partition(src, idx=None):
     """判断 src 是否为索引托管的独立卷软链，返回目标路径；否则返回空串。"""
@@ -1556,8 +1593,10 @@ def discover_identities(home=None):
     disk_cache = None
     if home == os.path.expanduser("~"):
         try:
-            vdir = os.path.join(RAM_HOME, "WBVolatileLogs")
-            if is_mounted(vdir):
+            vdir = os.path.join(RAM_HOME, "Partitions", "hot_io")
+            if not (os.path.isdir(vdir) and os.path.ismount(vdir)):
+                vdir = os.path.join(RAM_HOME, "logs")
+            if os.path.isdir(vdir):
                 disk_cache = os.path.join(vdir, "discover_identities_cache.json")
                 with open(disk_cache, encoding="utf-8") as f:
                     dc = json.load(f)

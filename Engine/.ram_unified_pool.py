@@ -40,6 +40,7 @@ ADAPT_LOW_QUIET_SEC = 45.0     # 低利用卷的短静默门限（仅用于无�
 ADAPT_TRIGGER_RATIO = 1.30     # 当前 >= 目标 * 该值触发收缩
 ADAPT_HARD_LOW_RATIO = 0.15    # 极低利用 + 历史低水位：无活跃句柄即可缩
 ADAPT_HARD_LOW_SIZE_MIB = 32.0 # 仅当卷容量 >= 该值才用极低利用快速收缩
+ADAPT_BUSY_COOLDOWN_SEC = float(os.environ.get("WB_RAM_POOL_BUSY_COOLDOWN", "300"))
 
 # 统一水位线
 VRAM_HIGH_RATIO = 0.85         # 显存高位：暂停批量迁入，防 NFS 慢 RPC 转圈
@@ -142,7 +143,7 @@ def volume_open_files(mount, timeout=6):
 
 def adaptive_shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
                                swap_used_mib=0.0, quiet_age_sec=ADAPT_LOW_QUIET_SEC,
-                               volume_busy=None):
+                               volume_busy=None, last_busy=None):
     """智能自适应收缩：历史低水位 + 实际占用 + 极低利用快速收缩。
 
     与旧 shrink_candidates 的区别：
@@ -173,6 +174,8 @@ def adaptive_shrink_candidates(vols, learned, borrows=None, now=None, last_shrin
         if "__resize" in key or key in active_borrow_keys or short in active_borrow_keys:
             continue
         if volume_busy is not None and volume_busy.get(key, volume_busy.get(short, False)):
+            continue
+        if last_busy and (now - float(last_busy.get(key) or 0)) < ADAPT_BUSY_COOLDOWN_SEC:
             continue
         if last_shrink.get(key) and now - float(last_shrink.get(key) or 0) < SHRINK_COOLDOWN_SEC:
             continue
@@ -471,6 +474,18 @@ def _ram_volumes():
     return out
 
 
+def _runtime_report_path(base=None):
+    """运行报告路径：优先 hot_io RAM 卷（避免写实盘/占用 96MiB 易失卷），否则 logs/。"""
+    base = base or state_dir()
+    hot = os.path.join(base, "Partitions", "hot_io")
+    try:
+        if os.path.isdir(hot) and os.path.ismount(hot):
+            return os.path.join(hot, "ram_unified_pool.json")
+    except OSError:
+        pass
+    return os.path.join(base, "logs", "ram_unified_pool.json")
+
+
 def run_once(apply=False, state_dir_override=None, now=None):
     """一轮统一池编排：读学习/热点/显存/swap → 决策 → 门控内执行缩容 → 落审计状态。"""
     now = time.time() if now is None else now
@@ -491,13 +506,15 @@ def run_once(apply=False, state_dir_override=None, now=None):
     learned = coord.get("learned") or {}
     borrows = coord.get("borrows") or {}
     last_shrink = state.get("last_shrink") or {}
+    last_busy = state.get("last_busy") or {}
     # 浏览器内核缓存卷/共享卷（Chrome 脚本管理）不参与统一池换卷缩容；
     # 其余卷按历史学习水位 + 实际占用 + 句柄门控自适应收缩
     cand_vols = [v for v in vols if v.get("short") not in ("browser", "shared", "volatile")
                  and not str(v.get("short") or "").startswith("s_browser_")]
     pre_plans = adaptive_shrink_candidates(
         cand_vols, learned, borrows=borrows, now=now,
-        last_shrink=last_shrink, swap_used_mib=swap_used)
+        last_shrink=last_shrink, swap_used_mib=swap_used,
+        last_busy=last_busy)
     # 换卷前必须确认无进程持有该卷文件句柄；否则 umount 会 Resource busy 并反复产生 staging 卷
     busy_volumes = {}
     plans = []
@@ -507,7 +524,8 @@ def run_once(apply=False, state_dir_override=None, now=None):
             plans.append(p)
         else:
             busy_volumes[p["key"]] = n
-            last_shrink[p["key"]] = now
+            # 忙卷只记录忙退避，不能刷新 last_shrink 冷却（否则一直忙会永久推迟收缩）
+            last_busy[p["key"]] = now
     wm = unified_watermark(vols, vram.get("used_mib", 0), vram.get("quota_mib", 0),
                            swap_used, mem_avail)
     hot = write_hotspots(io_stats, proc_io)
@@ -533,7 +551,14 @@ def run_once(apply=False, state_dir_override=None, now=None):
                 if srep.get("last_action"):
                     slice_state.update(srep["last_action"])
                 if slice_actions:
-                    last_shrink = srep.get("last_action") or last_shrink
+                    # 合并而非覆盖：slice 的冷却记录不能丢掉已有卷的 last_shrink（否则冷却门控被清空）
+                    _la = srep.get("last_action") or {}
+                    if isinstance(_la, dict):
+                        for _k, _v in _la.items():
+                            try:
+                                last_shrink[_k] = max(float(last_shrink.get(_k) or 0), float(_v))
+                            except (TypeError, ValueError):
+                                continue
         except Exception as e:
             executed.append({"ok": False, "error": "slice_pool: %r" % (e,)})
         # 自学习缩容落地：仅对通过全部门控（静默/无打开句柄/低 swap/冷却）的卷执行一次
@@ -565,23 +590,26 @@ def run_once(apply=False, state_dir_override=None, now=None):
                         rr = pm.resize_volume(key, tgt)
                     except Exception as e:
                         rr = {"ok": False, "error": repr(e)}
-                    last_shrink[p["key"]] = now
                     _ok = bool(rr.get("ok"))
+                    _err = "" if _ok else str(rr.get("error", ""))
+                    if _ok or "busy" not in _err:
+                        last_shrink[p["key"]] = now
+                    else:
+                        last_busy[p["key"]] = now
                     executed.append({"key": key, "action": "shrink", "from": cur,
-                                     "to": tgt, "ok": _ok,
-                                     "error": "" if _ok else str(rr.get("error", ""))})
+                                     "to": tgt, "ok": _ok, "error": _err})
                     break
             except Exception as e:
                 executed.append({"ok": False, "error": "shrink_apply: %r" % (e,)})
 
     out = {"ts": now, "watermark": wm, "shrink_plans": plans,
-           "busy_volumes": busy_volumes, "last_shrink": last_shrink,
+           "busy_volumes": busy_volumes, "last_shrink": last_shrink, "last_busy": last_busy,
            "executed": executed, "slice_actions": slice_actions,
            "hotspots": hot, "resolved_hotspots": resolved}
-    _write_json(os.path.join(base, "WBVolatileLogs", "ram_unified_pool.json"), out)
+    _write_json(_runtime_report_path(base), out)
     # 冷却/切片状态必须落盘：否则每轮都是空 state，冷却门控形同虚设、slice 会被反复创建。
     _write_json(state_path(), {"ts": now, "last_shrink": last_shrink,
-                               "slice_state": slice_state})
+                               "last_busy": last_busy, "slice_state": slice_state})
     return out
 
 
