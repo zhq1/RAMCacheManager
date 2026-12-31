@@ -185,6 +185,35 @@ class BuildHotfilesTests(unittest.TestCase):
             self.assertEqual(len([a for a in rep2["actions"] if a[1] == "embed"]), 1)
 
     # --- H10：通用发现 ---
+    def test_h17_large_cold_artifact_not_reembedded_after_restore(self):
+        """H17：大体积旧产物首次发现不得被当作刚写入的热文件；回写冷却后不得重复嵌入。"""
+        p = os.path.join(self.build, "big.rlib")
+        with open(p, "wb") as f:
+            f.truncate(5 * 1024 * 1024)
+        old = time.time() - 7200
+        os.utime(p, (old, old))
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, vroot=vroot, state_file=self.state)
+        self.assertFalse(os.path.islink(p), "冷的大体积旧产物不得首次发现即嵌入显存")
+        self.assertFalse(any(a[0] == p and a[1] == "embed" for a in rep["actions"]), rep["actions"])
+        # 模拟真实写入变为热文件 → 嵌入 → 空闲回写还原 → 冷却后不再重新嵌入
+        now = time.time()
+        with open(p, "wb") as f:
+            f.seek(5 * 1024 * 1024 - 1)
+            f.write(b"x")
+        st = self.m.load_state(self.state)
+        self.m.record_writes(st, p, now=now)
+        self.m.save_state(st, self.state)
+        rep2 = self.m.tick(home=self.home, now=now + 1, vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p), rep2["actions"])
+        rep3 = self.m.flush_all()
+        self.assertTrue(any(a[0] == p and a[1] == "flush" for a in rep3["actions"]), rep3)
+        self.assertFalse(os.path.islink(p))
+        os.utime(p, (old, old))
+        rep4 = self.m.tick(home=self.home, now=now + 200, vroot=vroot, state_file=self.state)
+        self.assertFalse(os.path.islink(p), "flush 后冷却的大文件不得被重新嵌入")
+        self.assertFalse(any(a[0] == p and a[1] == "embed" for a in rep4["actions"]), rep4["actions"])
+
     def test_h10_discover_unknown_project_names(self):
         """H10：未知项目名/多构建目录凭结构发现，不写死路径或软件名。"""
         other = os.path.join(self.home, "AnyOtherTool", "out", "obj", "build")

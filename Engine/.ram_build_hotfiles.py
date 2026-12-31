@@ -464,8 +464,15 @@ def record_writes(state, path, now=None, st=None, added_bytes=0):
     sig = list(_sig(st))
     rec = state["files"].get(path)
     if not isinstance(rec, dict):
+        # 首次发现：last_write 取文件真实 mtime，而非扫描时刻。否则任意大体积旧产物
+        # 首次被扫到都会落入「大文件刚写入」判定 → 嵌入显存 → 空闲 30min 回写 → 再嵌入，
+        # 形成冷文件周期性抖动占显存；真实刚刚写入（mtime 在 HOT_RECENT_SEC 内）仍会被判定为热。
+        try:
+            last_w = min(now, float(st.st_mtime))
+        except (TypeError, ValueError, OSError):
+            last_w = now
         state["files"][path] = {"baseline": path + BASENAME_SUFFIX, "vram": "",
-                                "writes": 1, "bytes": sig[0], "last_write": now,
+                                "writes": 1, "bytes": sig[0], "last_write": last_w,
                                 "size": sig[0], "mtime_ns": sig[1], "sig": sig}
         return False
     prev = rec.get("sig") or [rec.get("size", 0), rec.get("mtime_ns", 0)]
