@@ -1220,5 +1220,17 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
             obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 95.0}, now=6000.0)
 
 
+    def test_v34_daemon_boosts_server_nice_for_high_load(self):
+        """高负载下 NFS 服务线程防 CPU 饥饿：start_server 用 preexec_fn 对子进程 os.nice(-10)。"""
+        import re
+        with open(os.path.join(HERE, ".ram_vramfs_daemon.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("WB_RAM_VRAMFS_NICE", src)
+        m = re.search(r"def _boost_child\(.*?os\.nice\(", src, re.S)
+        self.assertIsNotNone(m, "应存在 _boost_child 子进程提优先级函数调用 os.nice")
+        self.assertIn("os.nice(", m.group(0))
+        self.assertIn("preexec_fn=_boost_child if nice_val else None", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

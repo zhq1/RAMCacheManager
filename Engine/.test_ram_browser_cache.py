@@ -341,5 +341,39 @@ class BrowserCacheTests(unittest.TestCase):
              mock.patch.object(B, "_create_volume", side_effect=fake_create):
             B.ensure_volume(0.0)
         self.assertEqual(calls[-1], ("browser", 128))
+    def test_b12_high_water_proactive_trim(self):
+        """高水位（>=88%）主动按最旧 LRU 清理到低水位；低水位不动。"""
+        d = os.path.join(self.vol, "a")
+        os.makedirs(d, exist_ok=True)
+        old = os.path.join(d, "old.bin")
+        new = os.path.join(d, "new.bin")
+        with open(old, "wb") as f:
+            f.truncate(4 * 1024 * 1024)
+        with open(new, "wb") as f:
+            f.truncate(4 * 1024 * 1024)
+        past = time.time() - 3600
+        os.utime(old, (past, past))
+        os.utime(new, (time.time(), time.time()))
+        self.assertTrue(B.volume_mounts(), "测试卷应被 volume_mounts 枚举")
+        B._HW_COOLDOWN.clear()
+        with mock.patch.object(B, "_vol_usage_mib", return_value=(100.0, 92.0, 8.0)), \
+             mock.patch.object(B, "_free_mib", return_value=8.0):
+            out = B.trim_high_water(now=10000.0)
+        self.assertTrue(out, "高水位应触发清理")
+        self.assertEqual(out[0]["mount"], self.vol)
+        self.assertFalse(os.path.exists(old), "最旧缓存应删除")
+        self.assertTrue(os.path.exists(new), "过新文件不得删")
+        self.assertIn(self.vol, B._HW_COOLDOWN, "free 未回升应触发冷却")
+        with mock.patch.object(B, "_vol_usage_mib", return_value=(100.0, 92.0, 8.0)), \
+             mock.patch.object(B, "_free_mib", return_value=8.0):
+            out2 = B.trim_high_water(now=10010.0)
+        self.assertEqual(out2, [], "冷却期内不得重复删除")
+        B._HW_COOLDOWN.clear()
+        with mock.patch.object(B, "_vol_usage_mib", return_value=(100.0, 50.0, 50.0)), \
+             mock.patch.object(B, "_free_mib", return_value=50.0):
+            out3 = B.trim_high_water(now=50000.0)
+        self.assertEqual(out3, [], "低水位不得清理")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

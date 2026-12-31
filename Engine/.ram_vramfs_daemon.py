@@ -431,8 +431,23 @@ class VramfsDaemon(object):
                    "--quota-file", self.quota_path, "--stats-file", self.stats_path]
         logf = open(self.log_path, "ab")
         try:
+            nice_val = int(os.environ.get("WB_RAM_VRAMFS_NICE", "-10"))
+        except ValueError:
+            nice_val = -10
+
+        def _boost_child(_v=nice_val):
+            # 服务子进程（ram-vramfs）提升调度优先级：root 守护可设负 nice，
+            # 系统高负载（构建/测试并发 load 30）时减少 NFS RPC 线程被 CPU 饥饿（slow rpc）。
+            try:
+                if _v:
+                    os.nice(_v)
+            except OSError:
+                pass
+
+        try:
             self.proc = subprocess.Popen(cmd, stdout=logf, stderr=logf,
-                                         stdin=subprocess.DEVNULL, start_new_session=True)
+                                         stdin=subprocess.DEVNULL, start_new_session=True,
+                                         preexec_fn=_boost_child if nice_val else None)
         except Exception as e:
             self.last_error = "启动显存服务失败: %r" % (e,)
             logf.close()
@@ -554,7 +569,10 @@ class VramfsDaemon(object):
                     except OSError:
                         continue
         if not cands:
-            self.log("显存卷高水位 %.0f/%.0f MiB 但无 gocache 候选可驱逐" % (used, quota))
+            _ll = getattr(self, "last_evict_log", 0.0)
+            if now - _ll >= 60.0:
+                self.last_evict_log = now
+                self.log("显存卷高水位 %.0f/%.0f MiB 但无 gocache 候选可驱逐" % (used, quota))
             return
         cands.sort(key=lambda x: x[0])
         need_b = need * 1048576.0
@@ -571,6 +589,7 @@ class VramfsDaemon(object):
             except OSError:
                 continue
         if removed:
+            self.last_evict_log = now
             self.log("显存卷高水位驱逐可重建缓存 %d 个 / %.1f MiB（used %.0f/%.0f -> 目标 %.0f）" % (
                 removed, freed / 1048576.0, used, quota, target_used))
 

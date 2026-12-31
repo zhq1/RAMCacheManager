@@ -63,6 +63,13 @@ MIN_FREE_MIB = float(os.environ.get("WB_BROWSER_MIN_FREE_MIB", "24"))
 TARGET_FREE_MIB = float(os.environ.get("WB_BROWSER_TARGET_FREE_MIB", "64"))
 RESERVE_PER_DIR_MIB = float(os.environ.get("WB_BROWSER_RESERVE_PER_DIR_MIB", "12"))
 TRIM_MIN_AGE_SEC = float(os.environ.get("WB_BROWSER_TRIM_MIN_AGE_SEC", "120"))
+# 高水位自维护：卷占用达到该比例即主动按 mtime 最旧清理，不等 _free_mib < MIN_FREE_MIB
+# （tick 无新候选时 early return，末尾的低余量 trim 不执行，卷会长期停在 90%+）。
+HIGH_WATER_RATIO = float(os.environ.get("WB_BROWSER_HIGH_WATER_RATIO", "0.88"))
+# 清理后可用空间未明显回升（缓存文件仍被浏览器打开，HFS 延迟释放）→ 冷却，避免每 tick 反复删。
+# 实测：删 400 个文件（22MiB 逻辑）后 df 可用空间零回升，故冷却取较长值（默认 1 小时）。
+HIGH_WATER_COOLDOWN_SEC = float(os.environ.get("WB_BROWSER_HIGH_WATER_COOLDOWN_SEC", "3600"))
+_HW_COOLDOWN = {}
 MIN_VOL_MIB = 128
 SKIP_HOME_DIRS = frozenset((
     ".Trash", ".cache", ".npm", ".gradle", ".cargo", ".rustup", ".nvm",
@@ -405,6 +412,49 @@ def trim_volume(mount, min_free_mib=None, target_free_mib=None, max_files=400, m
         if free + freed / 1048576.0 >= target:
             break
     return {"deleted": deleted, "freed_mib": round(freed / 1048576.0, 3)}
+
+
+def _vol_usage_mib(mnt):
+    """卷容量 (total_mib, used_mib, free_mib)；失败返回 None。"""
+    try:
+        st = os.statvfs(mnt)
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize / 1048576.0
+    if total <= 0:
+        return None
+    free = st.f_bavail * st.f_frsize / 1048576.0
+    return total, max(0.0, total - free), free
+
+
+def trim_high_water(max_files=400, now=None):
+    """高水位自维护：卷占用 >= HIGH_WATER_RATIO 时按 mtime 最旧清理到低水位。
+
+    返回被清理卷的记录列表（与 tick 的 summ["trim"] 同形），无动作返回 []。
+    删除后 free 未明显回升（文件被进程打开 → HFS 延迟释放）则冷却 HIGH_WATER_COOLDOWN_SEC，
+    避免每轮反复删 400 个直到把缓存卷删空。
+    """
+    now = time.time() if now is None else float(now)
+    out = []
+    for m in volume_mounts():
+        u = _vol_usage_mib(m)
+        if not u:
+            continue
+        total, used, free_before = u
+        if used / total < HIGH_WATER_RATIO:
+            continue
+        if now - float(_HW_COOLDOWN.get(m) or 0.0) < HIGH_WATER_COOLDOWN_SEC:
+            continue
+        floor_free = total * (1.0 - HIGH_WATER_RATIO)
+        target = max(TARGET_FREE_MIB, floor_free * 1.25)
+        t = trim_volume(m, min_free_mib=floor_free, target_free_mib=target,
+                        max_files=max_files)
+        if t.get("deleted"):
+            out.append({"mount": m, **t})
+            u2 = _vol_usage_mib(m)
+            if u2 and u2[2] < free_before + max(4.0, float(t["freed_mib"]) * 0.3):
+                _HW_COOLDOWN[m] = now
+    return out
 
 
 # ------------------------------------------------------------------ 发现
@@ -934,6 +984,12 @@ def tick(now=None, dry_run=False, max_items=40, max_move_mib=192.0, refresh=Fals
         _save_state(st)
         summ["healed"] = 1
     entries = st.setdefault("entries", {})
+    # 高水位自维护：不依赖 pending（无新候选时 early return 会跳过末尾的低余量 trim）
+    if not dry_run:
+        for r in trim_high_water():
+            summ["trim"].append(r)
+            _log("BROWSER_TRIM_HIGH %s deleted=%s freed=%.1fMiB" % (
+                r["mount"], r["deleted"], r["freed_mib"]))
     cands = discover_candidates(now=now, refresh=refresh)
     try:
         summ["stale_baks"] = _cleanup_stale_tier_baks(cands)

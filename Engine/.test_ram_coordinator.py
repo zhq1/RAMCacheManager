@@ -329,6 +329,15 @@ class CoordTests(unittest.TestCase):
         self.assertTrue(os.path.exists(src), "归还后应用可见路径不得悬空")
         self.assertEqual(os.path.realpath(src), os.path.realpath(real))
 
+    def test_c14_load_guard_skips_under_high_load(self):
+        """高负载保护：load1 >= 阈值跳过常规调度；阈值 <=0 关闭。"""
+        m = self.m
+        self.assertTrue(m.load_guard_skip(20, 16))
+        self.assertTrue(m.load_guard_skip(16, 16), "等于阈值应跳过")
+        self.assertFalse(m.load_guard_skip(5, 16))
+        self.assertFalse(m.load_guard_skip(100, 0), "阈值<=0 关闭")
+        self.assertFalse(m.load_guard_skip(None, 16), "非法输入不抛")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

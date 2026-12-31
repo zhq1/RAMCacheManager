@@ -31,6 +31,9 @@ SHARED_KEEP_MIB = float(os.environ.get("WB_RAM_COORD_SHARED_KEEP_MIB", "24"))
 IDLE_SEC = float(os.environ.get("WB_RAM_COORD_IDLE_SEC", "120"))
 COOLDOWN_SEC = float(os.environ.get("WB_RAM_COORD_COOLDOWN_SEC", "300"))
 MIN_MOVE_MIB = float(os.environ.get("WB_RAM_COORD_MIN_MOVE_MIB", "0.5"))
+# 高负载保护：系统 load1 达到阈值时跳过常规调度（迁移/扫描），减少与外部构建抢 CPU
+# （显存 NFS slow rpc 的主要放大因素是 CPU 饥饿）。<=0 关闭。
+LOAD_GUARD = float(os.environ.get("WB_RAM_COORD_LOAD_GUARD", "16"))
 SAMPLE_INTERVAL = float(os.environ.get("WB_RAM_COORD_SAMPLE_INTERVAL", "300"))
 PURGE_TRASH = os.environ.get("WB_RAM_COORD_TRASH", "1") != "0"
 LEARN_MAX_SAMPLES = int(os.environ.get("WB_RAM_COORD_LEARN_SAMPLES", "288"))
@@ -523,6 +526,17 @@ def run_once(now=None, do_purge=True):
             "learned": {k: x.get("mib") for k, x in sorted(st.get("learned", {}).items())}}
 
 
+def load_guard_skip(load1, threshold=None):
+    """高负载保护：load1 >= 阈值返回 True（跳过本轮常规调度）。阈值 <= 0 关闭。"""
+    t = LOAD_GUARD if threshold is None else float(threshold)
+    if t <= 0:
+        return False
+    try:
+        return float(load1) >= t
+    except (TypeError, ValueError):
+        return False
+
+
 def daemon(interval=60):
     """守护：每 15s 快速清回收站（删除即释放），每 interval 秒做一轮完整协同调度。"""
     running = [True]
@@ -539,6 +553,13 @@ def daemon(interval=60):
     vlog_interval = max(10.0, float(os.environ.get("WB_VRAM_LOGS_INTERVAL", "30")))
     while running[0]:
         now = time.time()
+        try:
+            _load1 = os.getloadavg()[0]
+        except OSError:
+            _load1 = 0.0
+        if load_guard_skip(_load1):
+            time.sleep(1)
+            continue
         if now - last_purge >= 15:
             try:
                 purge_trash_all()
