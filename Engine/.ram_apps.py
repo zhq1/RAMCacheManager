@@ -658,9 +658,17 @@ def _record_backing(to_disk=0, from_disk=0):
     if to_disk <= 0 and from_disk <= 0:
         return
     try:
-        spec = importlib.util.spec_from_file_location("wb_apps_io", os.path.join(os.path.dirname(__file__), ".ram_io.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        _io_p = os.path.join(os.path.dirname(__file__), ".ram_io.py")
+        _st = os.stat(_io_p)
+        _sig = (_st.st_mtime_ns, _st.st_size)
+        _ent = globals().get("_APPS_IO_MOD")
+        if _ent is None or _ent[0] != _sig:
+            spec = importlib.util.spec_from_file_location("wb_apps_io", _io_p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            globals()["_APPS_IO_MOD"] = (_sig, mod)
+        else:
+            mod = _ent[1]
         try:
             _caller = sys._getframe(1).f_code.co_name
         except Exception:

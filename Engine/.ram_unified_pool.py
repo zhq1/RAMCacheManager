@@ -58,12 +58,26 @@ CACHE_PARTS = ("caches", "cache", "httpcache", "gpuCache", "Code Cache")
 LOG_PARTS = ("logs", "log", "diagnostics")
 
 
+_MOD_CACHE = {}
+
+
 def _load_mod(name, filename):
+    """按源码 mtime/size 缓存动态模块：守护每分钟调用不得重复 exec 大模块（避免堆碎片与 CPU）。"""
     import importlib.util
     p = os.path.join(ENGINE, filename)
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    ent = _MOD_CACHE.get(name)
+    if sig is not None and ent and ent[0] == p and ent[1] == sig:
+        return ent[2]
     spec = importlib.util.spec_from_file_location(name, p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if sig is not None:
+        _MOD_CACHE[name] = (p, sig, mod)
     return mod
 
 
@@ -140,10 +154,23 @@ def is_slice_key(key):
     return len(parts) == 2 and parts[1].isdigit()
 
 
+_LSOF_MOD_CACHE = []
+
+
 def load_lsof_module():
-    spec = importlib.util.spec_from_file_location("wb_up_lsof", os.path.join(ENGINE, ".ram_lsof.py"))
+    p = os.path.join(ENGINE, ".ram_lsof.py")
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    if _LSOF_MOD_CACHE and sig is not None and _LSOF_MOD_CACHE[0] == sig:
+        return _LSOF_MOD_CACHE[1]
+    spec = importlib.util.spec_from_file_location("wb_up_lsof", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if sig is not None:
+        _LSOF_MOD_CACHE[:] = [sig, mod]
     return mod
 
 

@@ -80,11 +80,24 @@ _TIER_CACHE = {}
 _VRAM_POSIX = {"ts": 0.0, "ok": False, "mnt": ""}
 
 
+_MOD_CACHE = {}
+
+
 def _load_mod(name, filename):
     p = os.path.join(HERE, filename)
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    ent = _MOD_CACHE.get(name)
+    if sig is not None and ent and ent[0] == sig:
+        return ent[1]
     spec = importlib.util.spec_from_file_location(name, p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if sig is not None:
+        _MOD_CACHE[name] = (sig, mod)
     return mod
 
 

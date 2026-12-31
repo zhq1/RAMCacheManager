@@ -3081,9 +3081,16 @@ def _lsof_open_paths():
     """一次性 lsof 路径快照（共享 TTL 缓存，跨调用/多守护复用）；失败返回 None（调用方保守视为忙）。"""
     try:
         p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_lsof.py")
-        spec = importlib.util.spec_from_file_location("wb_tier_lsof", p)
-        lf = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(lf)
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+        ent = globals().get("_LSOF_MOD_CACHE")
+        if ent is not None and ent[0] == sig:
+            lf = ent[1]
+        else:
+            spec = importlib.util.spec_from_file_location("wb_tier_lsof", p)
+            lf = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(lf)
+            globals()["_LSOF_MOD_CACHE"] = (sig, lf)
         return lf.paths()
     except Exception:
         pass

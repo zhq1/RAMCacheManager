@@ -2958,13 +2958,21 @@ def restore_root(r):
     return left == 0
 
 
+_SHARED_LSOF_CACHE = []
+
+
 def _shared_lsof():
-    """加载共享 lsof 快照模块；失败返回 None（回退本模块原有 _run 调用，保持可测）。"""
+    """加载共享 lsof 快照模块（按 mtime 缓存）；失败返回 None（回退本模块原有 _run 调用，保持可测）。"""
     try:
         p = os.path.join(HERE, ".ram_lsof.py")
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+        if _SHARED_LSOF_CACHE and _SHARED_LSOF_CACHE[0] == sig:
+            return _SHARED_LSOF_CACHE[1]
         spec = importlib.util.spec_from_file_location("wb_social_lsof", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _SHARED_LSOF_CACHE[:] = [sig, mod]
         return mod
     except Exception:
         return None

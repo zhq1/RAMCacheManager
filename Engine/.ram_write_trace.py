@@ -233,11 +233,18 @@ def main():
                 pass
             time.sleep(max(1.0, a.interval))
             try:
-                P = importlib.util.spec_from_file_location("wb_proc_io", os.path.join(HERE, ".ram_proc_io.py"))
-                if P:
+                pp = os.path.join(HERE, ".ram_proc_io.py")
+                st = os.stat(pp)
+                sig = (st.st_mtime_ns, st.st_size)
+                ent = globals().get("_PROC_IO_MOD")
+                if ent is None or ent[0] != sig:
+                    P = importlib.util.spec_from_file_location("wb_proc_io", pp)
                     pm = importlib.util.module_from_spec(P)
                     P.loader.exec_module(pm)
-                    pm.tick()
+                    globals()["_PROC_IO_MOD"] = (sig, pm)
+                else:
+                    pm = ent[1]
+                pm.tick()
             except Exception:
                 pass
             try:

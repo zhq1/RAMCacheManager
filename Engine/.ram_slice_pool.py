@@ -56,22 +56,34 @@ def _mount_guard():
     return _MG_CACHE["mod"], base
 
 
-def _pm():
+_DYN_CACHE = {}
+
+
+def _dyn(filename, name):
     import importlib.util
-    p = os.path.join(ENGINE, ".ram_partitions.py")
-    spec = importlib.util.spec_from_file_location("wb_slice_pm", p)
+    p = os.path.join(ENGINE, filename)
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    ent = _DYN_CACHE.get(name)
+    if sig is not None and ent and ent[0] == sig:
+        return ent[1]
+    spec = importlib.util.spec_from_file_location(name, p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if sig is not None:
+        _DYN_CACHE[name] = (sig, mod)
     return mod
+
+
+def _pm():
+    return _dyn(".ram_partitions.py", "wb_slice_pm")
 
 
 def _up():
-    import importlib.util
-    p = os.path.join(ENGINE, ".ram_unified_pool.py")
-    spec = importlib.util.spec_from_file_location("wb_slice_up", p)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return _dyn(".ram_unified_pool.py", "wb_slice_up")
 
 
 def slice_size_for(want_mib):

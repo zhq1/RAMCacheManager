@@ -1156,13 +1156,22 @@ def plan_creation_placement(idx, own_key, sizes, reserve_mib=FREE_RESERVE_MIB,
     return plan
 
 
+_GROWTH_GATE_MOD = []
+
+
 def _growth_gate(delta_mib):
     """新增/扩容内存盘前过内存压力门控：活跃 swap 或可用内存偏低时拒绝，避免 RAM 盘挤占导致系统加 swap。"""
     p = os.path.join(HERE, ".ram_memguard.py")
     try:
-        spec = importlib.util.spec_from_file_location("wb_ram_partitions_memguard", p)
-        mg = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mg)
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+        if _GROWTH_GATE_MOD and _GROWTH_GATE_MOD[0] == sig:
+            mg = _GROWTH_GATE_MOD[1]
+        else:
+            spec = importlib.util.spec_from_file_location("wb_ram_partitions_memguard", p)
+            mg = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mg)
+            _GROWTH_GATE_MOD[:] = [sig, mg]
         ok, info = mg.allow_grow(float(delta_mib))
         return bool(ok), info
     except Exception as e:
@@ -1306,13 +1315,21 @@ def heal_missing_volumes(idx=None):
     return {"ok": not failed, "healed": healed, "failed": failed, "fixed_links": fixed}
 
 
+_LSOF_MOD_CACHE = []
+
+
 def _lsof_mod():
-    """加载共享 lsof 快照模块（失败返回 None，调用方回退/保守处理）。"""
+    """加载共享 lsof 快照模块（按 mtime 缓存；失败返回 None，调用方回退/保守处理）。"""
     try:
         p = os.path.join(HERE, ".ram_lsof.py")
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+        if _LSOF_MOD_CACHE and _LSOF_MOD_CACHE[0] == sig:
+            return _LSOF_MOD_CACHE[1]
         spec = importlib.util.spec_from_file_location("wb_part_lsof", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _LSOF_MOD_CACHE[:] = [sig, mod]
         return mod
     except Exception:
         return None
