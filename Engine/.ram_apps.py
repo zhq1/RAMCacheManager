@@ -2691,6 +2691,8 @@ def daemon():
                     _sp.loader.exec_module(_mt)
                     globals()["_MEMTRIM_MOD"] = _mt
                 _mt.maybe(now)
+                if _mt.should_recycle(72):
+                    os._exit(0)
             except Exception:
                 pass
             # 配置变更（如用户新勾选文件夹）后刷新 TARGETS：保证回写/清理/待生效消费覆盖新目标

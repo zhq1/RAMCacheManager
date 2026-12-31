@@ -562,6 +562,8 @@ def daemon(interval=60):
                 _sp.loader.exec_module(_mt)
                 globals()["_MEMTRIM_MOD"] = _mt
             _mt.maybe(now)
+            if _mt.should_recycle(104):
+                os._exit(0)
         except Exception:
             pass
         try:

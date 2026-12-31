@@ -3659,6 +3659,8 @@ def daemon():
                     _sp.loader.exec_module(_mt)
                     globals()["_MEMTRIM_MOD"] = _mt
                 _mt.maybe()
+                if _mt.should_recycle(56):
+                    os._exit(0)
             except Exception:
                 pass
             load_suspended()

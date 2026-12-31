@@ -39,6 +39,18 @@ class MemTrimTests(unittest.TestCase):
             self.m._FN = None
             self.assertEqual(self.m.maybe(now=2000.0, interval=0), 0)
 
+    def test_m04_recycle_respects_min_uptime_and_threshold(self):
+        m = self.m
+        with mock.patch.object(m, "rss_mib", return_value=90.0):
+            # 运行不足 MIN_UPTIME 不回收（防刚启动就退出循环）
+            m.START = 1000.0
+            self.assertFalse(m.should_recycle(80, now=1000.0 + m.MIN_UPTIME - 1))
+            self.assertTrue(m.should_recycle(80, now=1000.0 + m.MIN_UPTIME + 1))
+            self.assertFalse(m.should_recycle(95, now=1000.0 + m.MIN_UPTIME + 1))
+            self.assertFalse(m.should_recycle(0, now=10 ** 9))
+        with mock.patch.object(m, "rss_mib", return_value=0.0):
+            self.assertFalse(m.should_recycle(80, now=10 ** 9))
+
     def test_m03_daemons_wire_memtrim_in_loops(self):
         """M03：所有常驻 Python 守护主循环都接入内存回收（防回归漏接）。"""
         for fn in (".ram_coordinator.py", ".ram_apps.py", ".ram_social.py",
@@ -48,6 +60,8 @@ class MemTrimTests(unittest.TestCase):
                 src = f.read()
             self.assertIn("_MEMTRIM_MOD", src, fn)
             self.assertIn(".ram_memtrim.py", src, fn)
+            if fn != ".ram_vramfs_daemon.py":
+                self.assertIn("should_recycle(", src, fn)
 
 
 if __name__ == "__main__":

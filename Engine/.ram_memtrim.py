@@ -14,9 +14,14 @@ import os
 import time
 
 INTERVAL = float(os.environ.get("WB_RAM_MEMTRIM_INTERVAL", "60"))
+# 自回收兜底：Python 3.9 pymalloc 区域在长时间小对象分配后只增不减（allocated ~8MiB 却常驻 90MiB+），
+# 监督守护（DaemonSupervisor 会自动重启失败/退出的子守护）在常驻内存超过阈值且运行足够久时主动退出重启。
+MIN_UPTIME = float(os.environ.get("WB_RAM_MEMTRIM_MIN_UPTIME", "900"))
+START = time.time()
 _LAST = [0.0]
 _FN = None
 _PROBED = [False]
+_LIBPROC = []
 
 
 def _relief_fn():
@@ -51,6 +56,41 @@ def maybe(now=None, interval=None, collect=True):
         return int(fn(None, 0))
     except Exception:
         return 0
+
+
+def rss_mib(pid=None):
+    """当前进程常驻物理内存（MiB）；查询失败返回 0（不触发回收）。"""
+    try:
+        import ctypes
+        import struct
+        lib = _LIBPROC[0] if _LIBPROC else None
+        if lib is None:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                         ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            _LIBPROC.append(lib)
+        buf = (ctypes.c_ubyte * 128)()
+        r = lib.proc_pidinfo(int(pid or os.getpid()), 4, 0, buf, ctypes.sizeof(buf))
+        if r <= 0:
+            return 0.0
+        return struct.unpack_from("<Q", bytes(buf), 8)[0] / 1048576.0
+    except Exception:
+        return 0.0
+
+
+def should_recycle(limit_mib, now=None):
+    """常驻内存超过 limit_mib 且已运行 MIN_UPTIME 秒 → 建议守护在安全点退出由监督器重启。"""
+    try:
+        limit = float(limit_mib or 0)
+    except (TypeError, ValueError):
+        return False
+    if limit <= 0:
+        return False
+    now = time.time() if now is None else float(now)
+    if now - START < MIN_UPTIME:
+        return False
+    return rss_mib() >= limit
 
 
 def reset():

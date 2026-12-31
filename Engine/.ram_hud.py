@@ -703,6 +703,8 @@ def daemon(interval=2.0, idle_exit=60.0, http_port=HTTP_PORT):
                     _sp.loader.exec_module(_mt)
                     globals()["_MEMTRIM_MOD"] = _mt
                 _mt.maybe()
+                if _mt.should_recycle(92):
+                    os._exit(0)
             except Exception:
                 pass
             try:
