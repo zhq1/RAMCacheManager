@@ -201,7 +201,9 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertEqual(out, [])
 
     def test_u23_open_files_check_and_failure_cooldown(self):
-        with mock.patch("subprocess.run") as r:
+        # 强制走直接 lsof 回退路径，避免宿主 hot_io 共享快照缓存导致测试不稳定（共享快照路径见 test_ram_lsof）
+        with mock.patch.object(U, "load_lsof_module", side_effect=RuntimeError("no-shared")), \
+             mock.patch("subprocess.run") as r:
             r.return_value = mock.Mock(stdout="COMMAND PID\nCoreSpotl 1\n")
             self.assertEqual(U.volume_open_files(self.tmp), 1)
             r.return_value = mock.Mock(stdout="COMMAND PID\n")
