@@ -262,6 +262,12 @@ class DailyStatsTests(unittest.TestCase):
             r2 = io.kernel_sample(now=now_t + 16, raw=raw2)
             self.assertGreater(r2.get("today_write_mib") or 0, 1.5)
             self.assertLess(r2.get("today_write_mib") or 0, 2.5)
+
+            # S14 关联：ioreg 空输出（失败）不得清空设备基线 → 下一轮全额重计
+            io.kernel_sample(now=now_t + 32, raw="")  # 空输出：应沿用基线
+            r3 = io.kernel_sample(now=now_t + 48, raw=raw2)
+            self.assertLess(r3.get("today_write_mib") or 0, 3.0,
+                            "ioreg 空输出后下一轮不得把全部设备按累计值全额重计")
         finally:
             if old_fb is None:
                 os.environ.pop("WB_RAM_DAILY_WAL", None)

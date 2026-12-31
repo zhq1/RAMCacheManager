@@ -352,6 +352,12 @@ def kernel_sample(now=None, raw=None, force_persist=False):
         day = time.strftime("%F", time.localtime(now))
         state = _state()
         ks = state.get("kernel") if isinstance(state.get("kernel"), dict) else None
+        # ioreg 偶发失败/空输出：本轮解析出空设备表。若照常写回空表，下一轮会把
+        # 全部内存盘设备当作"新设备"按累计值全额重计一次（单次虚高 ~9GiB，2027-01-01
+        # 生产实测 02:46:31 跳变 +9253MiB 即此根因）。防御：沿用上一轮设备基线，
+        # 本轮差分自然为 0；ioreg 恢复后从基线继续差分，不丢不重。
+        if not devices and isinstance((ks or {}).get("devices"), dict) and (ks or {}).get("devices"):
+            devices = dict(ks.get("devices"))
         # 重启/并发恢复：内存盘 runtime（最新 2s 摘要）比节流落盘的 STATE 更新时，先接续 runtime，
         # 避免守护重启后把上次落盘以来的增量重复计入
         try:
