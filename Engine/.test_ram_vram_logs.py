@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("wb_vram_logs", os.path.join(HERE, ".ram_vram_logs.py"))
@@ -128,6 +129,76 @@ class VramLogsTests(unittest.TestCase):
             self.assertEqual(os.path.realpath(t["ram"]), os.path.realpath(os.readlink(self.logs)))
         finally:
             pass
+
+
+    def test_l06_self_logs_symlink_to_vram_and_rotation_relinks(self):
+        """管理器自身 .log 迁显存：写入经软链直落显存，轮转替换软链后自动重链，状态 json 不动。"""
+        d = os.path.join(self.ram_home, "日志")
+        applog = os.path.join(d, "ram_apps.log")
+        with open(applog, "w", encoding="utf-8") as f:
+            f.write("old-line\n" * 100)
+        statejson = os.path.join(d, "ram_social.state")
+        with open(statejson, "w", encoding="utf-8") as f:
+            f.write("{}")
+        daily = os.path.join(d, "daily_stats.jsonl")
+        with open(daily, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        rep = VL.tick(now=1000.0)
+        sl = rep.get("self_logs") or {}
+        self.assertEqual(len(sl.get("linked") or []), 1, rep)
+        self.assertTrue(os.path.islink(applog))
+        dest = os.readlink(applog)
+        real_root = os.path.realpath(os.path.join(self.vram, "_logs"))
+        self.assertEqual(os.path.abspath(dest),
+                         os.path.join(real_root, "ramcache_manager", "ram_apps.log"))
+        with open(dest, encoding="utf-8") as f:
+            self.assertIn("old-line", f.read())
+        self.assertFalse(os.path.islink(statejson), "状态 json 不得软链到显存")
+        self.assertFalse(os.path.islink(daily), "daily_stats.jsonl 仍在实盘")
+        with open(applog, "a", encoding="utf-8") as f:
+            f.write("new-line\n")
+        with open(dest, encoding="utf-8") as f:
+            self.assertIn("new-line", f.read())
+        rep2 = VL.tick(now=1010.0)
+        self.assertEqual((rep2.get("self_logs") or {}).get("already"), 1, rep2.get("self_logs"))
+        # 模拟日志轮转 os.replace(tmp, LOG)：软链被替换成新的本地文件
+        tmp = applog + ".wb_rotate_tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("rotated-line\n")
+        os.replace(tmp, applog)
+        self.assertFalse(os.path.islink(applog))
+        rep3 = VL.tick(now=1020.0)
+        self.assertTrue(os.path.islink(applog), rep3)
+        with open(os.path.realpath(applog), encoding="utf-8") as f:
+            self.assertIn("rotated-line", f.read())
+
+    def test_l07_social_appdata_log_migrates_to_vram(self):
+        """社交应用内存卷 <mount>/appdata/log 迁显存日志：目录软链 + 旧目录延迟清理。"""
+        mount = os.path.join(self.tmp, "wx_mount")
+        src = os.path.join(mount, "appdata", "log")
+        os.makedirs(os.path.join(src, "radium"), exist_ok=True)
+        with open(os.path.join(src, "mm_1.xlog"), "w", encoding="utf-8") as f:
+            f.write("L" * 4096)
+        with open(os.path.join(src, "radium", "r.log"), "w", encoding="utf-8") as f:
+            f.write("R" * 512)
+        roots = [{"key": "wechat-test", "mount": mount, "src": src}]
+        with mock.patch.object(VL, "_social_log_roots", lambda: roots):
+            ts = VL.discover_log_targets()
+            keys = [t["key"] for t in ts]
+            self.assertIn("social_wechat-test_appdata_log", keys)
+            rep = VL.tick(now=1000.0)
+        self.assertTrue(os.path.islink(src), rep)
+        dest = os.readlink(src)
+        self.assertTrue(dest.endswith("social_wechat-test_appdata_log"), dest)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "mm_1.xlog")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "radium", "r.log")))
+        bak = src + ".wb_vlog_bak"
+        self.assertTrue(os.path.isdir(bak))
+        with mock.patch.object(VL, "_social_log_roots", lambda: roots):
+            rep2 = VL.tick(now=1100.0)
+        self.assertFalse(os.path.exists(bak), rep2)
+        cleaned = [c.get("path") for c in (rep2.get("cleanup") or [])]
+        self.assertIn(bak, cleaned, rep2)
 
 
 if __name__ == "__main__":

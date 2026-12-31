@@ -229,6 +229,60 @@ def _tree_stats(path):
     return n, size
 
 
+SELF_LOG_NAMES = ("ram_apps.log", "ram_social.log", "ram_learn.log", "ram_selfheal.log")
+
+_SOCIAL_MOD_CACHE = {"mtime": None, "mod": None, "roots": None, "ts": 0.0}
+
+
+def _load_social_mod():
+    """按 mtime 缓存加载 .ram_social，用于发现社交应用挂载卷里的日志目录。"""
+    path = os.path.join(HERE, ".ram_social.py")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return None
+    if _SOCIAL_MOD_CACHE["mod"] is not None and _SOCIAL_MOD_CACHE["mtime"] == mt:
+        return _SOCIAL_MOD_CACHE["mod"]
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wb_vlog_social", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _SOCIAL_MOD_CACHE.update({"mtime": mt, "mod": mod, "roots": None, "ts": 0.0})
+    return mod
+
+
+def _social_log_roots():
+    """社交应用（微信/QQ 等）挂载内存卷里的日志目录：<mount>/appdata/log。
+
+    不写死账户/软件名：复用 .ram_social 的 root 发现结果（mount 为各账户内存卷）。
+    返回 [{key, mount, src}]，仅含存在 appdata/log 的 root。
+    """
+    now = time.time()
+    if _test_mode():
+        _SOCIAL_MOD_CACHE["roots"] = None
+    if _SOCIAL_MOD_CACHE["roots"] is not None and now - _SOCIAL_MOD_CACHE["ts"] < 60:
+        return _SOCIAL_MOD_CACHE["roots"]
+    out = []
+    try:
+        mod = _load_social_mod()
+        for r in (mod.roots() if mod else []) or []:
+            mnt = str(r.get("mount") or "")
+            key = str(r.get("key") or "")
+            if not mnt or not key:
+                continue
+            src = os.path.join(mnt, "appdata", "log")
+            if os.path.isdir(src) or os.path.islink(src):
+                out.append({"key": key, "mount": mnt, "src": src})
+    except Exception:
+        out = []
+    _SOCIAL_MOD_CACHE.update({"roots": out, "ts": now})
+    return out
+
+
+def _safe_key(s):
+    return "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(s))
+
+
 def _today_write_bytes(key):
     p = os.path.join(_ram_home(), "日志", "ram_io_stats.json")
     d = _read_json(p, None)
@@ -280,7 +334,85 @@ def discover_log_targets(now=None):
             continue
         out.append({"key": key, "src": src, "fid": fid, "writes": writes,
                     "on_volatile": on_volatile})
+    # 社交应用内存卷里的日志目录（appdata/log）：始终纳入显存日志，迁移后内存卷可自动缩容
+    for sr in _social_log_roots():
+        out.append({"key": "social_%s_appdata_log" % _safe_key(sr["key"]),
+                    "src": sr["src"], "fid": "", "writes": 0, "on_volatile": True,
+                    "kind": "social_log"})
     return out
+
+
+def sync_self_logs(now=None, dry_run=False):
+    """管理器自身 append-only 日志（.log）热切显存：写入经软链直落显存。
+
+    只处理 $RAM_HOME/日志 下的 .log 文件；同目录的状态 json、锁文件、daily_stats.jsonl
+    保持在实盘（每日轮转 + Swift 共用 WAL 锁，不适合软链到易失卷）。
+    日志自身轮转（os.replace(tmp, LOG)）会把软链替换为新本地文件，下一轮 tick 自动
+    重新复制到显存并恢复软链；显存易失后目标缺失会自动重建空文件，不阻塞写入。
+    """
+    summ = {"linked": [], "already": 0, "skipped": [], "errors": []}
+    if not _vram_writable():
+        summ["skipped"].append({"reason": "vram_unmounted"})
+        return summ
+    local_dir = os.path.join(_ram_home(), "日志")
+    dest_dir = os.path.join(os.path.realpath(_vram_logs_root()), "ramcache_manager")
+    for name in SELF_LOG_NAMES:
+        src = os.path.join(local_dir, name)
+        dest = os.path.join(dest_dir, name)
+        try:
+            dest_real = os.path.abspath(dest)
+        except OSError:
+            dest_real = dest
+        if os.path.islink(src):
+            try:
+                rp = os.path.abspath(os.path.realpath(src))
+            except OSError:
+                rp = ""
+            if rp == dest_real:
+                if not os.path.exists(dest):
+                    try:
+                        os.makedirs(dest_dir, exist_ok=True)
+                        with open(dest, "a"):
+                            pass
+                    except OSError as e:
+                        summ["errors"].append({"path": src, "error": repr(e)})
+                        continue
+                summ["already"] += 1
+                continue
+            if not os.path.exists(src):
+                # 悬空/指向其它位置的软链：移除，让写入端重建本地文件后下轮再迁
+                try:
+                    os.unlink(src)
+                except OSError:
+                    pass
+                continue
+        if not os.path.isfile(src):
+            continue
+        if dry_run:
+            summ["skipped"].append({"src": src, "reason": "dry_run", "dest": dest})
+            continue
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            tmp = dest + ".wb_selflog_tmp"
+            with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                shutil.copyfileobj(fi, fo, length=1024 * 1024)
+                fo.flush()
+            os.replace(tmp, dest)
+            link_tmp = src + ".wb_selflog_link"
+            if os.path.lexists(link_tmp):
+                os.unlink(link_tmp)
+            os.symlink(dest, link_tmp)
+            os.replace(link_tmp, src)
+        except OSError as e:
+            summ["errors"].append({"src": src, "error": repr(e)})
+            continue
+        try:
+            mib = round(os.path.getsize(dest) / 1048576.0, 2)
+        except OSError:
+            mib = 0.0
+        summ["linked"].append({"src": src, "dest": dest, "mib": mib})
+        _log("SELFLOG_LINK %s -> %s (%.2fMiB)" % (src, dest, mib))
+    return summ
 
 
 def _copy_tree(src, dest):
@@ -420,6 +552,10 @@ def tick(now=None, dry_run=False, refresh=True):
         summ["skipped"].append({"reason": "vram_unmounted"})
         return summ
     root = os.path.realpath(_vram_logs_root())
+    try:
+        summ["self_logs"] = sync_self_logs(now=now, dry_run=dry_run)
+    except Exception as e:
+        summ["errors"].append({"action": "self_logs", "error": repr(e)})
     targets = discover_log_targets(now=now)
     for t in targets:
         src, key = t["src"], t["key"]
