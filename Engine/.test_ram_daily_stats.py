@@ -165,6 +165,110 @@ class DailyStatsTests(unittest.TestCase):
         finally:
             self.m.os.fsync = real_fsync
 
+    def test_s11_snapshot_cache_not_leaking_prev_day(self):
+        """S11：同一 WAL 文件跨 0 点（day 参数变化）时，snapshot 不得携带前一日计数。
+
+        生产场景：23:59 snapshot(昨天) 填充缓存；00:00 后 snapshot(今天) 读同一
+        文件（尚未轮转）。缓存若不带 day 会残留昨天 ram_kernel 计数，
+        导致 kernel_sample 跨日归零被 merge_max 顶回（今日累计带昨天旧账）。
+        """
+        real_day_stamp = self.m.day_stamp
+        yday = "2026-12-31"
+        tday = "2027-01-01"
+        try:
+            self.m.day_stamp = lambda ts=None: yday  # 冻结在"昨天"：record/snapshot 都落到当前 WAL 文件
+            self.m.record("ram_kernel", {"today_r": 100, "today_w": 900}, day=yday, ts=1700000000)
+            snap_y = self.m.snapshot(yday)
+            self.assertEqual(snap_y["ram_kernel"]["today_w"], 900)
+            self.m.day_stamp = lambda ts=None: tday  # 跨过 0 点，WAL 文件尚未轮转
+            snap_t = self.m.snapshot(tday)
+            self.assertNotIn("ram_kernel", snap_t,
+                             "跨日后同一文件的 snapshot 不得返回前一日来源计数")
+        finally:
+            self.m.day_stamp = real_day_stamp
+
+    def test_s12_merge_max_rejects_other_day_records(self):
+        """S12：merge_max 仅采纳 day 与目标日一致的记录（防御层）。"""
+        real_day_stamp = self.m.day_stamp
+        try:
+            self.m.day_stamp = lambda ts=None: "2026-12-31"
+            self.m.record("ram_kernel", {"today_r": 100, "today_w": 900}, day="2026-12-31", ts=1700000000)
+        finally:
+            self.m.day_stamp = real_day_stamp
+        merged = self.m.merge_max("ram_kernel", {"today_r": 0, "today_w": 0},
+                                  ("today_r", "today_w"), day="2027-01-01")
+        self.assertEqual(merged["today_r"], 0)
+        self.assertEqual(merged["today_w"], 0)
+
+    def test_s13_kernel_sample_resets_at_midnight(self):
+        """S13：跨 0 点首个采样必须从 0 开始累计，不把昨日旧账顶回今日。
+
+        完整复现生产：STATE/runtime/WAL 均为"昨天"数据（同文件缓存已预热），
+        新一天首次 kernel_sample（设备计数无新增）→ 今日必须为 0；
+        设备新增写入后按增量累计。
+        """
+        import os as _os  # noqa: F401（保持与其它用例一致的局部导入风格）
+        base = tempfile.mkdtemp(prefix="wb-wal-s13-")
+        old_fb = os.environ.get("WB_RAM_DAILY_WAL")
+        try:
+            logs = os.path.join(base, "logs")
+            rt_dir = os.path.join(base, "runtime")
+            os.makedirs(logs)
+            os.makedirs(rt_dir)
+            spec = importlib.util.spec_from_file_location("wb_io_s13", os.path.join(HERE, ".ram_io.py"))
+            io = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(io)
+            io.STATE = os.path.join(logs, "ram_io_stats.json")
+            io.KERNEL_RUNTIME = os.path.join(rt_dir, "ram_io_kernel.json")
+            os.environ["WB_RAM_IO_RUNTIME_FALLBACK_DIR"] = rt_dir
+            os.environ["WB_RAM_DAILY_WAL"] = os.path.join(logs, "daily_stats.jsonl")
+
+            now_y = time.time() - 86400
+            now_t = time.time()
+            day_y = time.strftime("%F", time.localtime(now_y))
+            day_t = time.strftime("%F", time.localtime(now_t))
+            self.assertNotEqual(day_y, day_t, "测试需要跨日时间差")
+
+            with open(io.STATE, "w", encoding="utf-8") as f:
+                json.dump({"kernel": {"day": day_y, "today_r": 50 << 20, "today_w": 100 << 20,
+                                      "devices": {"0xA": [50 << 20, 100 << 20]}, "ts": now_y}}, f)
+            with open(io.KERNEL_RUNTIME, "w", encoding="utf-8") as f:
+                json.dump({"day": day_y, "today_read_mib": 50.0, "today_write_mib": 100.0,
+                           "read_rate_mibps": 0, "write_rate_mibps": 0,
+                           "devices": {"0xA": [50 << 20, 100 << 20]},
+                           "ts": now_y, "source": "ioreg-kernel"}, f)
+            # 冻结 day_stamp=昨天，把昨天记录写进当前 WAL 文件并预热缓存（复现生产同文件跨日）
+            wal_mod = io._wal()
+            real_day_stamp = wal_mod.day_stamp
+            wal_mod.day_stamp = lambda ts=None: day_y
+            wal_mod.record("ram_kernel", {"today_r": 50 << 20, "today_w": 100 << 20},
+                           day=day_y, ts=now_y)
+            wal_mod.snapshot(day_y)
+            wal_mod.day_stamp = real_day_stamp
+
+            raw = ('+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1>\n'
+                   '  {\n    "Stats": {\n'
+                   '      "Bytes (Read)"=52428800,\n'
+                   '      "Bytes (Write)"=104857600\n    }\n  }\n'
+                   '    +-o Apple 读/写 Media  <class IOMedia, id 0xA>\n'
+                   '      {\n        "Bytes (Read)"=52428800,\n'
+                   '        "Bytes (Write)"=104857600\n      }\n')
+            r = io.kernel_sample(now=now_t, raw=raw)
+            self.assertEqual(r.get("today_write_mib"), 0.0,
+                             "跨 0 点首个采样不得携带昨日旧账")
+            self.assertEqual(r.get("today_read_mib"), 0.0)
+            # 设备新增 2MiB 写入 → 今日按增量累计（替换块内全部计数，含 Stats 段）
+            raw2 = raw.replace("104857600", "106954752")
+            r2 = io.kernel_sample(now=now_t + 16, raw=raw2)
+            self.assertGreater(r2.get("today_write_mib") or 0, 1.5)
+            self.assertLess(r2.get("today_write_mib") or 0, 2.5)
+        finally:
+            if old_fb is None:
+                os.environ.pop("WB_RAM_DAILY_WAL", None)
+            else:
+                os.environ["WB_RAM_DAILY_WAL"] = old_fb
+            shutil.rmtree(base, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -219,10 +219,14 @@ def snapshot(day=None):
         _SNAP_CACHE.pop(path, None)
         return {}
     ent = _SNAP_CACHE.get(path)
-    if ent and ent["ino"] == st.st_ino and ent["size"] == st.st_size \
-            and ent["mtime_ns"] == st.st_mtime_ns:
+    # 同一 WAL 文件跨 0 点会被先后按不同 day 过滤：缓存必须带 day，
+    # day 变化时强制全量重建，否则会把前一天的计数残留进新一天的 snapshot，
+    # 导致跨日归零被 merge_max 的防回退机制顶回（今日累计带昨天旧账）。
+    if ent and ent.get("day") == day and ent["ino"] == st.st_ino \
+            and ent["size"] == st.st_size and ent["mtime_ns"] == st.st_mtime_ns:
         return dict(ent["snap"])
-    if (ent and ent["ino"] == st.st_ino and st.st_size > ent["size"]
+    if (ent and ent.get("day") == day and ent["ino"] == st.st_ino
+            and st.st_size > ent["size"]
             and ent.get("pos") is not None and ent["pos"] <= st.st_size):
         try:
             with open(path, "rb") as f:
@@ -238,7 +242,8 @@ def snapshot(day=None):
                 _apply_wal_lines(snap, usable.decode("utf-8", "ignore"), day)
             pos = ent["pos"] + len(usable)
             _SNAP_CACHE[path] = {"ino": st.st_ino, "size": st.st_size,
-                                 "mtime_ns": st.st_mtime_ns, "pos": pos, "snap": snap}
+                                 "mtime_ns": st.st_mtime_ns, "pos": pos,
+                                 "snap": snap, "day": day}
             return dict(snap)
     try:
         with open(path, "rb") as f:
@@ -250,14 +255,20 @@ def snapshot(day=None):
     complete_end = nl + 1 if nl >= 0 else 0
     snap = _apply_wal_lines({}, data[:complete_end].decode("utf-8", "ignore"), day)
     _SNAP_CACHE[path] = {"ino": st.st_ino, "size": st.st_size,
-                         "mtime_ns": st.st_mtime_ns, "pos": complete_end, "snap": snap}
+                         "mtime_ns": st.st_mtime_ns, "pos": complete_end,
+                         "snap": snap, "day": day}
     return dict(snap)
 
 
 def merge_max(source, current, keys, day=None):
-    """把 WAL 中同日同来源计数器与 current 逐项取最大值，防崩溃回退。"""
+    """把 WAL 中同日同来源计数器与 current 逐项取最大值，防崩溃回退。
+
+    防御：仅采纳 day 与目标日一致的记录，杜绝跨日旧账顶回新一天归零值。
+    """
     cur = dict(current or {})
     row = (snapshot(day) or {}).get(str(source)) or {}
+    if day and str(row.get("day") or "") != str(day):
+        row = {}
     for k in keys:
         try:
             wv = float(row.get(k) or 0)
