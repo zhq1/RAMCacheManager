@@ -410,8 +410,10 @@ class SlicePoolTests(unittest.TestCase):
         with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
              mock.patch.object(SP, "_busy", return_value=True):
             rep2 = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
-        self.assertTrue(rep2.get("skipped") == "busy", rep2)
+        self.assertTrue(rep2.get("skipped") == "target_busy", rep2)
+        self.assertIn("t1", rep2.get("busy_targets") or [])
         self.assertEqual(pm.moved, [])
+        self.assertEqual(pm.detached, [])
 
     def test_s22_reconcile_split_triggers_base_shrink(self):
         self.idx["volumes"]["s_system_0"]["status"] = "released"
@@ -437,6 +439,25 @@ class SlicePoolTests(unittest.TestCase):
             rep2 = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
                                 apply=True, now=2000.0, state={}, pm=pm2, load_avg=1.0)
         self.assertFalse([a for a in rep2["actions"] if a.get("action") == "shrink_base"])
+
+
+    def test_s23_base_detach_failure_rolls_back_moves(self):
+        """S23：卸载 base 失败必须把已迁目标原路搬回，不留下 base 未释放 + 额外 slice。"""
+        self._setup_base_targets()
+        pm = FakePM(self.idx)
+        orig_detach = pm.detach_volume
+        def fail_detach(key, idx=None, force=False):
+            return {"ok": False, "error": "detach failed: Resource busy"}
+        pm.detach_volume = fail_detach
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertFalse(rep.get("ok"))
+        self.assertEqual(rep.get("skipped"), "detach_failed")
+        self.assertEqual(rep.get("rolled_back"), 2)
+        for k in ("t1", "t2"):
+            self.assertEqual(self.idx["targets"][k]["vol_key"], "system")
+            self.assertIn("system", str(self.idx["targets"][k]["dest"]))
 
 
 if __name__ == "__main__":

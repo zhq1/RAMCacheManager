@@ -391,8 +391,15 @@ def shrink_base_step(idx, logical, want_mib, apply=False, pm=None, max_moves=16,
         ok = bool(r and r.get("ok"))
         return {"ok": ok, "detached_base": logical if ok else None,
                 "error": "" if ok else (r or {}).get("error", "detach failed")}
-    if _busy(base["mount"]):
-        return {"ok": True, "skipped": "busy"}
+    # 预检所有待迁移目标目录：任一目标有打开句柄（如运行中的 SQLite/日志）则整轮跳过，
+    # 不建新 slice、不搬半截，避免 base 未卸下反而多占内存。
+    busy_targets = []
+    for tk, t in movable:
+        rp = os.path.realpath(t.get("dest") or t.get("src") or "")
+        if rp and _busy(rp):
+            busy_targets.append(tk)
+    if busy_targets:
+        return {"ok": True, "skipped": "target_busy", "busy_targets": busy_targets[:8]}
     need = sum(max(0.0, float((t or {}).get("size_mib") or 0.0)) for _tk, t in movable)
     if need <= 0:
         need = max(0.0, float(base.get("used_mib") or 0.0))
@@ -433,11 +440,13 @@ def shrink_base_step(idx, logical, want_mib, apply=False, pm=None, max_moves=16,
             "to_slice": dest["key"], "new_slice": create_key,
             "slice_mib": new_size if create_key else None}}
     moved, failed = [], None
+    origin = {}
     t0 = time.time()
     for tk, t in movable[:max(1, int(max_moves))]:
         if time.time() - t0 > time_budget:
             break
         try:
+            origin[tk] = {"dest": t.get("dest") or "", "vol_key": t.get("vol_key") or logical}
             r = pm._move_linked_dir(t, dest["key"], os.path.join(dest["mount"], tk),
                                     os.path.realpath(t.get("src") or ""), idx)
         except Exception as e:
@@ -458,17 +467,44 @@ def shrink_base_step(idx, logical, want_mib, apply=False, pm=None, max_moves=16,
            "to_slice": dest["key"], "created_slice": create_key}
     if failed:
         out["error"] = failed.get("error")
-    if remaining:
         return out
-    if _busy(base["mount"]):
-        out["skipped_detach"] = "busy"
+    if remaining:
         return out
     r = pm.detach_volume(logical, idx)
     if r and r.get("ok"):
         out["detached_base"] = logical
-    else:
-        out["error"] = (r or {}).get("error", "detach failed")
-        out["ok"] = False
+        return out
+    # 卸载 base 失败（如仍有系统索引/陈旧句柄占用）：把已迁目标原子搬回 base 并回收新 slice，
+    # 保证不出现「base 未释放 + 额外 slice」的负优化；数据全程 RAM→RAM 无损。
+    rolled = 0
+    for tk in reversed(moved):
+        cur = idx["targets"].get(tk) if isinstance(idx.get("targets"), dict) else None
+        if not isinstance(cur, dict):
+            continue
+        old_dest = origin.get(tk, {}).get("dest") or os.path.join(base["mount"], tk)
+        try:
+            rb = pm._move_linked_dir(dict(cur), logical, old_dest,
+                                     os.path.realpath(cur.get("src") or ""), idx)
+        except Exception as e:
+            rb = {"ok": False, "error": repr(e)}
+        if rb and rb.get("ok"):
+            rolled += 1
+        else:
+            out["rollback_error"] = (rb or {}).get("error", "rollback failed")
+            break
+    if rolled == len(moved) and create_key:
+        try:
+            cur_idx = idx.get("targets") or {}
+            still = [tk for tk, t in cur_idx.items()
+                     if isinstance(t, dict) and t.get("vol_key") == create_key]
+            if not still:
+                pm.detach_volume(create_key, idx)
+        except Exception:
+            pass
+    out["rolled_back"] = rolled
+    out["error"] = (r or {}).get("error", "detach failed")
+    out["ok"] = False
+    out["skipped"] = "detach_failed"
     return out
 
 
@@ -584,8 +620,9 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
             finally:
                 if mg and fd is not None:
                     mg.release(fd)
-            if apply and (rb.get("moved") or rb.get("detached_base") or rb.get("error")):
-                if rb.get("error") and not rb.get("moved"):
+            if apply and (rb.get("moved") or rb.get("detached_base") or rb.get("error")
+                          or rb.get("skipped") == "detach_failed"):
+                if rb.get("error"):
                     last[lv] = now
                 elif rb.get("moved") and rb.get("remaining"):
                     # 分批迁移：短冷却后继续下一步，避免 600s 冷却导致几十个目标永远拆不完
