@@ -31,6 +31,15 @@ SHRINK_TRIGGER_RATIO = 1.40    # 当前容量 >= 目标 × 该值才触发缩容
 SHRINK_RESERVE_MIB = 8.0       # 缩容后至少保留的可用余量
 SHRINK_COOLDOWN_SEC = 1800.0   # 同卷缩容冷却
 QUIET_AGE_SEC = 300.0          # 卷内最近写入静默时长
+# 自适应收缩：低利用卷不等待 300s 静默（活跃写入 1 个文件也会刷新 mtime），
+# 以「历史学习低水位 + 当前无进程句柄」为准；仍保留 lsof 忙卷硬门控与冷却，防抖动。
+ADAPT_MIN_SAMPLES = 6          # 学习样本达到该值即可按历史水位收缩
+ADAPT_RESERVE_MIB = 4.0        # 收缩后至少余量（小卷可缩到 8MiB，避免 16MiB 空占）
+ADAPT_LOW_RATIO = 0.35         # 低利用阈值
+ADAPT_LOW_QUIET_SEC = 45.0     # 低利用卷的短静默门限（仅用于无历史样本时）
+ADAPT_TRIGGER_RATIO = 1.30     # 当前 >= 目标 * 该值触发收缩
+ADAPT_HARD_LOW_RATIO = 0.15    # 极低利用 + 历史低水位：无活跃句柄即可缩
+ADAPT_HARD_LOW_SIZE_MIB = 32.0 # 仅当卷容量 >= 该值才用极低利用快速收缩
 
 # 统一水位线
 VRAM_HIGH_RATIO = 0.85         # 显存高位：暂停批量迁入，防 NFS 慢 RPC 转圈
@@ -129,6 +138,81 @@ def volume_open_files(mount, timeout=6):
         return max(0, len(r.stdout.splitlines()) - 1)
     except Exception:
         return -1
+
+
+def adaptive_shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
+                               swap_used_mib=0.0, quiet_age_sec=ADAPT_LOW_QUIET_SEC,
+                               volume_busy=None):
+    """智能自适应收缩：历史低水位 + 实际占用 + 极低利用快速收缩。
+
+    与旧 shrink_candidates 的区别：
+      * 收缩目标按 min(当前, max(p90*1.35, peak*1.15, used+4)) 计算，小卷可缩到 8MiB；
+      * 当历史样本显示持续低水位（>=6 样本且 p90*1.35 <= cur/2）且当前占用 <=35%，
+        不再因 1 个活跃文件刷新 mtime 而永久挡住收缩（仍有 lsof 句柄门控）；
+      * 极低利用（<=15%、容量 >=32MiB）无历史样本时，静默 45s 即可收缩。
+    """
+    now = time.time() if now is None else now
+    borrows = borrows or {}
+    last_shrink = last_shrink or {}
+    if float(swap_used_mib) >= SWAP_CRITICAL_MIB:
+        return []
+    active_borrow_keys = set()
+    for entry in borrows.values():
+        if isinstance(entry, dict):
+            for k in ("owner", "donor"):
+                if entry.get(k):
+                    active_borrow_keys.add(str(entry[k]))
+    out = []
+    for v in vols:
+        key = str(v.get("key") or v.get("short") or "")
+        short = str(v.get("short") or key)
+        if not key or v.get("eligible") is False or v.get("kind") in ("volatile", "webcache"):
+            continue
+        if short in ("browser", "shared", "volatile") or short.startswith("s_browser_"):
+            continue
+        if "__resize" in key or key in active_borrow_keys or short in active_borrow_keys:
+            continue
+        if volume_busy is not None and volume_busy.get(key, volume_busy.get(short, False)):
+            continue
+        if last_shrink.get(key) and now - float(last_shrink.get(key) or 0) < SHRINK_COOLDOWN_SEC:
+            continue
+        cur = float(v.get("size_mib") or 0.0)
+        used = float(v.get("used_mib") or 0.0)
+        if cur <= 8.0 or cur <= 0:
+            continue
+        age = float(v.get("quiet_age_sec", quiet_age_sec))
+        rec = (learned or {}).get(key) or {}
+        samples = int(rec.get("samples") or 0)
+        try:
+            p90 = max(0.0, float(rec.get("p90") or 0.0))
+            peak = max(0.0, float(rec.get("peak") or 0.0))
+        except (TypeError, ValueError):
+            p90 = peak = 0.0
+        base = max(used + ADAPT_RESERVE_MIB, 2.0)
+        if samples >= ADAPT_MIN_SAMPLES:
+            base = max(base, p90 * SAFETY_P90, peak * SAFETY_PEAK)
+        target = min(cur, float(max(8.0, _round_up_step(base))))
+        if cur < target * ADAPT_TRIGGER_RATIO or cur - target < 4.0:
+            continue
+        low_ratio = used / cur if cur > 0 else 1.0
+        history_low = (samples >= ADAPT_MIN_SAMPLES and p90 * SAFETY_P90 <= cur * 0.5
+                       and low_ratio <= ADAPT_LOW_RATIO)
+        hard_low = (cur >= ADAPT_HARD_LOW_SIZE_MIB and low_ratio <= ADAPT_HARD_LOW_RATIO)
+        if history_low:
+            # 历史持续低水位 + 无打开句柄（run_once 的 lsof 门控）即可收缩，不受单文件 mtime 干扰
+            pass
+        elif age < quiet_age_sec:
+            # 无历史样本的极低利用卷仍需短静默窗口（默认 45s）再缩，防写入瞬间换卷
+            continue
+        out.append({
+            "key": key, "short": short, "mount": v.get("mount") or "",
+            "current_mib": round(cur, 1), "target_mib": round(target, 1),
+            "used_mib": round(used, 2), "p90_mib": rec.get("p90"),
+            "peak_mib": rec.get("peak"), "samples": samples,
+            "reason": "自适应收缩（用 %.1f/%.1f MiB，p90 %.1f MiB，%d 样本）" % (
+                used, cur, p90, samples),
+        })
+    return out
 
 
 def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
@@ -407,12 +491,13 @@ def run_once(apply=False, state_dir_override=None, now=None):
     learned = coord.get("learned") or {}
     borrows = coord.get("borrows") or {}
     last_shrink = state.get("last_shrink") or {}
-    # 浏览器内核缓存卷由 .ram_browser_cache 自管理，不参与统一池换卷缩容
-    pre_plans = shrink_candidates(
-        [v for v in vols if v.get("short") != "browser"
-         and not str(v.get("short") or "").startswith("s_browser_")],
-                                  learned, borrows=borrows, now=now,
-                                  last_shrink=last_shrink, swap_used_mib=swap_used)
+    # 浏览器内核缓存卷/共享卷（Chrome 脚本管理）不参与统一池换卷缩容；
+    # 其余卷按历史学习水位 + 实际占用 + 句柄门控自适应收缩
+    cand_vols = [v for v in vols if v.get("short") not in ("browser", "shared", "volatile")
+                 and not str(v.get("short") or "").startswith("s_browser_")]
+    pre_plans = adaptive_shrink_candidates(
+        cand_vols, learned, borrows=borrows, now=now,
+        last_shrink=last_shrink, swap_used_mib=swap_used)
     # 换卷前必须确认无进程持有该卷文件句柄；否则 umount 会 Resource busy 并反复产生 staging 卷
     busy_volumes = {}
     plans = []

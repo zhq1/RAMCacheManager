@@ -2555,6 +2555,43 @@ def cleanup_direct_caches(smap, now, dry_run=False, min_interval=600):
     return {"deleted": deleted, "freed_mib": round(freed / 1048576.0, 2)}
 
 
+def _merge_missing_from_backup(back, target, limit=5001):
+    """从物理 backing 补齐显存目标缺失文件（不覆盖已存在文件）。
+
+    显存卷易失：服务重建后 `_social` 下可能被清空；应用也可能在空目录里先写入新文件
+    导致“目标目录存在但内容不全”。仅补缺失文件，避免覆盖应用新写入/正在查看的文件。
+    返回 (ok, copied)。
+    """
+    copied = 0
+    try:
+        os.makedirs(target, exist_ok=True)
+        for dp, dns, fns in os.walk(back, followlinks=False):
+            rel_dir = os.path.relpath(dp, back)
+            outp = target if rel_dir == "." else os.path.join(target, rel_dir)
+            os.makedirs(outp, exist_ok=True)
+            for fn in fns:
+                if copied >= limit:
+                    return True, copied
+                if fn in (".TemporaryItems", ".Trashes"):
+                    continue
+                s = os.path.join(dp, fn)
+                d = os.path.join(outp, fn)
+                if os.path.lexists(d):
+                    continue
+                try:
+                    if os.path.islink(s):
+                        os.symlink(os.readlink(s), d)
+                    else:
+                        shutil.copy2(s, d)
+                    copied += 1
+                except OSError:
+                    continue
+        return True, copied
+    except OSError as e:
+        log_line("merge missing %s -> %s failed: %r" % (back, target, e))
+        return False, copied
+
+
 def _is_social_vram_link(src, rel, vroot=None):
     vroot = (vroot or social_vram_root()).rstrip("/")
     try:
@@ -2611,11 +2648,163 @@ def _social_copy_to(target, src, reuse=False):
     return True
 
 
-def social_candidate_entries(m=None, running_map=None, allow_running_cache=True):
+MEDIA_MOVE_IDLE_SEC = float(os.environ.get("WB_VRAM_MEDIA_IDLE_SEC", "15"))
+MEDIA_CLEANUP_GRACE_SEC = float(os.environ.get("WB_VRAM_MEDIA_CLEANUP_GRACE", "45"))
+
+
+def _media_cleanup_path():
+    return os.environ.get("WB_VRAM_MEDIA_CLEANUP") or os.path.join(
+        ram_home(), "logs", "vram_media_cleanup.json")
+
+
+def _load_media_cleanup():
+    d = _load_json(_media_cleanup_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def _save_media_cleanup(d):
+    try:
+        _atomic_write(_media_cleanup_path(), d)
+    except Exception:
+        pass
+
+
+def _lsof_open_paths():
+    """一次性 lsof 路径快照；失败返回 None（调用方保守视为忙）。"""
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-F", "pn"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+    except Exception:
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    out = set()
+    for line in (r.stdout or b"").decode("utf-8", "ignore").splitlines():
+        if line.startswith("n/"):
+            out.add(line[1:])
+    return out
+
+
+def _has_open_refs(path, refs):
+    if refs is None:
+        return True
+    p = os.path.abspath(path)
+    try:
+        rp = os.path.realpath(p)
+    except OSError:
+        rp = p
+    for base in {p, rp}:
+        for op in refs:
+            if op == base or op.startswith(base + os.sep):
+                return True
+    return False
+
+
+def _dir_recent_mtime(path, max_dirs=200):
+    """取目录及浅层子目录最近修改时间：新文件/改名会更新所属目录 mtime。"""
+    latest = 0.0
+    try:
+        latest = os.stat(path).st_mtime
+    except OSError:
+        return time.time()
+    n = 0
+    for dp, dn, _fn in os.walk(path, followlinks=False):
+        depth = 0 if dp == path else dp[len(path):].count(os.sep)
+        if depth >= 2:
+            dn[:] = []
+        for name in dn:
+            q = os.path.join(dp, name)
+            try:
+                if os.path.islink(q):
+                    continue
+                latest = max(latest, os.stat(q).st_mtime)
+            except OSError:
+                pass
+            n += 1
+            if n >= max_dirs:
+                return latest
+    return latest
+
+
+def _media_idle_ok(src, cur, refs, now, idle_sec=None):
+    """媒体目录迁移安全门禁：无打开句柄 + 近期无写入/改名。"""
+    idle = MEDIA_MOVE_IDLE_SEC if idle_sec is None else float(idle_sec)
+    if refs is None:
+        return False, "lsof_unavailable"
+    for p in (src, cur):
+        if p and _has_open_refs(p, refs):
+            return False, "open_refs"
+    if cur and os.path.isdir(cur):
+        age = now - _dir_recent_mtime(cur)
+        if age < idle:
+            return False, "recent_write(%.1fs)" % age
+    return True, "ok"
+
+
+def _remove_media_pending(refs, now, actions, errors):
+    """清理已迁出但仍留在 RAM 盘/备份里的旧媒体目录（延迟 + 无句柄后再删）。"""
+    st = _load_media_cleanup()
+    if not st:
+        return
+    changed = False
+    for path, rec in list(st.items()):
+        if not isinstance(rec, dict):
+            st.pop(path, None)
+            changed = True
+            continue
+        if not os.path.lexists(path):
+            st.pop(path, None)
+            changed = True
+            continue
+        ts = float(rec.get("ts") or 0)
+        grace = float(rec.get("grace") or MEDIA_CLEANUP_GRACE_SEC)
+        if now - ts < grace:
+            continue
+        if os.path.islink(path) or _has_open_refs(path, refs):
+            continue
+        try:
+            _remove_tree(path, rounds=8)
+        except Exception as e:
+            errors.append(("media_ram_cleanup", "%s: %r" % (path, e)))
+            continue
+        if not os.path.lexists(path):
+            st.pop(path, None)
+            changed = True
+            actions.append(("media_ram_cleanup", os.path.basename(path), "ok"))
+    if changed:
+        _save_media_cleanup(st)
+
+
+def _ensure_media_backing(m, root, rel, cur):
+    """切换到显存前确保物理 backing 完整（查看/下载兜底），失败则不切换。"""
+    try:
+        back = m.backing_of(root, rel)
+    except Exception:
+        return False
+    try:
+        need = _dir_size(cur, limit=4 << 30)
+        have = _dir_size(back, limit=4 << 30) if os.path.isdir(back) else 0
+    except Exception:
+        need, have = 1, 0
+    if have + 1048576 >= need and os.path.isdir(back):
+        return True
+    try:
+        os.makedirs(back, exist_ok=True)
+        r = subprocess.run(["/usr/bin/rsync", "-a", os.path.join(cur, ""), os.path.join(back, "")],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def social_candidate_entries(m=None, running_map=None, allow_running_cache=True,
+                             include_running_media=False):
     """逐身份逐目标枚举社交 cache/log 与图片候选（不硬编码路径）。
 
     运行中身份默认只允许 cache/log（可重建、用完即删）；media（聊天图片/视频）
     仅在应用退出后迁移，避免收发图片写句柄与显存易失造成不一致。
+    include_running_media=True 时纳入运行中 media，但 social_enforce 会逐目录做
+    「无活跃句柄 + 静默」安全门禁后才迁移，活跃看/下载中的目录一律跳过。
     """
     m = m or _tier_social_mod()
     roots = m.roots()
@@ -2631,7 +2820,7 @@ def social_candidate_entries(m=None, running_map=None, allow_running_cache=True)
                 continue  # 浏览器内核缓存归内存盘 .ram_browser_cache 统一管理，不进显存
             if not _social_safe(rel):
                 continue
-            if running and kind == "media" and allow_running_cache:
+            if running and kind == "media" and allow_running_cache and not include_running_media:
                 continue
             src = os.path.join(r["data_root"], rel)
             linked = m.is_linked(src, rel)
@@ -2869,7 +3058,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                 "importance": int(rec.get("importance") or 0),
             })
     else:
-        cands = social_candidate_entries(m, run)
+        cands = social_candidate_entries(m, run, include_running_media=True)
         seen_src = set()
         try:
             direct = _social_direct_entries(m, run, now)
@@ -2887,6 +3076,19 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
     placed = 0
     tick_mib = 0.0       # 单轮迁移字节额度，避免长时占用 NFS 全局锁
     tick_files = 0       # 单轮迁移文件额度
+    _refs_cache = {"v": None, "loaded": False}
+
+    def _refs():
+        if not _refs_cache["loaded"]:
+            _refs_cache["v"] = _lsof_open_paths()
+            _refs_cache["loaded"] = True
+        return _refs_cache["v"]
+
+    # 先清理已迁走且过了宽限期、无进程句柄的旧 RAM 媒体副本（失败不影响主流程）
+    try:
+        _remove_media_pending(_refs(), now, actions, errors)
+    except Exception as e:
+        errors.append(("media_ram_cleanup", repr(e)))
     for ent in cands:
         src, rkey, rel, kind = ent["path"], ent["rkey"], ent["rel"], ent["kind"]
         key = ent["key"]
@@ -3007,12 +3209,40 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
                          "size_mib": round(size, 2)}
             placed += 1
-            # 显存卷服务重建后数据易失：从 backing 恢复，恢复不了改链回 backing，保证 0 悬空
-            if not dry_run and not os.path.isdir(target) and ent.get("root") is not None:
+            # 显存卷服务重建后数据易失：目标缺失/为空/内容少于 backing 时从 backing 补齐，
+            # 补不了再改链回 backing，保证 0 悬空、聊天图片视频始终可看可下载
+            if not dry_run and ent.get("root") is not None:
                 back = m.backing_of(ent["root"], rel)
-                if active and os.path.isdir(back) and _social_copy_to(target, back):
-                    actions.append((key, "vram_recover", "ok"))
-                else:
+                back_has = os.path.isdir(back) and _target_has_data(back)
+                t_missing = not os.path.isdir(target)
+                t_empty = (not t_missing) and (not _target_has_data(target))
+                count_short = False
+                if back_has and not t_missing and not t_empty:
+                    try:
+                        count_short = _quick_file_count(target, 5001) < _quick_file_count(back, 5001)
+                    except OSError:
+                        count_short = False
+                need_recover = t_missing or t_empty or count_short
+                # 目标缺失：所有类型从 backing 补；目标存在但内容不全（空/少文件）：仅 media
+                # （聊天图片/视频，丢了影响用户查看/下载）从 backing 补齐；cache/log 可再生，
+                # 保持原逻辑（重测体积、由应用重建），避免把旧缓存快照重新写回显存。
+                want_recover = t_missing or (kind == "media" and (t_empty or count_short))
+                if want_recover and active and back_has:
+                    try:
+                        ok_rec, n_rec = _merge_missing_from_backup(back, target)
+                    except Exception:
+                        ok_rec, n_rec = False, 0
+                    if ok_rec and os.path.isdir(target):
+                        actions.append((key, "vram_recover", "ok(+%d)" % n_rec))
+                        sz = _dir_size(target, limit=4 << 30) / 1048576.0
+                        if isinstance(rec, dict):
+                            rec["size_mib"] = round(sz, 2)
+                        smap[src]["size_mib"] = round(sz, 2)
+                        need_recover = False
+                # 仅在确有数据丢失风险时改链回 backing：目标缺失，或 media 有 backing 数据但显存
+                # 目标补不齐（merge 失败）。目标只是空目录且 backing 也为空时保持显存链，避免无谓抖动。
+                if (need_recover and want_recover
+                        and (t_missing or t_empty or active) and (t_missing or back_has)):
                     try:
                         os.makedirs(back, exist_ok=True)
                         tmp = src + ".wb_tier_tmp"
@@ -3026,6 +3256,15 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             continue
         if fast_mode or not active:
             continue
+        running_media = (kind == "media" and bool(ent.get("running")))
+        if running_media:
+            cur_probe = os.path.realpath(src) if os.path.islink(src) else src
+            safe_ok, why_safe = _media_idle_ok(src, cur_probe, _refs(), now)
+            if not safe_ok:
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": round(size, 2),
+                                "reason": "媒体正在使用/写入(%s)，保持原位" % why_safe})
+                continue
         pending += size  # 待迁入体积：与已迁 used 相加得到显存卷目标总容量
         if cap > 0 and size > cap:
             skipped.append({"key": key, "path": src, "category": ent["category"],
@@ -3037,8 +3276,15 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
                             "size_mib": round(size, 2),
                             "reason": "本次显存余量 %.1f MiB 不足，待需求驱动扩容" % left})
             continue
-        ok_tick, why_tick, nfiles = _tick_copy_quota(src if os.path.isdir(src) else cur,
-                                                     size, tick_mib, tick_files)
+        cur_probe = os.path.realpath(src) if os.path.islink(src) else src
+        probe = cur_probe if os.path.isdir(cur_probe) else src
+        ok_tick, why_tick, nfiles = _tick_copy_quota(probe, size, tick_mib, tick_files)
+        if not ok_tick and kind == "media" and tick_files == 0 and tick_mib == 0:
+            # 单个聊天媒体目录（数百~两千张小图）是原子迁入单位：首项允许超单轮额度，
+            # 但仍限制单目录文件数上限避免一次拖死 NFS；后续目录按正常单轮配额。
+            n_all = _quick_file_count(probe, 5001)
+            if n_all <= 5000:
+                ok_tick, why_tick, nfiles = True, "", n_all
         if not ok_tick:
             skipped.append({"key": key, "path": src, "category": ent["category"],
                             "size_mib": round(size, 2), "reason": why_tick})
@@ -3057,10 +3303,28 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         cur = m.ram_of(ent["root"], rel) if was_linked else src
         if not os.path.isdir(cur):
             continue
+        # 运行中媒体：保证物理 backing 完整（查看/下载/显存抖动兜底）后再复制
+        if running_media:
+            if not _ensure_media_backing(m, ent["root"], rel, cur):
+                errors.append((key, "媒体物理备份不完整，跳过迁移"))
+                continue
         if not _social_copy_to(target, cur):
             errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
             continue
+        # 复制期间应用可能新写入/打开媒体：再次检查，失败回滚新目标（保留原目录）
+        if running_media:
+            refs_now = _lsof_open_paths()
+            safe2, why2 = _media_idle_ok(src, cur, refs_now, time.time())
+            if not safe2:
+                _remove_tree(target, rounds=12)
+                skipped.append({"key": key, "path": src, "category": ent["category"],
+                                "size_mib": round(size, 2),
+                                "reason": "复制期间媒体被使用/写入(%s)，已回滚保持原位" % why2})
+                continue
+            _refs_cache["v"] = refs_now
+            _refs_cache["loaded"] = True
         backup = None
+        old_ram_dir = cur if (was_linked and os.path.isdir(cur) and os.path.realpath(cur) != os.path.realpath(target)) else None
         try:
             # 真实目录不能 os.replace(symlink, dir)：先备份 rename，失败可回滚
             if os.path.isdir(src) and not os.path.islink(src):
@@ -3076,7 +3340,19 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             os.symlink(target, tmp)
             os.replace(tmp, src)
             if backup:
-                _remove_tree(backup, rounds=12)
+                if running_media:
+                    # 运行中媒体：旧物理目录延迟清理，避免窗口期仍有打开句柄
+                    mc = _load_media_cleanup()
+                    mc[backup] = {"ts": time.time(), "src": src, "kind": "media_bak"}
+                    _save_media_cleanup(mc)
+                else:
+                    _remove_tree(backup, rounds=12)
+                    if os.path.lexists(backup):
+                        # 分批删除未清空（目录文件多/个别被占用）：入队后续轮次继续，
+                        # 避免残留 .wb_tier_bak 永久占用空间
+                        mc = _load_media_cleanup()
+                        mc[backup] = {"ts": time.time(), "src": src, "kind": "media_bak"}
+                        _save_media_cleanup(mc)
                 backup = None
         except OSError as e:
             if backup and not os.path.lexists(src):
@@ -3087,6 +3363,24 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             errors.append((key, "改链失败: %r" % (e,)))
             _remove_tree(target)
             continue
+        # 运行中媒体：旧 .wx_ramdisk 副本延迟清理（先保证查看/下载不中断，随后自动释放 RAM）
+        if old_ram_dir and running_media:
+            mc = _load_media_cleanup()
+            mc[old_ram_dir] = {"ts": time.time(), "src": src, "kind": "media_ram"}
+            _save_media_cleanup(mc)
+        elif old_ram_dir:
+            try:
+                _remove_tree(old_ram_dir, rounds=12)
+            except Exception:
+                pass
+            if os.path.lexists(old_ram_dir):
+                # 旧 .wx_ramdisk 副本文件多（数百~两千）分批删未完：入队后续轮次继续清理
+                try:
+                    mc = _load_media_cleanup()
+                    mc[old_ram_dir] = {"ts": time.time(), "src": src, "kind": "media_ram"}
+                    _save_media_cleanup(mc)
+                except Exception:
+                    pass
         smap[src] = {"target": target, "rkey": rkey, "rel": rel, "kind": kind,
                      "size_mib": round(size, 2)}
         placed += 1

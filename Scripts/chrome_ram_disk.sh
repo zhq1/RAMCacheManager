@@ -476,10 +476,41 @@ mounted_volume_dev() {
   echo ""
 }
 
+# 是否仍有目录需要易失日志卷：已链到该卷的 user folder 或共享卷 Apps/user_auto_* 待切换
+volatile_volume_needed() {
+  "$PY" -B -c '
+import json, os
+home = os.path.expanduser("~")
+mnt = os.path.realpath(os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache"))
+v = os.path.realpath(os.environ.get("WB_RAM_VOLATILE_MNT", ""))
+ram_home = os.environ.get("WB_RAM_HOME", os.path.join(home, "Library/Application Support/RAMCacheManager"))
+try:
+    d = json.load(open(os.path.join(ram_home, "settings.json"), encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+for fid, meta in (d.get("user_folders") or {}).items():
+    if not isinstance(meta, dict) or not meta.get("enabled"):
+        continue
+    s = os.path.abspath(os.path.expanduser(str(meta.get("path") or "")))
+    if not os.path.islink(s):
+        continue
+    rp = os.path.realpath(s)
+    if v and (rp == v or rp.startswith(v + os.sep)):
+        raise SystemExit(0)
+    if rp.startswith(mnt + os.sep + "Apps/user_auto_"):
+        raise SystemExit(0)
+raise SystemExit(1)
+' 2>/dev/null
+}
+
 ensure_volatile_volume() {
   local dev sectors
   guard_duplicate_mounts || return 1
   [ -n "$(mounted_volume_dev "$VOLATILE_MNT")" ] && return 0
+  # 高频日志已迁至显存卷且无待切换目录时不再空占固定 96MiB 内存卷（自动收缩至 0）
+  if [ "${WB_RAM_VOLATILE_FORCE:-0}" != "1" ] && ! volatile_volume_needed; then
+    return 0
+  fi
   sectors=$((VOLATILE_TIER_MIB * 2048))
   dev="$(hdiutil attach -nomount "ram://$sectors" 2>&1 | awk '/\/dev\/disk[0-9]/{print $1; exit}')"
   [ -n "$dev" ] || { log "独立可变卷挂载失败：hdiutil 未返回设备"; return 1; }

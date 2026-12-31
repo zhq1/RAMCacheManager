@@ -34,6 +34,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Application Support", "RAMCacheManager"))
 MNT = os.environ.get("WB_RAM_MNT", "/Volumes/RAMcache")
 VOLATILE_MNT = os.environ.get("WB_RAM_VOLATILE_MNT", os.path.join(RAM_HOME, "WBVolatileLogs"))
+
+
+def _vram_logs_root():
+    """高频日志显存目录（.ram_vram_logs.py 管理）；测试/部署可用环境变量覆盖。"""
+    return os.environ.get("WB_VRAM_LOGS_ROOT") or os.path.join(
+        os.environ.get("WB_VRAM_MNT") or os.environ.get("WB_RAM_VRAM_MNT")
+        or "/Volumes/RAMCacheVRAM", "_logs")
 RAM_ROOT = os.environ.get("WB_RAM_APPS_ROOT", os.path.join(MNT, "Apps"))
 BACK_ROOT = os.environ.get("WB_RAM_APPS_BACKING", os.path.join(RAM_HOME, "内存盘应用数据"))
 ARCHIVE_PARENT = os.environ.get("WB_RAM_APPS_ARCHIVE", os.path.join(RAM_HOME, "归档"))
@@ -311,12 +318,21 @@ def _user_folder_targets(static):
         # 用户纳入目录可能混有会话/数据库/凭据：有界轮转只碰 .log/.old.log，其余永不删
         t["clean_suffixes"] = VOLATILE_LOG_SUFFIXES
         t["volatile"] = True
-        # 若软链已切到独立可变卷，轮转与链接校验跟随新位置（与共享卷/Chrome 解耦）
+        # 若软链已切到独立可变卷/显存日志目录，轮转与链接校验跟随新位置
         if os.path.islink(p):
             rp = os.path.realpath(p)
             if VOLATILE_MNT and rp.startswith(os.path.realpath(VOLATILE_MNT) + os.sep):
                 t["ram"] = rp
                 t["volatile_volume"] = True
+            else:
+                try:
+                    vlog = os.path.realpath(_vram_logs_root())
+                    if rp == vlog or rp.startswith(vlog + os.sep):
+                        t["ram"] = rp
+                        t["volatile_volume"] = True
+                        t["vram_logs"] = True
+                except OSError:
+                    pass
         out.append(t)
         existing.add(rp)
     return out

@@ -101,6 +101,11 @@ SOCIAL_RESIZE_GLOBAL_COOLDOWN_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_GLOBA
 SOCIAL_RESIZE_SETTLE_SEC = float(os.environ.get("WB_SOCIAL_RESIZE_SETTLE", "1800"))
 # 缩容/扩容防抖：长时间静默 + 显著差异才执行整卷换卷，避免 1MiB↔12MiB↔48MiB 反复挂载卸载卡顿
 SOCIAL_SHRINK_MIN_IDLE_SEC = float(os.environ.get("WB_SOCIAL_SHRINK_MIN_IDLE_SEC", "1800"))
+# 运行中低利用卷自适应收缩：占用 <= max(24MiB, 容量*30%) 且无打开句柄/短静默时可在线缩容，
+# 媒体迁入显存后释放空余真实内存；活跃收发图片/下载期间不会触发（live_resize_root 逐 fd 门控）
+SOCIAL_RUNNING_SHRINK_MAX_RATIO = float(os.environ.get("WB_SOCIAL_RUNNING_SHRINK_MAX_RATIO", "0.30"))
+SOCIAL_RUNNING_SHRINK_MAX_USED_MIB = float(os.environ.get("WB_SOCIAL_RUNNING_SHRINK_MAX_USED_MIB", "24"))
+SOCIAL_RUNNING_SHRINK_IDLE_SEC = float(os.environ.get("WB_SOCIAL_RUNNING_SHRINK_IDLE_SEC", "60"))
 SOCIAL_RESIZE_MIN_DELTA_MIB = int(os.environ.get("WB_SOCIAL_RESIZE_MIN_DELTA_MIB", "12"))
 SOCIAL_RESIZE_MIN_RATIO = float(os.environ.get("WB_SOCIAL_RESIZE_MIN_RATIO", "1.25"))
 _LIVE_RESIZE_AT = {}
@@ -3101,6 +3106,19 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
             want = max(min(lq, real_need), floor)
         else:
             want = real_need
+        low_running = (running and cur > 0
+                       and used <= max(SOCIAL_RUNNING_SHRINK_MAX_USED_MIB,
+                                       cur * SOCIAL_RUNNING_SHRINK_MAX_RATIO))
+        low_target = None
+        if low_running:
+            # 活跃卷极低利用（媒体已迁显存等）：按当前实际占用重算紧目标，忽略陈旧历史水位
+            want_raw = used + max(float(SOCIAL_ACTIVE_MIN_MIB),
+                                  float(used) * 0.30 + 8.0)
+            step = 2 if want_raw <= 64 else 4
+            low_target = int(((want_raw + step - 1) // step) * step)
+            low_target = max(SOCIAL_ACTIVE_MIN_MIB, low_target)
+            if low_target < want and low_target < cur:
+                want = low_target
         item = {
             "key": r["key"], "current_mib": cur, "used_mib": used,
             "target_mib": want, "reclaim_mib": max(0, cur - want),
@@ -3117,10 +3135,15 @@ def rebalance(only_keys=None, apply=False, allow_running=False):
         if running:
             if not allow_running:
                 continue
-            # 运行中禁止缩容：缩容只能发生在长时间静默的离线卷；运行中仅在余量不足时在线扩容
             if delta < 0:
-                item["error"] = "running shrink skipped"
-                continue
+                # 运行中低利用卷允许在线缩容：必须无打开句柄（live_resize_root 内再校验）+ 短静默
+                if not low_running:
+                    item["error"] = "running shrink skipped"
+                    continue
+                idle_sec, _sig = _volume_fingerprint(r["mount"])
+                if idle_sec < SOCIAL_RUNNING_SHRINK_IDLE_SEC:
+                    item["error"] = "running shrink not idle (%.0fs)" % idle_sec
+                    continue
             if delta < min_delta:
                 item["error"] = "grow hysteresis"
                 continue

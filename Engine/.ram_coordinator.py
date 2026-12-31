@@ -520,9 +520,11 @@ def daemon(interval=60):
     last_purge = 0.0
     last_hot = 0.0
     last_browser = 0.0
+    last_vlog = 0.0
     hot_roots = []
     hot_interval = max(4.0, float(os.environ.get("WB_BUILD_HOT_INTERVAL", "8")))
     browser_interval = max(8.0, float(os.environ.get("WB_BROWSER_CACHE_INTERVAL", "20")))
+    vlog_interval = max(10.0, float(os.environ.get("WB_VRAM_LOGS_INTERVAL", "30")))
     while running[0]:
         now = time.time()
         if now - last_purge >= 15:
@@ -568,6 +570,14 @@ def daemon(interval=60):
             except Exception as e:
                 sys.stderr.write("[coordinator] browser_cache: %s\n" % e)
             last_browser = now
+        # 高频日志 → 显存卷（释放内存盘/RAM 占用）：迁移 + 旧目录延迟清理
+        if now - last_vlog >= vlog_interval:
+            try:
+                _vl_mod = _cached_mod("wb_vram_logs", ".ram_vram_logs.py")
+                _vl_mod.tick(now=now)
+            except Exception as e:
+                sys.stderr.write("[coordinator] vram_logs: %s\n" % e)
+            last_vlog = now
         for _ in range(1):
             if not running[0]:
                 break
