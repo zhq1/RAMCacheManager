@@ -711,10 +711,19 @@ def active_build_roots(roots, files=None, now=None):
     active = set()
     for cwd in cwds:
         # 只在 cwd 自身层级匹配：root 在 cwd 下（cargo 在项目根执行）或 cwd 在 root 下（编译子进程在 target 内）。
-        # 一个 cwd 同时命中多个 root 说明它是多个项目的公共父目录（如 WorkBuddy/），不据此全量预热。
-        hits = [r for r in roots if r == cwd or r.startswith(cwd + "/") or cwd.startswith(r + "/")]
-        if len(hits) == 1:
-            active.add(hits[0])
+        # 一个项目根下可能有多个构建目录（target/dist/build，均为 cwd 的直接子目录）→ 全部视为活跃；
+        # 若命中多个「非直接子目录」的 root，说明 cwd 是多个项目的公共父目录（如 WorkBuddy/），不据此全量预热。
+        direct, deeper = [], []
+        for r in roots:
+            if r == cwd or cwd.startswith(r + "/"):
+                direct.append(r)
+            elif r.startswith(cwd + "/"):
+                rel = r[len(cwd) + 1:]
+                (direct if "/" not in rel else deeper).append(r)
+        if direct:
+            active.update(direct)
+        elif len(deeper) == 1:
+            active.add(deeper[0])
     if not active:
         cut = now - 180.0
         for path, rec in (files or {}).items():

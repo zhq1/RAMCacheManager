@@ -426,6 +426,16 @@ class BuildHotfilesTests(unittest.TestCase):
                                return_value=[(2, "rustc", "/")]):
             got2 = self.m.active_build_roots(roots, files=files, now=1000.0)
         self.assertEqual(got2, ["/proj/b/target"])
+        # 项目根下多个直接构建目录（target/dist）→ 均视为活跃；公共父目录命中多个项目 → 不匹配
+        roots3 = ["/proj/a/target", "/proj/a/dist", "/proj/b/target"]
+        with mock.patch.object(self.m, "_build_processes",
+                               return_value=[(3, "cargo", "/proj/a")]):
+            got3 = self.m.active_build_roots(roots3, files={}, now=1000.0)
+        self.assertEqual(got3, ["/proj/a/dist", "/proj/a/target"])
+        with mock.patch.object(self.m, "_build_processes",
+                               return_value=[(4, "cargo", "/proj")]):
+            got4 = self.m.active_build_roots(roots3, files={}, now=1000.0)
+        self.assertEqual(got4, [])
         # 活跃根之外的 prewarm_ok 被拒绝
         rec = {"writes": 5, "last_write": 999.0}
         self.assertFalse(self.m.prewarm_ok(rec, "/proj/a/target/x.rlib", now=1000.0,
