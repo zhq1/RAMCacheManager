@@ -378,6 +378,18 @@ def do_return(src, st, volumes=None):
     if not back_dir:
         return False, "return target missing"
     if not os.path.isdir(borrow_dir):
+        # 借调目录已消失（卷重建/清理）：只删记录会留下悬空软链，必须把应用可见路径
+        # 改回原卷内的可用位置（back_dir 可能已随借调删除，重建空目录兜底）
+        try:
+            os.makedirs(back_dir, exist_ok=True)
+            if os.path.islink(src) or not os.path.exists(src):
+                tmp_link = src + ".wb_coord_tmp"
+                if os.path.lexists(tmp_link):
+                    os.unlink(tmp_link)
+                os.symlink(link_target, tmp_link)
+                os.replace(tmp_link, src)
+        except OSError as e:
+            return False, "borrow dir gone, link restore failed: %r" % (e,)
         st["borrows"].pop(src, None)
         _write_state(st)
         return True, "borrow dir gone, link restored"

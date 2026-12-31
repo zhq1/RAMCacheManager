@@ -306,5 +306,29 @@ class CoordTests(unittest.TestCase):
         self.assertEqual(rec["samples"], 1)
 
 
+    def test_c13_return_when_borrow_dir_gone_restores_visible_link(self):
+        """C13：借调目录丢失（卷重建/清理）时归还必须修复应用可见软链，不得留悬空链。"""
+        m = self.m
+        shared = self._vol("part:shared", os.path.join(self.tmp, "shared"), 188, 130, "shared")
+        mb = self._vol("part:mb01", os.path.join(self.tmp, "mb01"), 8, 0.4, "micro")
+        real = self._mk_tree(mb["mount"], "pool_item", 64)
+        src = os.path.join(self.tmp, "view", "pool_item")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        old_link = os.path.relpath(real, os.path.dirname(src))
+        os.symlink(old_link, src)
+        cand = {"owner": "part:mb01", "rel": "system_geo", "src": src, "dest": real,
+                "size_mib": 0.06, "age": 9999, "kind": "part", "ram_link": old_link}
+        ok, why = m.do_borrow(cand, shared, m._read_state())
+        self.assertTrue(ok, why)
+        rec = m._read_state()["borrows"][src]
+        shutil.rmtree(rec["borrow_dir"])
+        ok2, why2 = m.do_return(src, m._read_state(), [shared, mb])
+        self.assertTrue(ok2, why2)
+        self.assertEqual(m._read_state()["borrows"], {})
+        self.assertTrue(os.path.islink(src))
+        self.assertTrue(os.path.exists(src), "归还后应用可见路径不得悬空")
+        self.assertEqual(os.path.realpath(src), os.path.realpath(real))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
