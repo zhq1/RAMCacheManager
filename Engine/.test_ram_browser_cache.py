@@ -304,5 +304,42 @@ class BrowserCacheTests(unittest.TestCase):
         self.assertEqual(out3["files"], 7)
         self.assertFalse(os.path.exists(budget_bak))
 
+    def test_b11_ensure_volume_uses_learned_initial_with_budget_cap(self):
+        """B11：浏览器缓存卷新建时结合多次学习值预创建，并受总预算封顶；样本不足维持最小卷。"""
+        import json as _json
+        logs = os.path.join(self.ram_home, "日志")
+        os.makedirs(logs, exist_ok=True)
+        coord = os.path.join(logs, "ram_coordinator.json")
+
+        def put(learned):
+            with open(coord, "w", encoding="utf-8") as f:
+                _json.dump({"learned": learned}, f)
+
+        calls = []
+        def fake_create(key, size):
+            calls.append((key, size))
+            return {"ok": True, "volume": {"key": key, "size_mib": size, "mount": self.vol}}
+        os.environ["WB_BROWSER_RAM_MIB"] = "512"
+        put({"part:browser": {"samples": 10, "p90": 120, "peak": 130}})
+        with mock.patch.object(B, "volume_mounts", return_value=[]), \
+             mock.patch.object(B, "_create_volume", side_effect=fake_create):
+            B.ensure_volume(0.0)
+        # 120*1.35=162 > 130*1.15=149.5 → ceil162→档位4→164 → 浏览器按 8MiB 对齐 168
+        self.assertEqual(calls[-1], ("browser", 168))
+        # 样本不足 → 不采信学习值，维持最小卷 128MiB
+        calls.clear()
+        put({"part:browser": {"samples": 3, "p90": 120, "peak": 130}})
+        with mock.patch.object(B, "volume_mounts", return_value=[]), \
+             mock.patch.object(B, "_create_volume", side_effect=fake_create):
+            B.ensure_volume(0.0)
+        self.assertEqual(calls[-1], ("browser", 128))
+        # 预算封顶：预算 128 时学习值不得越界
+        calls.clear()
+        os.environ["WB_BROWSER_RAM_MIB"] = "128"
+        put({"part:browser": {"samples": 10, "p90": 300, "peak": 320}})
+        with mock.patch.object(B, "volume_mounts", return_value=[]), \
+             mock.patch.object(B, "_create_volume", side_effect=fake_create):
+            B.ensure_volume(0.0)
+        self.assertEqual(calls[-1], ("browser", 128))
 if __name__ == "__main__":
     unittest.main(verbosity=2)

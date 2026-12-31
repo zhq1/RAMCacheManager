@@ -2438,5 +2438,61 @@ class TestNoIndexMarker(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+class TestLearnedInitialCapacity(unittest.TestCase):
+    """L01–L03：社交卷初始容量按多次学习值预创建（样本门槛/公式/峰值截断/上限）。"""
+
+    def _mod(self):
+        return load_mod("wb_ram_social_learn_init")
+
+    def _learn_file(self, tmp, learned):
+        p = os.path.join(tmp, "ram_coordinator.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"learned": learned}, f)
+        return p
+
+    def test_l01_requires_multiple_samples(self):
+        m = self._mod()
+        tmp = tempfile.mkdtemp(prefix="wb_soc_learn_")
+        try:
+            r = {"key": "wx-t", "mib": 192}
+            p = self._learn_file(tmp, {"social:wx-t": {"samples": 5, "p90": 50, "peak": 60, "mib": 55}})
+            with mock.patch.object(m, "LEARN_STATE", p):
+                self.assertEqual(m.learned_floor_mib(r), 0, "样本 <6 不采信历史")
+                # 样本达标后按公式：max(mib, p90*1.30, peak*1.05)
+                self._learn_file(tmp, {"social:wx-t": {"samples": 6, "p90": 10, "peak": 11, "mib": 12}})
+                with mock.patch.object(m, "LEARN_STATE", p):
+                    self.assertEqual(m.learned_floor_mib(r), 13)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_l02_peak_burst_capped_and_ceiling(self):
+        m = self._mod()
+        tmp = tempfile.mkdtemp(prefix="wb_soc_learn2_")
+        try:
+            r = {"key": "wx-b", "mib": 192}
+            p = self._learn_file(tmp, {"social:wx-b": {"samples": 10, "p90": 5, "peak": 1000, "mib": 1}})
+            with mock.patch.object(m, "LEARN_STATE", p):
+                # eff_peak=min(1000, 5*1.5+8=15.5)*1.05=16.275 → round 16
+                self.assertEqual(m.learned_floor_mib(r), 16)
+                r2 = {"key": "wx-b", "mib": 8}
+                self.assertEqual(m.learned_floor_mib(r2), 8, "受 r['mib'] 上限封顶")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_l03_missing_or_bad_learn_state_returns_zero(self):
+        m = self._mod()
+        tmp = tempfile.mkdtemp(prefix="wb_soc_learn3_")
+        try:
+            r = {"key": "wx-x", "mib": 64}
+            with mock.patch.object(m, "LEARN_STATE", os.path.join(tmp, "missing.json")):
+                self.assertEqual(m.learned_floor_mib(r), 0)
+            bad = os.path.join(tmp, "bad.json")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("{bad")
+            with mock.patch.object(m, "LEARN_STATE", bad):
+                self.assertEqual(m.learned_floor_mib(r), 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

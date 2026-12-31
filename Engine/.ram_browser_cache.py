@@ -290,12 +290,23 @@ def ensure_volume(pending_mib=0.0):
     budget = float(_total_budget_mib())
     pending = float(pending_mib or 0)
     has_state = bool(((_load_state().get("entries") or {})))
+    learned = 0.0
+    try:
+        pm = _pm()
+        fn = getattr(pm, "learned_initial_mib", None)
+        if callable(fn):
+            learned = float(fn(VOL_KEY, ceiling_mib=int(budget)) or 0.0)
+    except Exception:
+        learned = 0.0
     if pending >= 16.0 or has_state:
         # 缓存卷按总预算一次到位（避免迁移中途 ENOSPC 反复重建）；待迁移总量很少时从最小档起步
         need = pending * 1.2 + 64.0 if pending >= 16.0 else budget
         size = int(min(budget, max(MIN_VOL_MIB, math.ceil(need / 8.0) * 8)))
     else:
         size = int(min(budget, MIN_VOL_MIB))
+    if learned > 0:
+        # 多次历史学习值预创建：预算内预置接近实际需求的容量，避免从最小卷反复增长/换卷
+        size = int(min(budget, max(size, math.ceil(learned / 8.0) * 8)))
     r = _create_volume(VOL_KEY, size)
     if not r or not r.get("ok"):
         _log("BROWSER_VOL_CREATE_FAIL %s" % ((r or {}).get("error") if isinstance(r, dict) else r))

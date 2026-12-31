@@ -12,6 +12,7 @@ import glob
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -28,6 +29,87 @@ BACK_ROOT = os.path.join(RAM_HOME, "内存盘应用数据")
 TIER_STEP_MIB = 8
 MIN_VOL_MIB = 1
 MAX_VOL_MIB = 16384
+# 初始容量按多次历史学习值预创建：协调器每 5 分钟采样一次，样本 >= 6（约 30 分钟）才采信；
+# 目标 = max(p90×1.35, 抗尖峰峰值×1.15, 2MiB)，向上取自适应档位；峰值超过 p90×1.5+8 的部分
+# （历史一次性大文件/旧策略尖峰）截断，避免旧峰值永久撑大初始分配。
+INIT_LEARN_MIN_SAMPLES = int(os.environ.get("WB_INIT_LEARN_MIN_SAMPLES", "6"))
+INIT_P90_SAFETY = float(os.environ.get("WB_INIT_P90_SAFETY", "1.35"))
+INIT_PEAK_SAFETY = float(os.environ.get("WB_INIT_PEAK_SAFETY", "1.15"))
+INIT_PEAK_CAP_RATIO = float(os.environ.get("WB_INIT_PEAK_CAP_RATIO", "1.5"))
+INIT_PEAK_CAP_EXTRA_MIB = float(os.environ.get("WB_INIT_PEAK_CAP_EXTRA_MIB", "8"))
+INIT_FLOOR_MIB = float(os.environ.get("WB_INIT_FLOOR_MIB", "2"))
+
+
+def _coord_state_path():
+    p = os.environ.get("WB_RAM_COORD_STATE")
+    if p:
+        return p
+    return os.path.join(RAM_HOME, "日志", "ram_coordinator.json")
+
+
+_LEARNED_REC_CACHE = {"key": None, "data": None}
+
+
+def learned_record(key):
+    """读取协调器按卷学习的历史使用记录；文件缺失/损坏/字段非法返回 {}。
+
+    按 (路径, mtime_ns, size) 缓存整表，避免每次 ensure 重复解析 JSON。
+    """
+    try:
+        path = _coord_state_path()
+        stt = os.stat(path)
+        ck = (path, stt.st_mtime_ns, stt.st_size)
+        c = _LEARNED_REC_CACHE
+        if c["key"] != ck or c["data"] is None:
+            with open(path, encoding="utf-8") as f:
+                st = json.load(f)
+            learned = st.get("learned") if isinstance(st, dict) else None
+            c["key"] = ck
+            c["data"] = learned if isinstance(learned, dict) else {}
+        rec = (c["data"] or {}).get(key)
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def learned_initial_mib(key, ceiling_mib=None, min_samples=None):
+    """由多次历史学习值计算卷初始容量（MiB）；样本不足/无有效记录返回 0。
+
+    key 可为 "part:system" 或短名 "system"。ceiling_mib>0 时结果不超过 ceiling_mib。
+    """
+    k = str(key or "")
+    if not k:
+        return 0
+    if ":" not in k:
+        k = "part:" + k
+    rec = learned_record(k)
+    if not rec:
+        return 0
+    need = INIT_LEARN_MIN_SAMPLES if min_samples is None else int(min_samples)
+    try:
+        samples = int(rec.get("samples") or 0)
+        p90 = max(0.0, float(rec.get("p90") or 0.0))
+        peak = max(0.0, float(rec.get("peak") or 0.0))
+    except (TypeError, ValueError):
+        return 0
+    if samples < need or (p90 <= 0.0 and peak <= 0.0):
+        return 0
+    eff_peak = min(peak, p90 * INIT_PEAK_CAP_RATIO + INIT_PEAK_CAP_EXTRA_MIB)
+    base = max(p90 * INIT_P90_SAFETY, eff_peak * INIT_PEAK_SAFETY, INIT_FLOOR_MIB)
+    mib = int(adaptive_tier_mib(int(math.ceil(base))))
+    mib = max(MIN_VOL_MIB, min(MAX_VOL_MIB, mib))
+    # 编译热文件专用保留卷 hot_io 有最小工作集 8MiB（unified 自适应缩容亦保底 8MiB），
+    # 学习值更小时不得把初始容量压到 8MiB 以下。
+    if k in ("part:hot_io", "hot_io"):
+        mib = max(mib, int(os.environ.get("WB_INIT_HOT_IO_FLOOR_MIB", "8")))
+    if ceiling_mib is not None:
+        try:
+            ceiling = int(ceiling_mib)
+        except (TypeError, ValueError):
+            ceiling = 0
+        if ceiling > 0:
+            mib = min(mib, max(MIN_VOL_MIB, ceiling))
+    return int(mib)
 FREE_RESERVE_MIB = 1
 # 主动扩容水位：不能等free<1MiB（97%满、应用已持有mmap fd无法在线换卷）才扩，
 # 剩余低于「25%且至多8MiB」即提前右调；扩容后 30min 内禁止缩容，避免扩缩振荡。
@@ -1067,14 +1149,20 @@ def _growth_gate(delta_mib):
 def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
     reserve = FREE_RESERVE_MIB + 1
+    learned = learned_initial_mib(key)
     if float(need_mib) > 0:
-        # 动态定容：按「待迁移真实体积 + 1MiB 护栏」自适应档位，紧贴需求、不再 32MiB 对齐
+        # 动态定容：按「待迁移真实体积 + 1MiB 护栏」自适应档位，紧贴需求、不再 32MiB 对齐；
+        # 已有多次历史学习记录时取较大值，避免重建后过小反复扩容
         want = max(MIN_VOL_MIB, min(MAX_VOL_MIB,
                    adaptive_tier_mib(float(need_mib) + reserve)))
+        if learned > want:
+            want = min(MAX_VOL_MIB, learned)
     else:
-        # 无待迁移体积时按 policy 标称上限与最小自适应档位取小，不预占 64MiB
+        # 无待迁移体积：紧凑默认与多次学习初始容量取大，避免每次从最小档反复扩容
         want = max(MIN_VOL_MIB, min(int(policy.get("size_mib") or MIN_VOL_MIB),
                                     adaptive_tier_mib(reserve + 1)))
+        if learned > want:
+            want = min(MAX_VOL_MIB, learned)
     rec = idx["volumes"].get(key)
     if rec and rec.get("status") == "active" and is_mounted(rec["mount"]):
         if auto_grow:
@@ -1135,7 +1223,12 @@ def heal_missing_volumes(idx=None):
     for key, rec in list(idx["volumes"].items()):
         if rec.get("status") != "active" or is_mounted(rec["mount"]):
             continue
-        r = create_volume(key, int(rec.get("size_mib") or 64), idx)
+        size = int(rec.get("size_mib") or 64)
+        if rec.get("kind") not in ("micro", "shared", "webcache", "volatile"):
+            learned = learned_initial_mib(key)
+            if learned > 0:
+                size = learned
+        r = create_volume(key, size, idx)
         if r.get("ok"):
             idx["volumes"][key]["app"] = rec.get("app") or key
             # 保留微块卷类型/标记，避免重建后退化为普通卷被通用调度误搬
@@ -1483,6 +1576,9 @@ def reconcile(idx=None, reserve_mib=16):
         if not (rec and rec.get("status") == "active" and is_mounted(rec.get("mount") or "")):
             want = max(MIN_VOL_MIB, min(MAX_VOL_MIB,
                        _round_up_mib(total + 32 * len(items) + reserve_mib, 32)))
+            learned = learned_initial_mib(owner)
+            if learned > want:
+                want = min(MAX_VOL_MIB, learned)
             r = create_volume(owner, want, idx)
             if not r.get("ok"):
                 continue

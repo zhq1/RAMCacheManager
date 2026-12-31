@@ -845,6 +845,8 @@ def _growth_gate(delta_mib):
 
 
 LEARN_STATE = os.environ.get("WB_RAM_COORD_STATE", os.path.join(RAM_HOME, "日志", "ram_coordinator.json"))
+# 初始容量按多次学习值预创建：样本 >= 6（约 30 分钟）才采信历史水位
+SOCIAL_INIT_LEARN_MIN_SAMPLES = int(os.environ.get("WB_SOCIAL_INIT_LEARN_SAMPLES", "6"))
 
 
 def learned_floor_mib(r):
@@ -856,11 +858,14 @@ def learned_floor_mib(r):
         with open(LEARN_STATE, encoding="utf-8") as f:
             st = json.load(f)
         rec = ((st.get("learned") or {}).get("social:" + r["key"]) or {})
-        # 当前 mib 可能因媒体落在物理 backing 而接近 0（自学习反馈环）；用历史 p90/peak
-        # 兜底，避免重开卷又只给 1MiB 导致聊天图片永远留在 SSD。
-        est = max(float(rec.get("mib", 0) or 0),
-                  float(rec.get("p90", 0) or 0) * 1.15,
-                  float(rec.get("peak", 0) or 0) * 0.8)
+        # 样本不足（刚出现/刚重建）不凭 1 次采样预占；当前 mib 可能因媒体落在物理
+        # backing 而接近 0（自学习反馈环），用历史 p90/peak 兜底，峰值超 p90×1.5+8 截断。
+        if int(rec.get("samples", 0) or 0) < SOCIAL_INIT_LEARN_MIN_SAMPLES:
+            return 0
+        p90 = float(rec.get("p90", 0) or 0)
+        peak = float(rec.get("peak", 0) or 0)
+        eff_peak = min(peak, p90 * 1.5 + 8.0)
+        est = max(float(rec.get("mib", 0) or 0), p90 * 1.30, eff_peak * 1.05)
         mib = int(round(est))
     except (OSError, ValueError, TypeError, KeyError):
         return 0

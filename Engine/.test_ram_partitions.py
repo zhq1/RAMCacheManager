@@ -2680,6 +2680,125 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(os.readlink(t["src"]), t["backing"])
         self.assertTrue(os.path.isfile(big))
 
+    def _learn_state(self, learned):
+        path = os.path.join(self.tmp, "ram_coordinator.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"learned": learned}, f)
+        return mock.patch.object(self.m, "_coord_state_path", return_value=path)
+
+    def test_n01_learned_initial_mib_threshold_formula_ceiling(self):
+        """N01：学习初始容量——无文件/坏 JSON/样本不足不采信；公式、峰值截断、ceiling 逐例校验。"""
+        m = self.m
+        with mock.patch.object(m, "_coord_state_path", return_value=os.path.join(self.tmp, "none.json")):
+            self.assertEqual(m.learned_initial_mib("demo"), 0)
+        bad = os.path.join(self.tmp, "bad.json")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("{bad")
+        with mock.patch.object(m, "_coord_state_path", return_value=bad):
+            self.assertEqual(m.learned_initial_mib("demo"), 0)
+        with self._learn_state({
+            "part:demo": {"samples": 5, "p90": 10, "peak": 12},
+            "part:formula": {"samples": 6, "p90": 10, "peak": 12},
+            "part:burst": {"samples": 10, "p90": 5, "peak": 1000},
+            "part:big": {"samples": 24, "p90": 100, "peak": 105},
+            "part:zero": {"samples": 10, "p90": 0, "peak": 0},
+            "part:bad": {"samples": "x", "p90": "y", "peak": None},
+            "part:small": {"samples": 3, "p90": 10, "peak": 12},
+            "part:hot_io": {"samples": 10, "p90": 1.55, "peak": 1.55},
+        }) as _:
+            self.assertEqual(m.learned_initial_mib("demo"), 0, "样本 <6 不采信")
+            # p90×1.35=13.5 vs peak×1.15=13.8 → ceil 14 → 档位 1 → 14
+            self.assertEqual(m.learned_initial_mib("formula"), 14)
+            self.assertEqual(m.learned_initial_mib("part:formula"), 14)
+            # 峰值被截断到 p90×1.5+8=15.5 → 17.825 → ceil 18 → 档位 2 → 18（远小于 1150）
+            self.assertEqual(m.learned_initial_mib("burst"), 18)
+            # p90=100 → 135 → 档位 4 → 136；ceiling=64 封顶 64
+            self.assertEqual(m.learned_initial_mib("big"), 136)
+            self.assertEqual(m.learned_initial_mib("big", ceiling_mib=64), 64)
+            self.assertEqual(m.learned_initial_mib("hot_io"), 8, "hot_io 保底 8MiB 工作集")
+            self.assertEqual(m.learned_initial_mib("zero"), 0)
+            self.assertEqual(m.learned_initial_mib("bad"), 0)
+            # 显式 min_samples 可放宽阈值
+            self.assertEqual(m.learned_initial_mib("small", min_samples=2), 14)
+            self.assertEqual(m.learned_initial_mib(""), 0)
+
+    def test_n02_ensure_app_volume_uses_learned_when_no_need(self):
+        """N02：无待迁移需求创建应用卷时，初始容量取紧凑默认与多次学习值较大者（60MiB）。"""
+        idx = self.m.load_index()
+        with self._learn_state({"part:demo": {"samples": 10, "p90": 44, "peak": 46}}):
+            rec, err = self.m._ensure_app_volume("Demo", {"vol_key": "demo", "size_mib": 64}, idx, need_mib=0)
+        self.assertIsNone(err)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["size_mib"], 60)
+        self.assertEqual(self.m.load_index()["volumes"]["demo"]["size_mib"], 60)
+
+    def test_n03_ensure_app_volume_need_vs_learned_and_gate(self):
+        """N03：有待迁移需求时取 max(需求定容, 学习值)；学习值更小不缩小需求；内存门控仍拦截。"""
+        idx = self.m.load_index()
+        with self._learn_state({"part:needme": {"samples": 10, "p90": 30, "peak": 33}}):
+            rec, err = self.m._ensure_app_volume("Need", {"vol_key": "needme", "size_mib": 64},
+                                                 idx, need_mib=10)
+        self.assertIsNone(err)
+        self.assertEqual(rec["size_mib"], 42, "学习值 30*1.35=40.5→ceil41→档位2→42 > 需求定容12")
+        idx = self.m.load_index()
+        with self._learn_state({"part:needbig": {"samples": 10, "p90": 5, "peak": 6}}):
+            rec2, err2 = self.m._ensure_app_volume("NeedBig", {"vol_key": "needbig", "size_mib": 64},
+                                                   idx, need_mib=40)
+        self.assertIsNone(err2)
+        self.assertEqual(rec2["size_mib"], 42, "需求 40+2=42 > 学习值(5*1.35=6.75→8)")
+        # 门控拦截：即使有学习值也不得创建
+        os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "500"
+        try:
+            idx = self.m.load_index()
+            with self._learn_state({"part:gated": {"samples": 10, "p90": 50, "peak": 60}}):
+                rec3, err3 = self.m._ensure_app_volume("Gated", {"vol_key": "gated", "size_mib": 64},
+                                                       idx, need_mib=0)
+            self.assertIsNone(rec3)
+            self.assertIn("memory pressure", err3 or "")
+            self.assertNotIn("gated", self.m.load_index()["volumes"])
+        finally:
+            os.environ["WB_RAM_MEM_SWAPOUT_PPS"] = "0"
+
+    def test_n04_heal_missing_volumes_uses_learned_for_normal_keeps_micro(self):
+        """N04：重启重建 active 未挂载卷——普通卷按学习值定容，micro 微块保持原块大小。"""
+        v_saf = self._make_vol("safari", 64)
+        v_mb = self._make_vol("mb01", 8)
+        idx = self.m.load_index()
+        idx["volumes"]["mb01"]["kind"] = "micro"
+        self.m.save_index(idx)
+        self.mounts.pop(v_saf["dev"], None)
+        self.mounts.pop(v_mb["dev"], None)
+        with self._learn_state({
+            "part:safari": {"samples": 10, "p90": 20, "peak": 22},
+            "part:mb01": {"samples": 10, "p90": 500, "peak": 600},
+        }):
+            h = self.m.heal_missing_volumes()
+        self.assertTrue(h["ok"], h)
+        self.assertEqual(sorted(h["healed"]), ["mb01", "safari"])
+        idx2 = self.m.load_index()
+        self.assertEqual(idx2["volumes"]["safari"]["size_mib"], 28, "20*1.35=27→档位2→28")
+        self.assertEqual(idx2["volumes"]["mb01"]["size_mib"], 8, "微块保持固定块大小")
+
+    def test_n05_reconcile_fallback_create_uses_learned(self):
+        """N05：donor 吃紧回退自建 OWNER 卷时，容量取紧凑需求与学习值较大者。"""
+        self._make_vol("dev", 64)
+        donor_mnt = self.m.mount_path("dev")
+        idx = self.m.load_index()
+        src = os.path.join(self.tmp, "link_q")
+        dest = os.path.join(donor_mnt, "t1")
+        os.makedirs(dest, exist_ok=True)
+        os.symlink(dest, src)
+        idx["targets"]["t1"] = {"src": src, "dest": dest, "vol_key": "dev",
+                                "owner_key": "qq", "app_key": "QQ",
+                                "borrowed_from": "dev", "size_mib": 10}
+        self.m.save_index(idx)
+        with self._learn_state({"part:qq": {"samples": 10, "p90": 100, "peak": 110}}), \
+             mock.patch.object(self.m, "free_mib", return_value=2.0):
+            self.m.reconcile()
+        rec = self.m.load_index()["volumes"].get("qq")
+        self.assertIsNotNone(rec, "应回退创建 owner 自有卷")
+        self.assertEqual(rec["size_mib"], 136, "紧凑需求 58→64，学习值 135→136 取大")
+
 
 class TestNoIndexMarker(unittest.TestCase):
     def test_p01_mark_no_index_file_created_and_best_effort(self):
