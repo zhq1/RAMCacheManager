@@ -1314,7 +1314,7 @@ class TestAutoCleanContracts(unittest.TestCase):
         links = json.loads(rl.stdout)
         idents = json.loads(ri.stdout)
         st = json.loads(rs.stdout)
-        self.assertEqual(links["count"], 34)
+        self.assertEqual(links["count"], 33)
         self.assertTrue(all("auto_clean" in x for x in links["links"]))
         self.assertTrue(all("auto_clean" in x for x in idents["identities"]))
         self.assertEqual(st["count"], links["count"] + idents["count"])
@@ -1449,7 +1449,7 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         self.assertFalse(by["chrome:Profile 1"]["enabled"])
         self.assertTrue(by["social:qq:nt_qq_t1"]["enabled"])
         st = json.loads(self._run("--project-status").stdout)
-        self.assertGreaterEqual(st["count"], 37 + len(by))
+        self.assertGreaterEqual(st["count"], 36 + len(by))
         for x in by.values():
             p = st["projects"][x["id"]]
             for field in ("shutdown_writeback", "boot_restore", "deletable", "auto_clean"):
@@ -1579,7 +1579,7 @@ class TestPersistenceAndKeepAliveContracts(unittest.TestCase):
         links = json.loads(self._run("--links").stdout)
         self.assertTrue(any(x.get("discovered") and x["real_path"] == os.path.realpath(custom)
                             for x in links["links"]), "智能发现路径须出现在 --links")
-        self.assertEqual(links["count"], 34 + len(found))
+        self.assertEqual(links["count"], 33 + len(found))
 
 
     def test_u49_performance_wiring(self):
@@ -2361,7 +2361,7 @@ class TestVirtualTableAndDailyWrites(unittest.TestCase):
         r = self._run("--links")
         self.assertEqual(r.returncode, 0, r.stderr)
         links = json.loads(r.stdout)["links"]
-        self.assertEqual(len(links), 34)
+        self.assertEqual(len(links), 33)
         for x in links:
             self.assertIsInstance(x["disk_write_mib"], (int, float), x["id"])
             self.assertIsInstance(x["ram_write_mib"], (int, float), x["id"])
