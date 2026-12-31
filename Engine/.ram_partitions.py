@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1178,6 +1179,117 @@ def _growth_gate(delta_mib):
         return True, {"reason": "memguard unavailable: %r" % (e,)}
 
 
+def _is_own_slice(logical, key):
+    """key 是否逻辑卷 logical 的 slice 成员（s_<logical>_<n>）。"""
+    k = str(key or "")
+    return (k.startswith("s_%s_" % logical) and k.rsplit("_", 1)[-1].isdigit()
+            and k != logical)
+
+
+def _online_slice_grow(idx, key, need_mib):
+    """在线扩容：为逻辑卷追加 slice（新挂载点，不触碰/不卸载 base），返回新建 slice key 列表。
+
+    运行中应用持有 base 卷句柄时 resize_volume 会因 busy 失败；追加 slice 不需要任何进程退出。
+    """
+    try:
+        p = os.path.join(HERE, ".ram_slice_pool.py")
+        spec = importlib.util.spec_from_file_location("wb_part_slice_grow", p)
+        sp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sp)
+        r = sp.ensure_capacity(idx, key, float(need_mib), apply=True)
+        if r and r.get("ok"):
+            return [k for k in (r.get("created") or []) if k in (idx.get("volumes") or {})]
+    except Exception:
+        pass
+    return []
+
+
+INDEXER_COMMS = frozenset((
+    "mds", "mds_stores", "mdworker", "mdworker_shared", "CoreSpotlight",
+    "CoreSpotlightService", "corespotlightd", "Spotlight", "SpotlightService",
+    "mdbulkimport", "mdimport", "fseventsd",
+))
+
+
+def prune_stale_pool_targets(idx, key=None):
+    """清理旧版微块池遗留的空壳索引目标（dest 在 _pool/ 下且不是真实文件、无 pool 标记），
+    并删除 _pool 下纯空目录骨架；有真实文件的目录一律保留。返回移除的索引条目数。"""
+    removed = 0
+    for tk, e in list((idx.get("targets") or {}).items()):
+        if not isinstance(e, dict) or e.get("pool"):
+            continue
+        dest = str(e.get("dest") or "")
+        if "/_pool/" not in dest and not dest.endswith("/_pool"):
+            continue
+        if key and e.get("vol_key") != key:
+            continue
+        try:
+            if os.path.isfile(dest) and not os.path.isdir(dest):
+                continue
+        except OSError:
+            continue
+        src = e.get("src") or ""
+        try:
+            if os.path.islink(src) and os.path.realpath(src) == os.path.realpath(dest):
+                continue
+        except OSError:
+            pass
+        idx["targets"].pop(tk, None)
+        removed += 1
+    for k, rec in (idx.get("volumes") or {}).items():
+        if key and k != key:
+            continue
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        pool = os.path.join(rec.get("mount") or "", "_pool")
+        if not os.path.isdir(pool) or os.path.islink(pool):
+            continue
+        for dp, _dn, fns in os.walk(pool, topdown=False, followlinks=False):
+            if fns:
+                continue
+            try:
+                os.rmdir(dp)
+            except OSError:
+                pass
+    return removed
+
+
+def reap_stale_indexer_handles(idx=None):
+    """向系统索引进程（mds/CoreSpotlight 等）发送 SIGTERM 释放其持有的陈旧句柄。
+
+    典型：system_helpd 迁走后，CoreSpotlight 仍 pin 着旧路径的 40+ 个 index 文件句柄，
+    导致 system 卷永远 busy、无法在线缩容。仅处理「路径已不存在」的句柄持有者，
+    且进程名必须在索引器白名单内；索引器被终止后由 launchd 自动按需重启，无数据风险。
+    """
+    try:
+        lf = _lsof_mod()
+    except Exception:
+        lf = None
+    if lf is None or not hasattr(lf, "stale_indexer_pids"):
+        return []
+    idx = idx if idx is not None else load_index()
+    killed = []
+    for k, rec in (idx.get("volumes") or {}).items():
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        mnt = rec.get("mount") or ""
+        if not mnt or not is_mounted(mnt):
+            continue
+        try:
+            pids = lf.stale_indexer_pids(mnt)
+        except Exception:
+            pids = []
+        for pid, comm in pids:
+            if comm not in INDEXER_COMMS:
+                continue
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                killed.append({"vol": k, "pid": int(pid), "comm": comm})
+            except OSError:
+                pass
+    return killed
+
+
 def _ensure_app_volume(app, policy, idx, auto_grow=True, need_mib=0.0):
     key = policy["vol_key"]
     reserve = FREE_RESERVE_MIB + 1
@@ -1472,6 +1584,37 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
     # 创建阶段多区借调：先填自有卷余量 → 借静默卷空闲区 → 放不下才建/扩自有卷
     placement = plan_creation_placement(idx, vol_key, sizes) if sizes else {}
     own_need = sum(sizes[tk] for tk, vk in placement.items() if vk == vol_key)
+    # 运行中无感扩容：自有 base 卷余量不足时优先追加 slice 承接溢出目标（不卸载/不复制 base），
+    # 避免 resize_volume 因应用持有打开句柄直接 busy 失败导致无法扩容。
+    base_rec0 = idx["volumes"].get(vol_key)
+    if (own_need > 0 and base_rec0 and base_rec0.get("status") == "active"
+            and is_mounted(base_rec0.get("mount") or "")):
+        base_free = max(0.0, free_mib(base_rec0["mount"]) - FREE_RESERVE_MIB)
+        if own_need > base_free + 0.5:
+            slices = _online_slice_grow(idx, vol_key, own_need - base_free + FREE_RESERVE_MIB)
+            if slices:
+                cap = {}
+                for sk in slices:
+                    srec = idx["volumes"].get(sk) or {}
+                    if srec.get("status") == "active" and is_mounted(srec.get("mount") or ""):
+                        cap[sk] = max(0.0, free_mib(srec["mount"]) - FREE_RESERVE_MIB)
+                order = sorted([tk for tk, vk in placement.items() if vk == vol_key],
+                               key=lambda tk: -float(sizes.get(tk, 0)))
+                remain_base = base_free
+                for tk in order:
+                    sz = float(sizes.get(tk, 0))
+                    if remain_base >= sz:
+                        remain_base -= sz
+                        continue
+                    picked = None
+                    for sk in slices:
+                        if cap.get(sk, 0) >= sz:
+                            picked = sk
+                            cap[sk] -= sz
+                            break
+                    if picked:
+                        placement[tk] = picked
+                own_need = sum(sizes[tk] for tk, vk in placement.items() if vk == vol_key)
     all_borrowed = bool(placement) and own_need <= 0 and all(
         vk != vol_key for vk in placement.values())
     any_linked_part = False
@@ -1530,6 +1673,17 @@ def switch_app_volume(app, targets, idx=None, auto_grow=True, flush_backing=Fals
                     continue
         target_vol = placement.get(tkey)
         if target_vol and target_vol != vol_key:
+            if _is_own_slice(vol_key, target_vol):
+                # 本逻辑卷的新增 slice：按普通自有卷目标迁移（vol_key=slice key，可被 slice_pool 回收）
+                try:
+                    r = migrate_target(t, target_vol, idx)
+                except (OSError, shutil.Error) as e:
+                    r = {"ok": False, "error": "migrate exception: %r" % (e,)}
+                if r.get("ok"):
+                    switched.append(tkey)
+                    results.append({"key": tkey, "status": "switched",
+                                    "vol_key": target_vol, "size_mib": r.get("size_mib", 0)})
+                    continue
             rb = borrow_target(t, target_vol, idx)
             if rb.get("ok"):
                 switched.append(tkey)

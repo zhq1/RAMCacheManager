@@ -23,6 +23,17 @@ def load():
 SP = load()
 
 
+def _load_pm():
+    spec = importlib.util.spec_from_file_location("wb_part_test_pm",
+                                                  os.path.join(HERE, ".ram_partitions.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+PM = _load_pm()
+
+
 class FakePM:
     def __init__(self, idx):
         self.idx = idx
@@ -458,6 +469,65 @@ class SlicePoolTests(unittest.TestCase):
         for k in ("t1", "t2"):
             self.assertEqual(self.idx["targets"][k]["vol_key"], "system")
             self.assertIn("system", str(self.idx["targets"][k]["dest"]))
+
+
+    # --- S24-S26：在线扩容门控 / 空池不阻断 / 陈旧池骨架清理 ---
+    def test_s24_ensure_capacity_growth_gate_and_create(self):
+        """S24：ensure_capacity 创建 slice 前必须过 _growth_gate；拒绝时 0 创建。"""
+        ms = [{"key": "system", "is_base": True, "size_mib": 96.0, "used_mib": 90.0,
+               "mount": "/tmp/system"}]
+        pm = FakePM(self.idx)
+        pm._growth_gate = lambda d: (False, {"reason": "swap active"})
+        with mock.patch.object(SP, "members", return_value=ms):
+            r = SP.ensure_capacity(self.idx, "system", 40, apply=True, pm=pm)
+        self.assertFalse(r.get("ok"))
+        self.assertEqual(r.get("skipped"), "growth_gate")
+        self.assertEqual(pm.created, [])
+        pm2 = FakePM(self.idx)
+        pm2._growth_gate = lambda d: (True, {"reason": "ok"})
+        with mock.patch.object(SP, "members", return_value=ms):
+            r2 = SP.ensure_capacity(self.idx, "system", 40, apply=True, pm=pm2)
+        self.assertTrue(r2.get("ok"), r2)
+        self.assertTrue(r2.get("created"))
+        self.assertTrue(all(k.startswith("s_system_") for k in r2["created"]))
+
+    def test_s25_empty_pool_skeleton_not_blocker(self):
+        """S25：base 下 _pool/_borrow 为空目录骨架时不阻断收缩；有真实文件仍阻断。"""
+        bm = os.path.join(self.tmp, "system")
+        self.idx["volumes"]["system"]["mount"] = bm
+        os.makedirs(os.path.join(bm, "_pool", "x", "_store"), exist_ok=True)
+        os.makedirs(os.path.join(bm, "_borrow"), exist_ok=True)
+        self.assertEqual(SP._base_non_movable(self.idx, "system", {"mount": bm}), [])
+        with open(os.path.join(bm, "_pool", "x", "_store", "f.bin"), "wb") as f:
+            f.write(b"data")
+        blockers = SP._base_non_movable(self.idx, "system", {"mount": bm})
+        self.assertIn("_pool", blockers)
+
+    def test_s26_stale_pool_skeleton_pruned_then_shrinks(self):
+        """S26：旧版微块池空壳索引目标（dest 在 _pool 下且为目录/缺失、无 pool 标记）被清理后 base 可正常收缩。"""
+        bm = os.path.join(self.tmp, "system")
+        self.idx["volumes"]["system"]["mount"] = bm
+        os.makedirs(os.path.join(bm, "_pool", "unit", "_store", "Cache.db"), exist_ok=True)
+        os.makedirs(os.path.join(bm, "t1"), exist_ok=True)
+        with open(os.path.join(bm, "t1", "f.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        src = os.path.join(self.tmp, "link_t1")
+        if not os.path.lexists(src):
+            os.symlink(os.path.join(bm, "t1"), src)
+        self.idx["targets"] = {"t1": {"key": "t1", "vol_key": "system", "src": src,
+                                      "dest": os.path.join(bm, "t1"), "size_mib": 1.0},
+                               "Cache.db": {"key": "Cache.db", "vol_key": "system",
+                                            "src": os.path.join(self.tmp, "no_such_src"),
+                                            "dest": os.path.join(bm, "_pool", "unit", "_store", "Cache.db")}}
+        pm = FakePM(self.idx)
+        pm.prune_stale_pool_targets = PM.prune_stale_pool_targets
+        with mock.patch.object(SP, "_used_mib", return_value=(1.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertEqual(rep.get("detached_base"), "system")
+        self.assertNotIn("Cache.db", self.idx["targets"])
+        self.assertFalse(os.path.exists(os.path.join(bm, "_pool")))
 
 
 if __name__ == "__main__":

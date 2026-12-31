@@ -112,5 +112,22 @@ class LsofSnapshotTests(unittest.TestCase):
         self.assertFalse(os.path.exists(dest_dir), "忙时必须未创建/未搬迁目标目录")
 
 
+    def test_l06_stale_indexer_pids_only_returns_nonexistent_handles(self):
+        """L06：只返回持有『路径已不存在』句柄的进程，活句柄不返回；进程名经 pid_name 解析。"""
+        root = os.path.join(self.tmp, "vol")
+        os.makedirs(root)
+        live = os.path.join(root, "live.bin")
+        with open(live, "wb") as f:
+            f.write(b"x")
+        gone = os.path.join(root, "moved_away", "index.bin")
+        snap = {"ts": 1.0, "all": {live: {"11"}, gone: {"22"}, gone + " (deleted)": {"33"}},
+                "reg": {}}
+        with mock.patch.object(self.m, "pid_name", side_effect=lambda pid: {"22": "CoreSpotlight",
+                                                                           "33": "mds"}.get(str(pid), "x")):
+            got = dict((pid, nm) for pid, nm in self.m.stale_indexer_pids(root, snap=snap))
+        self.assertEqual(got, {22: "CoreSpotlight", 33: "mds"})
+        self.assertNotIn(11, got)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -351,7 +351,14 @@ def _base_non_movable(idx, logical, base):
         if name in _BASE_NOISE:
             continue
         if name in ("_pool", "_borrow"):
-            blockers.append(name)
+            # 仅当遗留池目录里仍有真实文件才阻断；空骨架/纯空目录可随 base 一并卸载
+            has = False
+            for _dp2, _dn2, fns2 in os.walk(os.path.join(bm, name), followlinks=False):
+                if fns2:
+                    has = True
+                    break
+            if has:
+                blockers.append(name)
             continue
         if name in allowed:
             continue
@@ -390,6 +397,12 @@ def shrink_base_step(idx, logical, want_mib, apply=False, pm=None, max_moves=16,
         return {"ok": True, "skipped": "no_base"}
     if want <= 0 or base["size_mib"] <= want * 1.3 or base["used_mib"] > base["size_mib"] * 0.5:
         return {"ok": True, "skipped": "base_not_overallocated"}
+    prune = getattr(pm, "prune_stale_pool_targets", None)
+    if callable(prune):
+        try:
+            prune(idx, logical)
+        except Exception:
+            pass
     movable = _base_targets(idx, logical, base)
     blockers = _base_non_movable(idx, logical, base)
     if blockers:
@@ -580,6 +593,16 @@ def ensure_capacity(idx, logical, need_mib, apply=False, pm=None):
     if not apply:
         return {"ok": True, "created": ["plan:%s+%d" % (logical, n)], "free_mib": round(free, 1)}
     pm = pm or _pm()
+    gg = getattr(pm, "_growth_gate", None)
+    if callable(gg):
+        try:
+            ok_g, info_g = gg(float(size) * min(n, 4))
+        except Exception as e:
+            ok_g, info_g = True, {"reason": repr(e)}
+        if not ok_g:
+            return {"ok": False, "created": [], "skipped": "growth_gate",
+                    "error": "memory pressure blocked grow: %s" % (
+                        (info_g or {}).get("reason") or "insufficient memory headroom")}
     keys = []
     for _ in range(min(n, 4)):
         key = slice_key(logical, next_slice_index(idx, logical))

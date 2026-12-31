@@ -311,6 +311,36 @@ class BuildHotfilesTests(unittest.TestCase):
         self.assertFalse(os.path.islink(p_cold), "仅写一次的冷产物不得被预热进显存")
         self.assertTrue(any(a[0] == p_hot and a[1] == "embed" for a in rep["actions"]))
 
+    def test_h27_long_idle_embedded_file_demotes_back_to_disk(self):
+        """H27：常驻显存的热文件长时间无写入（转为读多/冷）→ 差异写回物理基线并释放显存副本。"""
+        p, _ = self._hot("cold_after.rlib")
+        vroot = os.path.join(self.vram, ".build_hot")
+        self.m.tick(home=self.home, vroot=vroot, state_file=self.state)
+        st = self.m.load_state(self.state)
+        rec = st["files"][p]
+        target = rec["vram"]
+        with open(target, "wb") as f:
+            f.write(b"final-compiled-bytes")
+        rec["last_write"] = time.time() - self.m.IDLE_DEMOTE_SEC - 10
+        self.m.save_state(st, self.state)
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.assertTrue(any(a[0] == p and a[1] == "demote" and a[2] == "diff_written"
+                            for a in rep["actions"]), rep["actions"])
+        self.assertFalse(os.path.islink(p), "长时间冷文件应回物理盘释放显存")
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), b"final-compiled-bytes")
+        self.assertFalse(os.path.exists(target))
+        self.assertFalse(self.m.load_state(self.state)["files"].get(p, {}).get("vram"),
+                         "降层后记录不应再标记显存副本")
+        # 未超长空闲（仍在常驻窗口内）不回退
+        p2, _ = self._hot("still_warm.rlib")
+        self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        st2 = self.m.load_state(self.state)
+        st2["files"][p2]["last_write"] = time.time() - self.m.IDLE_FLUSH_SEC - 10
+        self.m.save_state(st2, self.state)
+        self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p2), "仅空闲 30min 的热文件应继续常驻显存等待下次编译")
+
     def test_h24_baseline_marker_prewarm_after_state_loss(self):
         """H24：状态文件记录丢失但磁盘残留 .wb_baseline（曾嵌入热文件）→ 显存空闲自动重新预热。"""
         p = os.path.join(self.build, "orphan.qcache")

@@ -2477,6 +2477,65 @@ class S2TierPolicyTests(unittest.TestCase):
             self._prod_swap_env(avail=5200.0, swap_used=900.0, pps_out=500.0)
             self.assertEqual(self.t.build_ram_budget_mib(), 0.0)
 
+    def test_t2_10_update_learn_ewma_persists_and_decays(self):
+        """T2-10：写速率 EWMA 必须跨采样回读（旧版误读不存在的 ewma 字段导致恒 0、热度只看 mtime）。"""
+        m = self.t
+        learn = {}
+        now = 1000.0
+        m.update_learn(learn, "/x", {"total_bytes": 100 * 1048576, "newest_mtime": 100.0}, now)
+        heat = m.update_learn(learn, "/x", {"total_bytes": 160 * 1048576, "newest_mtime": now + 1}, now + 60)
+        rec = learn["items"]["/x"]
+        self.assertEqual(heat, "hot")
+        self.assertGreater(rec["ewma_mib_min"], 1.0, rec)
+        m.update_learn(learn, "/x", {"total_bytes": 160 * 1048576, "newest_mtime": now + 1}, now + 120)
+        self.assertGreater(learn["items"]["/x"]["ewma_mib_min"], 0.5,
+                           "无新增写入时应按上次 EWMA 衰减，而不是回读缺失字段归零")
+
+    def test_t2_11_offload_ram_to_vram_moves_ram_entry(self):
+        """T2-11：RAM 层条目在显存有余量且无打开句柄时迁往显存（dry-run 不动盘）。"""
+        m = self.t
+        root = self.tmp
+        ramv = os.path.join(root, "ramvol")
+        vram = os.path.join(root, "vram")
+        target_ram = os.path.join(ramv, "_vramfb", "k1")
+        os.makedirs(target_ram, exist_ok=True)
+        with open(os.path.join(target_ram, "a.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        link = os.path.join(root, "src_k1")
+        os.symlink(target_ram, link)
+        state = os.path.join(root, "tier_state.json")
+        status = os.path.join(root, "tier_status.json")
+        with open(state, "w", encoding="utf-8") as f:
+            json.dump({"entries": {"k1": {"path": link, "category": "缓存", "tier": "ram",
+                                          "target": target_ram, "bytes": 4096, "status": "ok"}}}, f)
+        with open(status, "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True, "quota_mib": 1326,
+                       "used_mib": 100, "heartbeat": time.time()}, f)
+        env = {"WB_RAM_HOME": root, "WB_VRAM_MNT": vram, "WB_RAM_MNT": ramv,
+               "WB_VRAM_TIER_STATE": state, "WB_VRAM_TIER_STATUS": status}
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(m, "_managed_root", return_value="ram"), \
+             mock.patch.object(m, "_path_open_busy", return_value=False), \
+             mock.patch.object(m, "vram_free_mib", return_value=1000.0), \
+             mock.patch.object(m, "_shift_tier", return_value=(True, "ok")) as sh:
+            dry = m.offload_ram_to_vram(now=1000.0, dry_run=True)
+            self.assertEqual(len(dry["moved"]), 1)
+            self.assertFalse(sh.called)
+            rep = m.offload_ram_to_vram(now=1000.0)
+        self.assertEqual(len(rep["moved"]), 1, rep)
+        sh.assert_called_once_with(link, "k1", "ram", "vram")
+        st = json.load(open(state, encoding="utf-8"))
+        self.assertEqual(st["entries"]["k1"]["tier"], "vram")
+        # 显存余量不足时不迁移
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(m, "_managed_root", return_value="ram"), \
+             mock.patch.object(m, "_path_open_busy", return_value=False), \
+             mock.patch.object(m, "vram_free_mib", return_value=0.0), \
+             mock.patch.object(m, "_shift_tier", return_value=(True, "ok")) as sh2:
+            rep2 = m.offload_ram_to_vram(now=1000.0)
+        self.assertEqual(rep2.get("skipped"), "vram_full")
+        self.assertFalse(sh2.called)
+
     def test_t2_09_ram_demote_gate_uses_active_pressure_only(self):
         """T2-09：RAM 层热构建缓存降层只看活跃压力（pressure），不再被 swap 存量触发赶回物理盘。"""
         import inspect

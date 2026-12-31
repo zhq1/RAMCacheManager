@@ -2814,5 +2814,97 @@ class TestNoIndexMarker(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+class OnlineGrowAndPoolCleanupTests(unittest.TestCase):
+    """在线 slice 扩容 / 陈旧池清理 / 陈旧索引句柄回收（逐实例）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wb-pool-")
+        self.m = load_mod()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_pool_cleanup_prunes_stale_skeleton_keeps_real_files(self):
+        vol = os.path.join(self.tmp, "mb01")
+        os.makedirs(os.path.join(vol, "_pool", "unit", "_store", "Cache.db"))
+        real = os.path.join(vol, "_pool", "unit", "_store", "real")
+        os.makedirs(real)
+        with open(os.path.join(real, "f.bin"), "wb") as f:
+            f.write(b"data")
+        idx = {"volumes": {"mb01": {"status": "active", "mount": vol, "size_mib": 34}},
+               "targets": {
+                   "stale": {"vol_key": "mb01", "src": os.path.join(self.tmp, "no_src"),
+                             "dest": os.path.join(vol, "_pool", "unit", "_store", "Cache.db")},
+                   "keep": {"vol_key": "mb01", "src": os.path.join(self.tmp, "src2"),
+                            "dest": os.path.join(real, "f.bin")},
+                   "pooled": {"vol_key": "mb01", "pool": True, "src": "x",
+                              "dest": os.path.join(vol, "_pool", "unit")}}}
+        removed = self.m.prune_stale_pool_targets(idx)
+        self.assertEqual(removed, 1)
+        self.assertNotIn("stale", idx["targets"])
+        self.assertIn("keep", idx["targets"])
+        self.assertIn("pooled", idx["targets"])
+        self.assertFalse(os.path.exists(os.path.join(vol, "_pool", "unit", "_store", "Cache.db")))
+        self.assertTrue(os.path.isfile(os.path.join(real, "f.bin")),
+                        "有真实文件的 _pool 目录不得删除")
+
+    def test_is_own_slice_cases(self):
+        self.assertTrue(self.m._is_own_slice("system", "s_system_0"))
+        self.assertFalse(self.m._is_own_slice("system", "s_other_0"))
+        self.assertFalse(self.m._is_own_slice("system", "system"))
+        self.assertFalse(self.m._is_own_slice("system", "s_system_x"))
+
+    def test_switch_app_volume_overflow_goes_to_new_slice_without_resize(self):
+        base = os.path.join(self.tmp, "system")
+        slice_m = os.path.join(self.tmp, "s_system_0")
+        os.makedirs(base)
+        os.makedirs(slice_m)
+        src = os.path.join(self.tmp, "src_t1")
+        os.makedirs(src)
+        with open(os.path.join(src, "a.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        idx = {"volumes": {"system": {"status": "active", "mount": base, "size_mib": 96},
+                           "s_system_0": {"status": "active", "mount": slice_m, "size_mib": 64}},
+               "targets": {}}
+        m = self.m
+        calls = []
+        def fake_migrate(t, vol_key, idx=None, src_override=None):
+            calls.append((t["key"], vol_key))
+            idx["targets"][t["key"]] = {"key": t["key"], "vol_key": vol_key,
+                                        "src": t["src"], "dest": os.path.join(slice_m, t["key"]),
+                                        "size_mib": 4.0}
+            return {"ok": True, "size_mib": 4.0}
+        with mock.patch.object(m, "is_mounted", return_value=True), \
+             mock.patch.object(m, "free_mib", side_effect=lambda p: 0.5 if os.path.realpath(p) == os.path.realpath(base) else 60.0), \
+             mock.patch.object(m, "_tree_mib", return_value=4.0), \
+             mock.patch.object(m, "policies", return_value={"System": {"vol_key": "system", "size_mib": 16}}), \
+             mock.patch.object(m, "_online_slice_grow", return_value=["s_system_0"]) as og, \
+             mock.patch.object(m, "plan_creation_placement", side_effect=lambda idx, own, sizes, **kw: {k: own for k in sizes}), \
+             mock.patch.object(m, "migrate_target", side_effect=fake_migrate), \
+             mock.patch.object(m, "_ensure_app_volume", side_effect=AssertionError("不得走 resize_volume 整卷扩容")), \
+             mock.patch.object(m, "save_index"), mock.patch.object(m, "sync_finder_root"):
+            r = m.switch_app_volume("System", [{"key": "t1", "src": src, "app": "System"}], idx=idx)
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual(r.get("switched"), ["t1"])
+        self.assertEqual(calls, [("t1", "s_system_0")])
+        self.assertEqual(idx["targets"]["t1"]["vol_key"], "s_system_0")
+        self.assertTrue(og.called)
+        self.assertEqual(r["results"][0]["vol_key"], "s_system_0")
+
+    def test_reap_stale_indexer_handles_kills_only_whitelisted(self):
+        m = self.m
+        fake_lf = mock.Mock()
+        fake_lf.stale_indexer_pids.return_value = [(101, "CoreSpotlight"), (202, "Safari"), (303, "mds")]
+        killed = []
+        idx = {"volumes": {"system": {"status": "active", "mount": self.tmp}}, "targets": {}}
+        with mock.patch.object(m, "_lsof_mod", return_value=fake_lf), \
+             mock.patch.object(m, "is_mounted", return_value=True), \
+             mock.patch.object(m.os, "kill", side_effect=lambda pid, sig: killed.append((pid, sig))):
+            out = m.reap_stale_indexer_handles(idx)
+        self.assertEqual(sorted(p for p, _ in killed), [101, 303])
+        self.assertEqual(len(out), 2)
+        self.assertNotIn(202, [p for p, _ in killed])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -371,5 +371,21 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertEqual(rep2["executed"], [])
 
 
+    def test_u29_swap_active_overrides_stock_threshold(self):
+        """U29：显式 swap_active（活跃换页口径）决定增长门控；未提供时兼容存量阈值。"""
+        w_stale = U.unified_watermark([self._vol(size=100, used=20)], 600, 1474, 2300, 6000,
+                                      swap_active=False)
+        self.assertFalse(w_stale["block_ram_growth"])
+        self.assertFalse(w_stale["swap_active"])
+        w_active = U.unified_watermark([self._vol(size=100, used=20)], 600, 1474, 300, 6000,
+                                       swap_active=True)
+        self.assertTrue(w_active["block_ram_growth"])
+        w_low = U.unified_watermark([self._vol(size=100, used=20)], 600, 1474, 0, 500,
+                                    swap_active=False)
+        self.assertTrue(w_low["block_ram_growth"])
+        w_old = U.unified_watermark([self._vol(size=100, used=20)], 600, 1474, 700, 6000)
+        self.assertTrue(w_old["block_ram_growth"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

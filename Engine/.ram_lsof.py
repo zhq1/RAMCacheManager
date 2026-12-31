@@ -196,6 +196,73 @@ def paths(snap=None, now=None):
     return set((snap.get("all") or {}).keys())
 
 
+_LIBPROC = []
+
+
+def _libproc():
+    if _LIBPROC:
+        return _LIBPROC[0]
+    try:
+        import ctypes
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_name.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        lib.proc_name.restype = ctypes.c_int
+        _LIBPROC.append(lib)
+        return lib
+    except Exception:
+        _LIBPROC.append(None)
+        return None
+
+
+def pid_name(pid):
+    """进程短名（libproc proc_name）；失败返回空串。"""
+    lib = _libproc()
+    if lib is None:
+        return ""
+    try:
+        import ctypes
+        b = ctypes.create_string_buffer(64)
+        r = lib.proc_name(int(pid), b, 64)
+        return b.value.decode("utf-8", "ignore") if r > 0 else ""
+    except Exception:
+        return ""
+
+
+def stale_indexer_pids(root, snap=None):
+    """root 下持有『路径已不存在』陈旧句柄的进程 [(pid, comm)]。
+
+    典型：system_helpd 迁走后 CoreSpotlight 仍 pin 旧 index 文件句柄，令 RAM 卷永远 busy。
+    只返回陈旧句柄持有者（活句柄的进程不会出现在结果里）；进程名由调用方按白名单过滤。
+    """
+    snap = snapshot() if snap is None else snap
+    if not snap:
+        return []
+    roots = {str(root).rstrip("/") or "/"}
+    try:
+        roots.add(os.path.realpath(root).rstrip("/") or "/")
+    except OSError:
+        pass
+    out = {}
+    for path, pids in (snap.get("all") or {}).items():
+        if not any(_under(path, r) for r in roots):
+            continue
+        p = path[:-len(" (deleted)")] if path.endswith(" (deleted)") else path
+        try:
+            if os.path.exists(p):
+                continue  # 活句柄不视为陈旧
+        except OSError:
+            pass
+        for pid in (pids or ()):
+            try:
+                ip = int(pid)
+            except (TypeError, ValueError):
+                continue
+            if ip <= 1 or ip == os.getpid() or ip in out:
+                continue
+            out[ip] = pid_name(ip)
+    return [(ip, nm) for ip, nm in out.items() if nm]
+
+
 def reset_cache():
     """清除进程内缓存（测试用）。"""
     _CACHE.update({"ts": 0.0, "snap": None, "pid": os.getpid()})

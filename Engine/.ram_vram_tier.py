@@ -737,7 +737,8 @@ def update_learn(learn, path, profile, now):
         dt = max(1.0, now - prev_ts)
         growth = max(0, size - prev_size)
         mtime_adv = newest > prev_newest + 0.05
-        ewma_prev = float(prev.get("ewma") or 0.0)
+        # 兼容历史字段：旧版只写了 ewma_mib_min，从未回读导致 EWMA 恒 0（热度退化为只看 mtime）
+        ewma_prev = float(prev.get("ewma", prev.get("ewma_mib_min", 0.0)) or 0.0)
         if growth > 0 or mtime_adv:
             rate = (growth / 1048576.0) / (dt / 60.0)
             if growth == 0:
@@ -2056,6 +2057,60 @@ def _restore_to_physical(src, key, from_tier):
     if os.path.isdir(src_data):
         _remove_tree(src_data, rounds=25)  # 彻底清旧显存目标，避免大目录残留泄漏显存
     return True
+
+
+def offload_ram_to_vram(now=None, dry_run=False, max_items=2):
+    """RAM 高位 / VRAM 低位时把 RAM 层条目迁往显存：释放真实内存、利用空闲显存（RAM→VRAM 内存拷贝，0 盘写）。
+
+    只处理 vram_tier 状态中 tier=ram 的受管软链；有打开句柄/显存余量不足则跳过。
+    """
+    now = time.time() if now is None else float(now)
+    st = _load_state()
+    entries = st.get("entries") or {}
+    moved, errors = [], []
+    free = vram_free_mib()
+    if free <= 0:
+        return {"ok": True, "moved": moved, "errors": errors, "skipped": "vram_full"}
+    cands = []
+    for key, ent in entries.items():
+        if not isinstance(ent, dict) or ent.get("tier") != "ram":
+            continue
+        p = ent.get("path") or ""
+        if not p or not os.path.islink(p):
+            continue
+        try:
+            if _managed_root(p) != "ram":
+                continue
+            size = _dir_size(os.path.realpath(p)) / 1048576.0
+        except OSError:
+            continue
+        if _path_open_busy(p):
+            continue
+        cands.append((float(ent.get("bytes") or 0), key, p, ent, size))
+    cands.sort(key=lambda x: -x[0])
+    for _b, key, p, ent, size in cands[:max(1, int(max_items))]:
+        if size > free:
+            continue
+        if dry_run:
+            moved.append({"key": key, "path": p, "size_mib": round(size, 2), "dry_run": True})
+            continue
+        ok, why = _shift_tier(p, key, "ram", "vram")
+        if ok:
+            free = max(0.0, free - size)
+            meta = {k: ent.get(k) for k in ("vram_fit", "realtime", "heat", "reason", "auto", "dominant")}
+            _record(entries, key, p, ent.get("category") or "缓存", "vram", os.path.realpath(p),
+                    "ram_offloaded_vram", meta)
+            moved.append({"key": key, "path": p, "size_mib": round(size, 2)})
+        else:
+            errors.append((key, why))
+    if moved and not dry_run:
+        st["entries"] = entries
+        st["updated"] = now
+        try:
+            _atomic_write(state_path(), st)
+        except OSError:
+            pass
+    return {"ok": not errors, "moved": moved, "errors": errors}
 
 
 def _load_state():

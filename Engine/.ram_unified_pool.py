@@ -344,7 +344,7 @@ def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
 # ---------------------------------------------------------------- 统一水位线
 
 def unified_watermark(vols, vram_used_mib, vram_quota_mib, swap_used_mib=0.0,
-                      mem_avail_mib=0.0):
+                      mem_avail_mib=0.0, swap_active=None):
     """内存盘 + 显存盘统一水位线决策，返回可审计的动作门控。"""
     size = sum(max(0.0, float(v.get("size_mib") or 0)) for v in vols)
     used = sum(max(0.0, float(v.get("used_mib") or 0)) for v in vols)
@@ -354,6 +354,8 @@ def unified_watermark(vols, vram_used_mib, vram_quota_mib, swap_used_mib=0.0,
     swap = max(0.0, float(swap_used_mib or 0))
     mem = max(0.0, float(mem_avail_mib or 0))
     high = vram_ratio >= VRAM_HIGH_RATIO
+    # 增长门控：swap 只认活跃换页（swap_active 由 memguard 速率口径给出）；未提供时退回存量阈值（兼容旧调用/测试）
+    swap_block = (swap >= SWAP_CRITICAL_MIB) if swap_active is None else bool(swap_active)
     return {
         "ram_used_mib": round(used, 1), "ram_size_mib": round(size, 1),
         "ram_ratio": round(ram_ratio, 3),
@@ -366,7 +368,8 @@ def unified_watermark(vols, vram_used_mib, vram_quota_mib, swap_used_mib=0.0,
         "prefer_vram_for_large_cold": True,
         "shrink_ram_first": swap >= SWAP_TIGHT_MIB or ram_ratio >= RAM_HIGH_RATIO,
         "offload_ram_to_vram": ram_ratio >= RAM_HIGH_RATIO and vram_ratio <= VRAM_LOW_RATIO,
-        "block_ram_growth": swap >= SWAP_CRITICAL_MIB or (mem > 0 and mem < MEM_LOW_MIB),
+        "block_ram_growth": swap_block or (mem > 0 and mem < MEM_LOW_MIB),
+        "swap_active": None if swap_active is None else bool(swap_active),
     }
 
 
@@ -581,6 +584,14 @@ def run_once(apply=False, state_dir_override=None, now=None):
         lsof_snap = _lf.snapshot(now=now)
     except Exception:
         lsof_snap = None
+    if apply:
+        # 释放系统索引进程持有的陈旧句柄（文件已迁走/不存在），避免 mds/CoreSpotlight 长期 pin 住内存卷
+        try:
+            pm0 = _load_mod("wb_up_pm", ".ram_partitions.py")
+            if hasattr(pm0, "reap_stale_indexer_handles"):
+                pm0.reap_stale_indexer_handles()
+        except Exception:
+            pass
     busy_volumes = {}
     plans = []
     for p in pre_plans:
@@ -591,8 +602,12 @@ def run_once(apply=False, state_dir_override=None, now=None):
             busy_volumes[p["key"]] = n
             # 忙卷只记录忙退避，不能刷新 last_shrink 冷却（否则一直忙会永久推迟收缩）
             last_busy[p["key"]] = now
+    try:
+        swap_active = bool(tier.swap_pressure())
+    except Exception:
+        swap_active = None
     wm = unified_watermark(vols, vram.get("used_mib", 0), vram.get("quota_mib", 0),
-                           swap_used, mem_avail)
+                           swap_used, mem_avail, swap_active=swap_active)
     hot = write_hotspots(io_stats, proc_io)
     resolved = resolve_hotspot_paths(hot, base=base, vols=vols)
     wm["hot_build_roots"] = hot_roots_for_build(hot, resolved=resolved)
@@ -607,6 +622,14 @@ def run_once(apply=False, state_dir_override=None, now=None):
     if apply:
         # 卡顿防护：统一池不再做运行中整卷复制+卸载换卷（pm.resize_volume）；
         # 唯一执行器是小卷池：增长=新增 slice，收缩=迁空 slice/拆分 base，按小步增量执行。
+        # RAM 高位 + 显存低位：把 RAM 层冷缓存迁往显存（释放真实内存、利用空闲显存）
+        if wm.get("offload_ram_to_vram"):
+            try:
+                orep = tier.offload_ram_to_vram(now=now)
+                if orep.get("moved"):
+                    executed.append({"action": "offload_ram_to_vram", "moved": orep["moved"]})
+            except Exception as e:
+                executed.append({"ok": False, "error": "offload_ram_to_vram: %r" % (e,)})
         try:
             load_avg = float(os.getloadavg()[0])
         except Exception:

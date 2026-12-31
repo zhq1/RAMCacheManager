@@ -58,6 +58,9 @@ HOT_CACHE_BASENAMES = frozenset((
     "query-cache.bin", "dep-graph.bin", "dep-graph.part.bin", "work-products.bin",
 ))
 PREWARM_MIN_FREE_MIB = float(os.environ.get("WB_BUILD_HOT_PREWARM_MIN_FREE_MIB", "96"))
+# 常驻显存的热文件连续无写入超过此时长 → 判定已转为「读多/冷」：把差异写回物理基线并释放显存副本
+# （编译结束后不再被大量改写的产物回到磁盘，显存留给仍活跃的热写文件/其它消费者）。
+IDLE_DEMOTE_SEC = float(os.environ.get("WB_BUILD_HOT_IDLE_DEMOTE", "259200"))
 MAX_FILE_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_FILE_MIB", "256"))  # 单个热文件上限：增量 query-cache 可达 190MiB+
 TICK_MAX_FILES = int(os.environ.get("WB_BUILD_HOT_TICK_FILES", "200"))
 TICK_MAX_MIB = float(os.environ.get("WB_BUILD_HOT_TICK_MIB", "128"))
@@ -910,6 +913,20 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                     actions.append((path, "migrate", why_m))
                     continue
             if not is_idle(rec, now):
+                continue
+            if now - float(rec.get("last_write") or 0) >= IDLE_DEMOTE_SEC:
+                # 长时间无写入（读多/冷）：差异写回物理基线并恢复物理文件，释放显存副本
+                if dry_run:
+                    actions.append((path, "demote", "dry_run"))
+                    continue
+                ok, why = flush(path, rec, dry_run=False, restore=True)
+                (actions if ok else errors).append((path, "demote", why))
+                if ok:
+                    files.pop(path, None)
+                    dirty = True
+                    if lay in used:
+                        used[lay] = max(0.0, used[lay] - float(rec.get("size") or 0) / 1048576.0)
+                        count[lay] = max(0, count[lay] - 1)
                 continue
             if rec.get("flushed_sig") == [rec.get("size"), rec.get("mtime_ns")]:
                 continue  # 本轮空闲基线已同步，保留显存常驻不重复写盘

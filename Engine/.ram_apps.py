@@ -2482,6 +2482,16 @@ def partition_tick():
         return {"ok": True, "idle": True}
     healed = pm.heal_missing_volumes(idx)
     pm.ensure_target_dirs(idx)
+    # 清理旧版微块池空壳索引目标 + 向索引进程释放陈旧句柄（让内存卷可在线缩容/卸载）
+    try:
+        if pm.prune_stale_pool_targets(idx):
+            pm.save_index(idx)
+    except Exception:
+        pass
+    try:
+        pm.reap_stale_indexer_handles(idx)
+    except Exception:
+        pass
     sync = pm.reconcile_links(idx)
     # ensure_shared_volume 返回 registered=True 表示「当前已登记」而非「本轮新登记」；
     # 仅当此前未登记（新挂载/新发现）才算事件，否则共享卷挂载期间每轮 tick 都误判有事发生而刷日志。
