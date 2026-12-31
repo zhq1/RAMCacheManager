@@ -168,7 +168,7 @@ class BuildHotfilesTests(unittest.TestCase):
         # 显存仍不可写：恢复为物理文件，不嵌回，且历史 writes 不清零
         with mock.patch.object(self.m, "vram_active", return_value=False), \
                 mock.patch.object(self.m, "hot_root", return_value=(os.path.join(self.vram, "none"), "ram")):
-            rep = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
+            rep = self.m.tick(home=self.home, vroot=vroot, state_file=self.state, active_roots=[])
         self.assertTrue(any(a[1] == "restore" and a[2] == "restored" for a in rep["actions"]))
         self.assertTrue(os.path.isfile(p))
         self.assertFalse(os.path.islink(p))
@@ -176,8 +176,8 @@ class BuildHotfilesTests(unittest.TestCase):
         st2 = self.m.load_state(self.state)
         self.assertGreaterEqual(int(st2["files"][p]["writes"]), self.m.HOT_WRITE_COUNT,
                                 "显存丢失后必须保留热写历史，不能清零成冷文件")
-        # 显存恢复：自动预热回填显存（无需等待下一次编译改写）
-        rep2 = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
+        # 显存恢复 + 编译进程出现（active_roots 命中）：按需预热回填显存
+        rep2 = self.m.tick(home=self.home, vroot=vroot, state_file=self.state, active_roots=[self.build])
         self.assertTrue(os.path.islink(p), rep2["actions"])
         self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
 
@@ -306,7 +306,8 @@ class BuildHotfilesTests(unittest.TestCase):
             st["files"][p]["last_write"] = old
         self.m.save_state(st, self.state)
         vroot = os.path.join(self.vram, ".build_hot")
-        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state,
+                          active_roots=[self.build])
         self.assertTrue(os.path.islink(p_hot), rep["actions"])
         self.assertFalse(os.path.islink(p_cold), "仅写一次的冷产物不得被预热进显存")
         self.assertTrue(any(a[0] == p_hot and a[1] == "embed" for a in rep["actions"]))
@@ -323,7 +324,8 @@ class BuildHotfilesTests(unittest.TestCase):
             f.write(b"final-compiled-bytes")
         rec["last_write"] = time.time() - self.m.IDLE_DEMOTE_SEC - 10
         self.m.save_state(st, self.state)
-        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state,
+                          active_roots=[])
         self.assertTrue(any(a[0] == p and a[1] == "demote" and a[2] == "diff_written"
                             for a in rep["actions"]), rep["actions"])
         self.assertFalse(os.path.islink(p), "长时间冷文件应回物理盘释放显存")
@@ -338,7 +340,8 @@ class BuildHotfilesTests(unittest.TestCase):
         st2 = self.m.load_state(self.state)
         st2["files"][p2]["last_write"] = time.time() - self.m.IDLE_FLUSH_SEC - 10
         self.m.save_state(st2, self.state)
-        self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state,
+                    active_roots=[])
         self.assertTrue(os.path.islink(p2), "仅空闲 30min 的热文件应继续常驻显存等待下次编译")
 
     def test_h24_baseline_marker_prewarm_after_state_loss(self):
@@ -349,7 +352,8 @@ class BuildHotfilesTests(unittest.TestCase):
         with open(p + self.m.BASENAME_SUFFIX, "wb") as f:
             f.write(b"cache-v0")
         vroot = os.path.join(self.vram, ".build_hot")
-        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state,
+                          active_roots=[self.build])
         self.assertTrue(os.path.islink(p), rep["actions"])
         self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
         self.assertEqual(open(p, "rb").read(), b"cache-v1")
@@ -367,7 +371,8 @@ class BuildHotfilesTests(unittest.TestCase):
         self.m.save_state(st, self.state)
         self.assertEqual(st["files"][p]["writes"], 1)
         vroot = os.path.join(self.vram, ".build_hot")
-        rep = self.m.tick(home=self.home, now=now + 5, vroot=vroot, state_file=self.state)
+        rep = self.m.tick(home=self.home, now=now + 5, vroot=vroot, state_file=self.state,
+                          active_roots=[self.build])
         self.assertTrue(os.path.islink(p), rep["actions"])
         self.assertEqual(rep["prewarmed"], 1)
         # 普通冷文件（非内在缓存名、仅 1 次写入）仍不预热
@@ -377,7 +382,8 @@ class BuildHotfilesTests(unittest.TestCase):
         st = self.m.load_state(self.state)
         self.m.record_writes(st, cold, now=now)
         self.m.save_state(st, self.state)
-        self.m.tick(home=self.home, now=now + 6, vroot=vroot, state_file=self.state)
+        self.m.tick(home=self.home, now=now + 6, vroot=vroot, state_file=self.state,
+                    active_roots=[self.build])
         self.assertFalse(os.path.islink(cold))
 
     def test_h26_prewarm_pass_covers_records_beyond_scan_budget(self):
@@ -385,10 +391,50 @@ class BuildHotfilesTests(unittest.TestCase):
         p, _ = self._hot("deep.rlib")
         vroot = os.path.join(self.vram, ".build_hot")
         rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot,
-                          state_file=self.state, max_scan_files=0)
+                          state_file=self.state, max_scan_files=0, active_roots=[self.build])
         self.assertTrue(os.path.islink(p), rep["actions"])
         self.assertEqual(rep["prewarmed"], 1)
         self.assertEqual(rep["scanned"], 0)
+
+    def test_h28_no_build_process_means_no_prewarm_on_startup(self):
+        """H28：开机/重启后没有编译进程（active_roots=[]）→ 历史热文件不灌注显存（显存不被历史缓存占满）。"""
+        p, _ = self._hot("old_hot.rlib")
+        st = self.m.load_state(self.state)
+        st["files"][p]["last_write"] = time.time() - self.m.HOT_WINDOW_SEC - 600
+        self.m.save_state(st, self.state)
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state,
+                          active_roots=[])
+        self.assertEqual(rep["prewarmed"], 0)
+        self.assertFalse(os.path.islink(p), "无编译进程时不得把历史热文件预热进显存")
+        self.assertEqual(rep["hot_files"], 0)
+
+    def test_h29_active_build_roots_matches_process_cwd_and_ignores_idle(self):
+        """H29：有编译进程时只匹配其 cwd 所属构建根；无编译进程返回 []；cwd 不可用时退回最近写入根。"""
+        roots = ["/proj/a/target", "/proj/b/target"]
+        with mock.patch.object(self.m, "_build_processes",
+                               return_value=[(1, "cargo", "/proj/a")]), \
+             mock.patch.object(self.m, "_BUILD_PROC_CACHE", {"ts": 0.0, "procs": []}):
+            got = self.m.active_build_roots(roots, files={}, now=1000.0)
+        self.assertEqual(got, ["/proj/a/target"])
+        with mock.patch.object(self.m, "_build_processes", return_value=[]):
+            self.assertEqual(self.m.active_build_roots(roots, files={}, now=1000.0), [])
+        # 编译进程存在但 cwd 不可用（GUI 启动 cwd=/）：仅退回最近 180s 有写入的根，不灌注无关项目
+        files = {"/proj/b/target/debug/x.rlib": {"last_write": 950.0},
+                 "/proj/a/target/debug/old.rlib": {"last_write": 100.0}}
+        with mock.patch.object(self.m, "_build_processes",
+                               return_value=[(2, "rustc", "/")]):
+            got2 = self.m.active_build_roots(roots, files=files, now=1000.0)
+        self.assertEqual(got2, ["/proj/b/target"])
+        # 活跃根之外的 prewarm_ok 被拒绝
+        rec = {"writes": 5, "last_write": 999.0}
+        self.assertFalse(self.m.prewarm_ok(rec, "/proj/a/target/x.rlib", now=1000.0,
+                                           active_roots=["/proj/b/target"]))
+        self.assertTrue(self.m.prewarm_ok(rec, "/proj/b/target/x.rlib", now=1000.0,
+                                          active_roots=["/proj/b/target"]))
+        self.assertFalse(self.m.prewarm_ok(rec, "/proj/b/target/x.rlib", now=1000.0,
+                                           active_roots=[]))
+
 
 class S3HotPolicyTests(unittest.TestCase):
     """高频写小文件内存盘优先、限额收口、关机差异回写逐实例回归。"""

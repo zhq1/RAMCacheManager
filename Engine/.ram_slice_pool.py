@@ -284,9 +284,18 @@ def _busy(mount):
 
 
 def _is_micro_pool_entry(t):
-    """微块池/_pool/_borrow 内容由 .ram_blocks/.ram_partitions 管理，切片迁移不得触碰。"""
+    """微块池/_pool 存储内容由 .ram_blocks/.ram_partitions 管理，切片迁移不得触碰。
+
+    _borrow 下的普通托管目标（borrowed_from 为空、有 src 软链）是已迁移的借用目标，
+    可以像普通目标一样原子迁移到新 slice（mb01 等卷的收缩依赖它）；只有真正带
+    borrowed_from 借约或 pool 标记的条目才排除。
+    """
     dest = str((t or {}).get("dest") or "")
-    return bool((t or {}).get("pool")) or "/_pool/" in dest or "/_borrow/" in dest or dest.endswith("/_pool")
+    if bool((t or {}).get("pool")) or "/_pool/" in dest or dest.endswith("/_pool"):
+        return True
+    if "/_borrow/" in dest or dest.endswith("/_borrow"):
+        return bool((t or {}).get("borrowed_from"))
+    return False
 
 
 def _base_targets(idx, logical, base):
@@ -342,6 +351,20 @@ def _base_non_movable(idx, logical, base):
             continue
         if dp.startswith(bm + os.sep):
             allowed.add(dp[len(bm) + 1:].split(os.sep, 1)[0])
+    # 可迁移目标 dest 的绝对路径集合：_pool/_borrow 下被托管目标覆盖的真实文件可随目标迁移，不算阻断
+    managed_dests = []
+    for t in (idx.get("targets") or {}).values():
+        if not isinstance(t, dict) or t.get("pool"):
+            continue
+        d = str(t.get("dest") or "")
+        if not d:
+            continue
+        try:
+            dp = os.path.realpath(d)
+        except OSError:
+            dp = os.path.abspath(d)
+        if dp.startswith(bm + os.sep):
+            managed_dests.append(dp)
     blockers = []
     try:
         entries = os.listdir(bm)
@@ -351,13 +374,18 @@ def _base_non_movable(idx, logical, base):
         if name in _BASE_NOISE:
             continue
         if name in ("_pool", "_borrow"):
-            # 仅当遗留池目录里仍有真实文件才阻断；空骨架/纯空目录可随 base 一并卸载
-            has = False
-            for _dp2, _dn2, fns2 in os.walk(os.path.join(bm, name), followlinks=False):
-                if fns2:
-                    has = True
+            # 仅当池目录里仍有「不属于任何可迁移目标」的真实文件才阻断；
+            # 空骨架/纯空目录/全部由 _borrow 目标覆盖（如 mb01 的 QQ 目标）可随 base 卸载
+            unmanaged = False
+            for dp2, _dn2, fns2 in os.walk(os.path.join(bm, name), followlinks=False):
+                for fn2 in fns2:
+                    fp = os.path.realpath(os.path.join(dp2, fn2))
+                    if not any(fp == d or fp.startswith(d + os.sep) for d in managed_dests):
+                        unmanaged = True
+                        break
+                if unmanaged:
                     break
-            if has:
+            if unmanaged:
                 blockers.append(name)
             continue
         if name in allowed:

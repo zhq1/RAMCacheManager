@@ -607,17 +607,147 @@ def is_idle(rec, now=None, idle_sec=IDLE_FLUSH_SEC):
     return now - float(rec.get("last_write") or 0) >= idle_sec
 
 
-def prewarm_ok(rec, path, now=None):
-    """显存空闲/恢复后是否可把历史热编译产物预热常驻显存。
+# 活跃编译进程识别：只用于「调用编译时按需预热」——开机/重启程序无编译进程时绝不灌注历史缓存
+BUILD_PROC_NAMES = frozenset((
+    "cargo", "rustc", "rustdoc", "rust-lld",
+    "go", "compile", "link", "asm",
+    "gcc", "g++", "cc", "c++", "clang", "clang++", "clang-cl",
+    "ld", "ld64", "lld", "lld-link", "ar", "libtool",
+    "ninja", "make", "gmake", "cmake", "scons", "bazel", "buck2",
+    "swiftc", "swift-frontend", "xcodebuild",
+    "javac", "kotlinc", "gradle", "mvn", "dotnet", "msbuild",
+    "tsc", "esbuild", "webpack", "rollup", "vite",
+))
+_BUILD_PROC_CACHE = {"ts": 0.0, "procs": []}
+_LIBPROC = []
+
+
+def _libproc():
+    if _LIBPROC:
+        return _LIBPROC[0]
+    try:
+        import ctypes
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                     ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _LIBPROC.append(lib)
+    except Exception:
+        _LIBPROC.append(None)
+    return _LIBPROC[0]
+
+
+def _build_processes(now=None, ttl=2.0):
+    """当前活跃的编译进程 [(pid, comm, cwd)]；无/不可用返回 []。"""
+    now = time.time() if now is None else float(now)
+    if now - float(_BUILD_PROC_CACHE["ts"] or 0) < ttl:
+        return list(_BUILD_PROC_CACHE["procs"])
+    out = []
+    lib = _libproc()
+    if lib is not None:
+        try:
+            import ctypes
+            n = lib.proc_listpids(1, 0, None, 0)
+            if n > 0:
+                buf = (ctypes.c_uint32 * (n // 4 + 64))()
+                got = lib.proc_listpids(1, 0, buf, ctypes.sizeof(buf))
+                for i in range(max(0, got // 4)):
+                    pid = buf[i]
+                    if pid <= 0 or pid == os.getpid():
+                        continue
+                    pb = ctypes.create_string_buffer(4096)
+                    if lib.proc_pidpath(pid, pb, 4096) <= 0:
+                        continue
+                    comm = pb.value.decode("utf-8", "ignore")
+                    base = os.path.basename(comm)
+                    if base not in BUILD_PROC_NAMES:
+                        continue
+                    cwd = ""
+                    cb = (ctypes.c_ubyte * 4096)()
+                    if lib.proc_pidinfo(pid, 9, 0, cb, ctypes.sizeof(cb)) > 0:
+                        raw = bytes(cb)
+                        seg = raw[152:].split(b"\0", 1)[0]
+                        try:
+                            cwd = seg.decode("utf-8", "ignore")
+                        except Exception:
+                            cwd = ""
+                        if not cwd.startswith("/"):
+                            cwd = ""
+                    out.append((int(pid), base, cwd))
+        except Exception:
+            out = []
+    _BUILD_PROC_CACHE.update({"ts": now, "procs": list(out)})
+    return list(out)
+
+
+def active_build_roots(roots, files=None, now=None):
+    """存在活跃编译进程时返回其对应的构建根目录；无编译进程返回 []。
+
+    编译进程 cwd 匹配：root 在 cwd 下（cargo 在项目根执行 → target 在 cwd 下）或
+    cwd 在 root 下（编译子进程在 target 内）。cwd 不可用/不匹配时退回最近 180s 内
+    有写入的根（仍要求存在编译进程）。绝不在无编译进程时预热历史缓存。
+    """
+    now = time.time() if now is None else float(now)
+    roots = [os.path.abspath(r).rstrip("/") for r in (roots or []) if r]
+    if not roots:
+        return []
+    procs = _build_processes(now=now)
+    if not procs:
+        return []
+    home = os.path.abspath(HOME).rstrip("/")
+    skip = {"/", "/Users", "/private", "/tmp", "/var", home, os.path.dirname(home)}
+    cwds = []
+    for _pid, _comm, cwd in procs:
+        if not cwd:
+            continue
+        c = os.path.abspath(cwd).rstrip("/")
+        if not c or c in skip:
+            continue
+        cwds.append(c)
+    active = set()
+    for cwd in cwds:
+        # 只在 cwd 自身层级匹配：root 在 cwd 下（cargo 在项目根执行）或 cwd 在 root 下（编译子进程在 target 内）。
+        # 一个 cwd 同时命中多个 root 说明它是多个项目的公共父目录（如 WorkBuddy/），不据此全量预热。
+        hits = [r for r in roots if r == cwd or r.startswith(cwd + "/") or cwd.startswith(r + "/")]
+        if len(hits) == 1:
+            active.add(hits[0])
+    if not active:
+        cut = now - 180.0
+        for path, rec in (files or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            if float(rec.get("last_write") or 0) < cut:
+                continue
+            ap = os.path.abspath(path)
+            for r in roots:
+                if ap == r or ap.startswith(r + "/"):
+                    active.add(r)
+    return sorted(active)
+
+
+def prewarm_ok(rec, path, now=None, active_roots=None):
+    """当前是否可把历史热编译产物预热常驻显存（按需：仅编译调用时）。
 
     依据：文件旁存在 .wb_baseline（此前已嵌入过 → 确认是热写产物），或写入次数达热阈值
-    且最近 PREWARM_MAX_AGE_SEC 内仍有写入。预热后文件软链指向显存，下一次编译首次改写
-    即直接落显存；显存丢失时已由 restore 从基线无写盘恢复，并在下一轮自动回填。
+    且最近 PREWARM_MAX_AGE_SEC 内仍有写入。active_roots 非 None 时要求 path 位于活跃
+    编译根目录下（空列表 = 无编译活动 → 不预热）；预热后文件软链指向显存，下一次编译
+    首次改写即直接落显存；显存丢失时已由 restore 从基线无写盘恢复。
     """
     if os.environ.get("WB_BUILD_HOT_PREWARM", "1") == "0":
         return False
     if not isinstance(rec, dict):
         return False
+    if active_roots is not None:
+        roots = [os.path.abspath(r).rstrip("/") for r in active_roots if r]
+        if not roots:
+            return False
+        ap = os.path.abspath(path)
+        if not any(ap == r or ap.startswith(r + "/") for r in roots):
+            return False
     try:
         baseline = rec.get("baseline") or (path + BASENAME_SUFFIX)
         if os.path.isfile(baseline):
@@ -843,7 +973,7 @@ def _refresh_embedded(rec, target, now):
 
 
 def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state_file=None,
-         imp=None, max_scan_files=12000, ram_volumes=None):
+         imp=None, max_scan_files=12000, ram_volumes=None, active_roots=None):
     """一轮文件级差异化调度。返回摘要 dict。绝不抛出。"""
     now = time.time() if now is None else now
     explicit_vroot = vroot is not None
@@ -961,18 +1091,30 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         files.pop(path, None)
         dirty = True
 
-    # 1b) 预热常驻：显存空闲或显存重建后，把历史热文件（此前嵌入过/写入多次/增量编译内在缓存）
-    #     提前放回显存。这样显存不再空转，下一次编译的首次改写直接经软链落显存、不先写物理盘。
+    # 1b) 按需预热：仅在检测到活跃编译进程时，把对应构建根目录下的历史热文件放回显存
+    #     （下一次编译首次改写直接经软链落显存，不先写物理盘）。开机/重启程序/空闲期间
+    #     没有编译进程 → active_roots 为空 → 不灌注任何历史缓存，显存留给真实需要。
     #     按最近写入优先，受显存热层预算与单轮限额约束；不改变物理文件语义。
+    try:
+        roots = _dedupe_roots(discover_build_dirs(home=home, extra_roots=extra_roots))
+    except Exception:
+        roots = []
+    if active_roots is None:
+        try:
+            active_roots = active_build_roots(roots, files=files, now=now)
+        except Exception:
+            active_roots = []
+    else:
+        active_roots = [os.path.abspath(r) for r in active_roots if r]
     seen = set()
     prewarm_n = 0
-    if active:
+    if active and active_roots:
         try:
             pre_cands = []
             for path, rec in files.items():
                 if not isinstance(rec, dict) or rec.get("vram"):
                     continue
-                if not prewarm_ok(rec, path, now):
+                if not prewarm_ok(rec, path, now, active_roots=active_roots):
                     continue
                 try:
                     if os.path.islink(path) or not os.path.isfile(path):
@@ -1020,7 +1162,6 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     #    小体积高频写→内存盘，其余（大体积/增量会话）→显存优先。
     scanned = 0
     try:
-        roots = _dedupe_roots(discover_build_dirs(home=home, extra_roots=extra_roots))
         for path, st in iter_build_artifacts(roots, max_files=max_scan_files, imp=imp, seen_out=seen):
             scanned += 1
             rec0 = files.get(path)
@@ -1031,7 +1172,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                 dirty = True
             rec = files.get(path)
             hot_now = is_hot(rec, now)
-            if not hot_now and not prewarm_ok(rec, path, now):
+            if not hot_now and not prewarm_ok(rec, path, now, active_roots=active_roots):
                 continue
             size_mib = st.st_size / 1048576.0
             if size_mib <= 0 or size_mib > MAX_FILE_MIB:

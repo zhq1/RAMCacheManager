@@ -83,6 +83,23 @@ SKIP_WALK_NAMES = frozenset((
 
 _DISCOVER_CACHE = {"ts": 0.0, "paths": []}
 
+# 浏览器退出后自动释放：无浏览器进程持续该时长 → 清理缓存条目并卸载空卷（缓存可再生）
+RELEASE_IDLE_SEC = float(os.environ.get("WB_BROWSER_RELEASE_IDLE_SEC", "60"))
+# 卷结构：base 固定小容量 + 按需/按学习值预创建的 slice（每个 ≤SLICE_MAX_MIB）。
+# 少量常驻应用条目（如 Electron GPU 缓存）只 pin 住所在小卷，其余空卷可独立释放，
+# 避免旧版单个 408MiB 大 base 被一个句柄 pin 住就永远无法释放。
+BASE_VOL_MIB = int(os.environ.get("WB_BROWSER_BASE_MIB", "64"))
+SLICE_MAX_MIB = int(os.environ.get("WB_BROWSER_SLICE_MIB", "128"))
+_BROWSER_PROC_CACHE = {"ts": 0.0, "val": None}
+_LIBPROC = []
+_LSOF_MOD_CACHE = []
+
+# Chromium 系浏览器进程应用名关键词（browser 卷只承载 Chromium 内核缓存；用于判断
+# “浏览器是否都已退出”。Firefox/Safari 等不使用这些缓存叶子，不参与阻塞释放）
+BROWSER_APP_KEYWORDS = (
+    "chrome", "chromium", "microsoft edge", "brave", "vivaldi", "opera", "yandex",
+)
+
 
 # ------------------------------------------------------------------ 路径/状态
 
@@ -289,41 +306,50 @@ def _create_volume(key, size_mib):
     return r
 
 
+def _next_slice_key(idx):
+    n = 0
+    for k in (idx.get("volumes") or {}):
+        if k.startswith("s_%s_" % VOL_KEY) and str(k).rsplit("_", 1)[-1].isdigit():
+            try:
+                n = max(n, int(k.rsplit("_", 1)[-1]) + 1)
+            except ValueError:
+                pass
+    return "s_%s_%d" % (VOL_KEY, n)
+
+
+def _slice_keys(idx):
+    return sorted(k for k in (idx.get("volumes") or {})
+                  if k.startswith("s_%s_" % VOL_KEY) and str(k).rsplit("_", 1)[-1].isdigit())
+
+
 def ensure_volume(pending_mib=0.0):
-    """确保浏览器缓存卷存在；返回可用挂载点列表。"""
+    """确保浏览器缓存卷存在；返回可用挂载点列表。
+
+    新结构：固定小 base（≤BASE_VOL_MIB=64MiB），其余容量由 _grow_slice 按实际待迁移目录
+    大小按需追加 slice（单个目录需要多大就建多大，预算内）。这样：
+      * 少量常驻应用条目（如 Electron GPU 缓存）最多 pin 住 64MiB base，不会锁死大卷；
+      * 浏览器退出后清空条目即可逐个卸载释放，下次启动按需重建，无需一次预分配 408MiB。
+    """
     mounts = volume_mounts()
     if mounts:
         return mounts
     budget = float(_total_budget_mib())
-    pending = float(pending_mib or 0)
-    has_state = bool(((_load_state().get("entries") or {})))
-    learned = 0.0
-    try:
-        pm = _pm()
-        fn = getattr(pm, "learned_initial_mib", None)
-        if callable(fn):
-            learned = float(fn(VOL_KEY, ceiling_mib=int(budget)) or 0.0)
-    except Exception:
-        learned = 0.0
-    if pending >= 16.0 or has_state:
-        # 缓存卷按总预算一次到位（避免迁移中途 ENOSPC 反复重建）；待迁移总量很少时从最小档起步
-        need = pending * 1.2 + 64.0 if pending >= 16.0 else budget
-        size = int(min(budget, max(MIN_VOL_MIB, math.ceil(need / 8.0) * 8)))
-    else:
-        size = int(min(budget, MIN_VOL_MIB))
-    if learned > 0:
-        # 多次历史学习值预创建：预算内预置接近实际需求的容量，避免从最小卷反复增长/换卷
-        size = int(min(budget, max(size, math.ceil(learned / 8.0) * 8)))
-    r = _create_volume(VOL_KEY, size)
+    base_size = int(min(budget, max(16, BASE_VOL_MIB)))
+    r = _create_volume(VOL_KEY, base_size)
     if not r or not r.get("ok"):
         _log("BROWSER_VOL_CREATE_FAIL %s" % ((r or {}).get("error") if isinstance(r, dict) else r))
         return []
-    _log("BROWSER_VOL_CREATED size=%dMiB mount=%s" % (size, (r.get("volume") or {}).get("mount")))
+    _log("BROWSER_VOL_CREATED size=%dMiB mount=%s" % (base_size, (r.get("volume") or {}).get("mount")))
+    _MOUNTS_CACHE["ts"] = 0.0
     return volume_mounts()
 
 
 def _grow_slice(need_mib):
-    """总预算内追加 s_browser_N slice（不换卷、不卸载，增量扩容）。"""
+    """总预算内追加一个按需大小的 s_browser_N slice（不换卷、不卸载）；返回新挂载点。
+
+    单个待迁移目录可能大于普通 slice：直接按 need+预留 建一个足够容纳它的 slice，
+    避免大目录（如 344MiB 的 session Cache）永远 no_space 无法加速。
+    """
     mounts = volume_mounts()
     allocated = 0.0
     for m in mounts:
@@ -335,25 +361,19 @@ def _grow_slice(need_mib):
     if remain < 16.0:
         return None
     want = max(16.0, float(need_mib or 0) + RESERVE_PER_DIR_MIB)
-    size = int(min(64.0, remain, max(16.0, math.ceil(want / 16.0) * 16.0)))
+    size = int(min(remain, max(16.0, math.ceil(want / 16.0) * 16.0)))
     if size < 16:
         return None
     try:
         idx = _pm().load_index()
     except Exception:
         return None
-    n = 0
-    for k in (idx.get("volumes") or {}):
-        if k.startswith("s_%s_" % VOL_KEY) and str(k).rsplit("_", 1)[-1].isdigit():
-            try:
-                n = max(n, int(k.rsplit("_", 1)[-1]) + 1)
-            except ValueError:
-                pass
-    key = "s_%s_%d" % (VOL_KEY, n)
+    key = _next_slice_key(idx)
     r = _create_volume(key, size)
     if not r or not r.get("ok"):
         return None
     _log("BROWSER_VOL_SLICE_CREATED %s %dMiB" % (key, size))
+    _MOUNTS_CACHE["ts"] = 0.0
     return (r.get("volume") or {}).get("mount")
 
 
@@ -601,9 +621,26 @@ def _tree_size_mib(path):
 
 
 def _open_paths():
-    """一次 lsof 快照；返回打开路径集合；探测失败返回 None（保守视为全忙）。"""
+    """一次 lsof 快照（复用共享 .ram_lsof 缓存）；返回打开路径集合；失败返回 None（保守视为全忙）。"""
     if os.environ.get("WB_BROWSER_SKIP_LSOF") == "1":
         return set()
+    try:
+        p = os.path.join(HERE, ".ram_lsof.py")
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+        lf = None
+        if _LSOF_MOD_CACHE and _LSOF_MOD_CACHE[0] == sig:
+            lf = _LSOF_MOD_CACHE[1]
+        else:
+            spec = importlib.util.spec_from_file_location("wb_browser_lsof", p)
+            lf = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(lf)
+            _LSOF_MOD_CACHE[:] = [sig, lf]
+        got = lf.paths()
+        if got is not None:
+            return got
+    except Exception:
+        pass
     lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else (shutil.which("lsof") or "lsof")
     try:
         r = subprocess.run([lsof, "-n", "-P", "-F", "pn"], stdout=subprocess.PIPE,
@@ -615,6 +652,204 @@ def _open_paths():
         if line.startswith("n/"):
             paths.add(line[1:])
     return paths
+
+
+def _libproc():
+    if _LIBPROC:
+        return _LIBPROC[0]
+    try:
+        import ctypes
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        _LIBPROC.append(lib)
+    except Exception:
+        _LIBPROC.append(None)
+    return _LIBPROC[0]
+
+
+def _browser_proc_match(path):
+    if not path:
+        return False
+    if ".app/" in path:
+        app = path.split(".app/", 1)[0].rsplit("/", 1)[-1].lower()
+    else:
+        app = os.path.basename(path).lower()
+    if app == "arc" or app.startswith("arc "):
+        return True
+    return any(k in app for k in BROWSER_APP_KEYWORDS)
+
+
+def browser_running(now=None, ttl=2.0):
+    """是否有浏览器进程在运行；True/False，检测不可用返回 None（保守按运行中处理）。"""
+    now = time.time() if now is None else float(now)
+    if (now - float(_BROWSER_PROC_CACHE["ts"] or 0) < ttl
+            and _BROWSER_PROC_CACHE["val"] is not None):
+        return _BROWSER_PROC_CACHE["val"]
+    lib = _libproc()
+    if lib is None:
+        return None
+    val = None
+    try:
+        import ctypes
+        n = lib.proc_listpids(1, 0, None, 0)
+        if n <= 0:
+            val = False
+        else:
+            buf = (ctypes.c_uint32 * (n // 4 + 64))()
+            got = lib.proc_listpids(1, 0, buf, ctypes.sizeof(buf))
+            val = False
+            for i in range(max(0, got // 4)):
+                pid = buf[i]
+                if pid <= 0 or pid == os.getpid():
+                    continue
+                pb = ctypes.create_string_buffer(4096)
+                if lib.proc_pidpath(pid, pb, 4096) <= 0:
+                    continue
+                if _browser_proc_match(pb.value.decode("utf-8", "ignore")):
+                    val = True
+                    break
+    except Exception:
+        val = None
+    _BROWSER_PROC_CACHE.update({"ts": now, "val": val})
+    return val
+
+
+def _entry_busy(open_paths, src, dest):
+    probes = [os.path.abspath(src)] if src else []
+    if dest:
+        probes.append(os.path.abspath(dest))
+    for op in open_paths:
+        for pr in probes:
+            if op == pr or op.startswith(pr + os.sep):
+                return True
+    return False
+
+
+def _release_empty_volumes(entries, open_paths, dry_run=False):
+    """卸载没有任何登记条目、且无打开句柄的 browser 卷（先 slice 后 base）。"""
+    out = []
+    try:
+        pm = _pm()
+        idx = pm.load_index()
+    except Exception:
+        return out
+    keys = []
+    for k, rec in (idx.get("volumes") or {}).items():
+        if not isinstance(rec, dict) or rec.get("status") != "active":
+            continue
+        if k == VOL_KEY or k in _slice_keys(idx):
+            keys.append(k)
+    keys.sort(key=lambda k: (k == VOL_KEY, k))
+    for key in keys:
+        rec = (idx.get("volumes") or {}).get(key) or {}
+        mnt = rec.get("mount") or ""
+        if not mnt:
+            continue
+        has_entries = any(
+            isinstance(r, dict) and _under(str(r.get("dest") or ""), [mnt])
+            for r in (entries or {}).values())
+        if has_entries:
+            continue
+        busy = any(op == mnt or op.startswith(mnt + os.sep) for op in open_paths)
+        if busy:
+            out.append({"key": key, "skipped": "busy"})
+            continue
+        if dry_run:
+            out.append({"key": key, "plan": True})
+            continue
+        try:
+            r = pm.detach_volume(key, idx)
+        except Exception as e:
+            r = {"ok": False, "error": repr(e)}
+        if r and r.get("ok"):
+            out.append({"key": key, "released": True})
+            _MOUNTS_CACHE["ts"] = 0.0
+        else:
+            out.append({"key": key, "error": (r or {}).get("error", "detach failed")})
+    return out
+
+
+def release_idle(now=None, dry_run=False, max_entries=80):
+    """浏览器全部退出后自动释放空间。
+
+    - 有浏览器进程（或检测不可用）→ 不清理，仅记录最近活跃时间；
+    - 无浏览器进程持续 RELEASE_IDLE_SEC → 清理所有无打开句柄的缓存条目（恢复空物理目录、
+      删除内存盘副本；缓存可再生）；有句柄条目保留（pinned）；
+    - 卷内已无条目且无打开句柄 → 卸载并 detach（释放真实内存），下次浏览器启动再按学习值重建。
+    """
+    now = time.time() if now is None else float(now)
+    out = {"released": [], "pinned": [], "volumes": [], "errors": [],
+           "browser_running": None, "skipped": ""}
+    running = browser_running(now=now)
+    out["browser_running"] = running
+    st = _load_state()
+    entries = st.setdefault("entries", {})
+    if running is None:
+        out["skipped"] = "detect_unavailable"
+        return out
+    if running:
+        prev = float(st.get("last_browser_alive") or 0.0)
+        if "last_browser_alive" not in st or now - prev >= 5.0:
+            st["last_browser_alive"] = now
+            _save_state(st)
+        out["skipped"] = "browser_running"
+        return out
+    last_alive = float(st.get("last_browser_alive") or st.get("updated") or 0.0)
+    if last_alive > 0 and now - last_alive < RELEASE_IDLE_SEC:
+        out["skipped"] = "idle_wait"
+        return out
+    open_paths = _open_paths()
+    if open_paths is None:
+        out["skipped"] = "open_detect_unavailable"
+        return out
+    changed = False
+    released_n = 0
+    for src, rec in list(entries.items()):
+        if released_n >= int(max_entries):
+            break  # 分批清理，避免一次 tick 删除过多缓存目录造成调度停顿；下轮继续
+        if not isinstance(rec, dict):
+            entries.pop(src, None)
+            changed = True
+            continue
+        dest = str(rec.get("dest") or "")
+        if not os.path.islink(src):
+            entries.pop(src, None)
+            out["released"].append({"src": src, "reason": "not_link"})
+            changed = True
+            continue
+        if _entry_busy(open_paths, src, dest):
+            out["pinned"].append(src)
+            continue
+        if dest and os.path.isdir(dest) and RECENT_WRITE_SEC > 0:
+            try:
+                if now - os.stat(dest).st_mtime < RECENT_WRITE_SEC:
+                    out["pinned"].append(src)
+                    continue
+            except OSError:
+                pass
+        if dry_run:
+            out["released"].append({"src": src, "dry_run": True})
+            continue
+        try:
+            os.unlink(src)
+            os.makedirs(src, exist_ok=True)
+            if dest and os.path.isdir(dest):
+                _remove_tree(dest)
+            entries.pop(src, None)
+            changed = True
+            released_n += 1
+            out["released"].append({"src": src})
+        except OSError as e:
+            out["errors"].append({"src": src, "error": repr(e)})
+    if changed and not dry_run:
+        st["entries"] = entries
+        st["updated"] = now
+        _save_state(st)
+    out["volumes"] = _release_empty_volumes(entries, open_paths, dry_run=dry_run)
+    return out
 
 
 def _is_busy(src, open_paths, now):
@@ -990,6 +1225,17 @@ def tick(now=None, dry_run=False, max_items=40, max_move_mib=192.0, refresh=Fals
             summ["trim"].append(r)
             _log("BROWSER_TRIM_HIGH %s deleted=%s freed=%.1fMiB" % (
                 r["mount"], r["deleted"], r["freed_mib"]))
+    # 浏览器退出后自动释放：无浏览器进程持续 RELEASE_IDLE_SEC → 清理无句柄缓存并卸载空卷
+    rel = release_idle(now=now, dry_run=dry_run)
+    if rel.get("released") or rel.get("volumes") or rel.get("pinned") or rel.get("skipped") not in ("", "browser_running"):
+        summ["release"] = rel
+        if rel.get("released"):
+            _log("BROWSER_RELEASE released=%d pinned=%d volumes=%s" % (
+                len(rel.get("released") or []), len(rel.get("pinned") or []),
+                ",".join(str(v.get("key")) for v in (rel.get("volumes") or []) if v.get("released"))))
+    if rel.get("browser_running") is False:
+        # 浏览器未运行：不新建卷、不迁移新缓存（等浏览器再次启动后按需纳管），避免退出后又被重建
+        return summ
     cands = discover_candidates(now=now, refresh=refresh)
     try:
         summ["stale_baks"] = _cleanup_stale_tier_baks(cands)
@@ -1178,7 +1424,9 @@ def status():
         except OSError:
             pass
     return {"ok": True, "volumes": vols, "entries": len(st.get("entries") or {}),
-            "state": st}
+            "browser_running": browser_running(),
+            "release_idle_sec": RELEASE_IDLE_SEC,
+            "base_vol_mib": BASE_VOL_MIB, "state": st}
 
 
 def main():

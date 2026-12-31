@@ -530,5 +530,45 @@ class SlicePoolTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(bm, "_pool")))
 
 
+    def test_s27_borrow_managed_targets_migrate_and_unblock_base_shrink(self):
+        """S27：_borrow 下 borrowed_from 为空的普通托管目标可随 base 迁移并解除阻断；真借约仍排除。"""
+        bm = os.path.join(self.tmp, "system")
+        self.idx["volumes"]["system"]["mount"] = bm
+        qq_dest = os.path.join(bm, "_borrow", "QQ", "qq_caches")
+        os.makedirs(qq_dest, exist_ok=True)
+        with open(os.path.join(qq_dest, "f.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        t1_dest = os.path.join(bm, "t1")
+        os.makedirs(t1_dest, exist_ok=True)
+        with open(os.path.join(t1_dest, "f.bin"), "wb") as f:
+            f.write(b"y" * 4096)
+        src1 = os.path.join(self.tmp, "link_t1")
+        src2 = os.path.join(self.tmp, "link_qq")
+        os.symlink(t1_dest, src1)
+        os.symlink(qq_dest, src2)
+        self.idx["targets"] = {
+            "t1": {"key": "t1", "vol_key": "system", "src": src1, "dest": t1_dest,
+                   "size_mib": 1.0},
+            "qq_caches": {"key": "qq_caches", "vol_key": "system", "src": src2,
+                          "dest": qq_dest, "size_mib": 1.0, "borrowed_from": None},
+        }
+        self.assertEqual(SP._base_non_movable(self.idx, "system", {"mount": bm}), [])
+        self.assertEqual(sorted(tk for tk, _ in SP._base_targets(self.idx, "system", {"mount": bm})),
+                         ["qq_caches", "t1"])
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertEqual(rep.get("detached_base"), "system")
+        self.assertEqual(len(pm.moved), 2)
+        self.assertEqual(sorted(tk for tk, _, _ in pm.moved), ["qq_caches", "t1"])
+        # 真借约（borrowed_from 非空）仍视为不可迁移，且 _borrow 内有其文件时阻断
+        self.idx["targets"]["qq_caches"]["borrowed_from"] = "donor_x"
+        self.assertNotIn("qq_caches",
+                         [tk for tk, _ in SP._base_targets(self.idx, "system", {"mount": bm})])
+        self.assertIn("_borrow", SP._base_non_movable(self.idx, "system", {"mount": bm}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

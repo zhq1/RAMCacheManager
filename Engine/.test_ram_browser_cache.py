@@ -47,6 +47,8 @@ class BrowserCacheTests(unittest.TestCase):
         B._DISCOVER_CACHE["paths"] = []
         self._saved_consts = (B.RECENT_WRITE_SEC, B.DISCOVER_TTL)
         B.RECENT_WRITE_SEC = 0.0
+        self._orig_browser_running = B.browser_running
+        B.browser_running = lambda now=None, ttl=2.0: True
 
     def tearDown(self):
         for k, v in self.old_env.items():
@@ -55,6 +57,7 @@ class BrowserCacheTests(unittest.TestCase):
             else:
                 os.environ[k] = v
         B.RECENT_WRITE_SEC, B.DISCOVER_TTL = self._saved_consts
+        B.browser_running = self._orig_browser_running
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_index(self):
@@ -194,19 +197,18 @@ class BrowserCacheTests(unittest.TestCase):
         with open(os.path.join(self.ram_home, "partition_index.json"), "w", encoding="utf-8") as f:
             json.dump({"volumes": {}, "targets": {}}, f)
         self._mk(".app/session/Cache")
-        created = {}
+        created = []
 
         def fake_create(key, size):
-            created["key"] = key
-            created["size"] = size
+            created.append((key, size))
             os.makedirs(self.vol, exist_ok=True)
             self._write_index()
             return {"ok": True, "volume": {"key": key, "mount": self.vol, "size_mib": size}}
 
         with mock.patch.object(B, "_create_volume", side_effect=fake_create):
             rep = B.tick(refresh=True)
-        self.assertEqual(created.get("key"), "browser")
-        self.assertGreaterEqual(created.get("size", 0), 128)
+        self.assertEqual(created[0][0], "browser")
+        self.assertEqual(created[0][1], B.BASE_VOL_MIB, "只建小 base 卷，其余按需 slice 增长")
         self.assertEqual(len(rep["migrated"]), 1, rep)
         with open(os.path.join(self.ram_home, "partition_index.json"), encoding="utf-8") as f:
             idx = json.load(f)
@@ -304,43 +306,29 @@ class BrowserCacheTests(unittest.TestCase):
         self.assertEqual(out3["files"], 7)
         self.assertFalse(os.path.exists(budget_bak))
 
-    def test_b11_ensure_volume_uses_learned_initial_with_budget_cap(self):
-        """B11：浏览器缓存卷新建时结合多次学习值预创建，并受总预算封顶；样本不足维持最小卷。"""
-        import json as _json
+    def test_b11_ensure_volume_small_base_never_preallocates_large_volume(self):
+        """B11：新建浏览器卷固定小 base（64MiB），不因学习值/状态一次预分配大卷；预算封顶。"""
         logs = os.path.join(self.ram_home, "日志")
         os.makedirs(logs, exist_ok=True)
-        coord = os.path.join(logs, "ram_coordinator.json")
-
-        def put(learned):
-            with open(coord, "w", encoding="utf-8") as f:
-                _json.dump({"learned": learned}, f)
-
+        with open(os.path.join(logs, "ram_coordinator.json"), "w", encoding="utf-8") as f:
+            json.dump({"learned": {"part:browser": {"samples": 12, "p90": 358, "peak": 360}}}, f)
         calls = []
         def fake_create(key, size):
             calls.append((key, size))
             return {"ok": True, "volume": {"key": key, "size_mib": size, "mount": self.vol}}
         os.environ["WB_BROWSER_RAM_MIB"] = "512"
-        put({"part:browser": {"samples": 10, "p90": 120, "peak": 130}})
         with mock.patch.object(B, "volume_mounts", return_value=[]), \
              mock.patch.object(B, "_create_volume", side_effect=fake_create):
             B.ensure_volume(0.0)
-        # 120*1.35=162 > 130*1.15=149.5 → ceil162→档位4→164 → 浏览器按 8MiB 对齐 168
-        self.assertEqual(calls[-1], ("browser", 168))
-        # 样本不足 → 不采信学习值，维持最小卷 128MiB
+        self.assertEqual(calls, [("browser", B.BASE_VOL_MIB)], "只建小 base，不预建 408MiB 大卷")
+        # 预算被下限收口到 128MiB 时，base 仍固定 64MiB（不预建大卷）
         calls.clear()
-        put({"part:browser": {"samples": 3, "p90": 120, "peak": 130}})
+        os.environ["WB_BROWSER_RAM_MIB"] = "32"
         with mock.patch.object(B, "volume_mounts", return_value=[]), \
              mock.patch.object(B, "_create_volume", side_effect=fake_create):
             B.ensure_volume(0.0)
-        self.assertEqual(calls[-1], ("browser", 128))
-        # 预算封顶：预算 128 时学习值不得越界
-        calls.clear()
-        os.environ["WB_BROWSER_RAM_MIB"] = "128"
-        put({"part:browser": {"samples": 10, "p90": 300, "peak": 320}})
-        with mock.patch.object(B, "volume_mounts", return_value=[]), \
-             mock.patch.object(B, "_create_volume", side_effect=fake_create):
-            B.ensure_volume(0.0)
-        self.assertEqual(calls[-1], ("browser", 128))
+        self.assertEqual(calls, [("browser", B.BASE_VOL_MIB)])
+
     def test_b12_high_water_proactive_trim(self):
         """高水位（>=88%）主动按最旧 LRU 清理到低水位；低水位不动。"""
         d = os.path.join(self.vol, "a")
@@ -373,6 +361,146 @@ class BrowserCacheTests(unittest.TestCase):
              mock.patch.object(B, "_free_mib", return_value=50.0):
             out3 = B.trim_high_water(now=50000.0)
         self.assertEqual(out3, [], "低水位不得清理")
+
+
+    # --- B13-B18：浏览器退出自动释放 / 句柄保护 / 小卷结构 / 进程识别 ---
+    def _fake_pm(self, idx=None):
+        if idx is None:
+            idx = {"volumes": {"browser": {"key": "browser", "mount": self.vol,
+                                           "status": "active", "kind": "webcache",
+                                           "size_mib": 256}}, "targets": {}}
+        class FakePM:
+            def __init__(self, data):
+                self.idx = data
+                self.detached = []
+            def load_index(self):
+                return self.idx
+            def detach_volume(self, key, idx=None):
+                self.detached.append(key)
+                self.idx["volumes"][key]["status"] = "released"
+                return {"ok": True, "key": key}
+        return FakePM(idx)
+
+    def _migrate_one(self, name=".app/session/Cache"):
+        src = self._mk(*name.split("/"))
+        rep = B.tick(refresh=True)
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        self.assertTrue(os.path.islink(src))
+        return src
+
+    def test_b13_release_idle_cleans_entries_and_detaches_empty_volumes(self):
+        """B13：浏览器退出且空闲 → 清理无句柄缓存条目（恢复空物理目录）并按 slice→base 卸载空卷。"""
+        src = self._migrate_one()
+        st = B._load_state()
+        st["last_browser_alive"] = time.time() - B.RELEASE_IDLE_SEC - 10
+        B._save_state(st)
+        fake_pm = self._fake_pm()
+        B.browser_running = lambda now=None, ttl=2.0: False
+        with mock.patch.object(B, "_pm", return_value=fake_pm), \
+             mock.patch.object(B, "_open_paths", return_value=set()), \
+             mock.patch.object(B, "volume_mounts", return_value=[self.vol]):
+            rep = B.release_idle(now=time.time())
+        self.assertTrue(rep["released"], rep)
+        self.assertFalse(os.path.islink(src), "退出释放后应恢复为空物理目录")
+        self.assertTrue(os.path.isdir(src))
+        self.assertEqual(os.listdir(src), [])
+        self.assertEqual(fake_pm.detached, ["browser"])
+        self.assertEqual(B._load_state()["entries"], {})
+
+    def test_b14_browser_running_keeps_cache(self):
+        """B14：浏览器仍在运行 → 不释放缓存、不卸载卷。"""
+        src = self._migrate_one()
+        fake_pm = self._fake_pm()
+        B.browser_running = lambda now=None, ttl=2.0: True
+        with mock.patch.object(B, "_pm", return_value=fake_pm), \
+             mock.patch.object(B, "_open_paths", return_value=set()), \
+             mock.patch.object(B, "volume_mounts", return_value=[self.vol]):
+            rep = B.release_idle(now=time.time())
+        self.assertEqual(rep.get("skipped"), "browser_running")
+        self.assertTrue(os.path.islink(src))
+        self.assertEqual(fake_pm.detached, [])
+
+    def test_b15_pinned_entry_kept_and_volume_not_detached(self):
+        """B15：有打开句柄的条目保留（pinned），无句柄条目清理；卷内仍有条目 → 不卸载卷。"""
+        s1 = self._migrate_one(".app/one/Cache")
+        s2 = self._mk(".app/two/Cache")
+        rep = B.tick(refresh=True)
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        st = B._load_state()
+        dest1 = st["entries"][s1]["dest"]
+        st["last_browser_alive"] = time.time() - B.RELEASE_IDLE_SEC - 10
+        B._save_state(st)
+        fake_pm = self._fake_pm()
+        B.browser_running = lambda now=None, ttl=2.0: False
+        with mock.patch.object(B, "_pm", return_value=fake_pm), \
+             mock.patch.object(B, "_open_paths", return_value={os.path.join(dest1, "data_0")}), \
+             mock.patch.object(B, "volume_mounts", return_value=[self.vol]):
+            out = B.release_idle(now=time.time())
+        self.assertIn(s1, out["pinned"])
+        self.assertTrue(os.path.islink(s1), "有句柄条目不得清理")
+        self.assertNotIn(s2, B._load_state()["entries"], "无句柄条目 s2 应被清理")
+        self.assertEqual(fake_pm.detached, [], "卷内仍有 pinned 条目时不得卸载")
+
+    def test_b16_no_browser_no_new_volume_or_migration(self):
+        """B16：无浏览器进程时不新建卷、不迁移新缓存（避免退出释放后又被重建）。"""
+        with open(os.path.join(self.ram_home, "partition_index.json"), "w", encoding="utf-8") as f:
+            json.dump({"volumes": {}, "targets": {}}, f)
+        src = self._mk(".app/session/Cache")
+        B.browser_running = lambda now=None, ttl=2.0: False
+        with mock.patch.object(B, "_create_volume", side_effect=AssertionError("无浏览器不得建卷")):
+            rep = B.tick(refresh=True)
+        self.assertEqual(rep.get("migrated"), [])
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isdir(src))
+
+    def test_b17_grow_slice_sizes_to_directory_need_within_budget(self):
+        """B17：_grow_slice 按待迁移目录大小建 slice（344MiB 大目录可容纳；预算内封顶）。"""
+        os.environ["WB_BROWSER_RAM_MIB"] = "512"
+        fake_pm = self._fake_pm({"volumes": {"browser": {"key": "browser", "mount": self.vol,
+                                                          "status": "active", "size_mib": 64}}})
+        calls = []
+        def fake_create(key, size):
+            calls.append((key, size))
+            fake_pm.idx["volumes"][key] = {"key": key, "status": "active", "size_mib": size}
+            return {"ok": True, "volume": {"key": key, "size_mib": size, "mount": self.vol}}
+        class DU:
+            total = 64 * 1048576
+        with mock.patch.object(B, "volume_mounts", return_value=[self.vol]), \
+             mock.patch.object(B, "_pm", return_value=fake_pm), \
+             mock.patch.object(B, "_create_volume", side_effect=fake_create), \
+             mock.patch.object(B.shutil, "disk_usage", return_value=DU()):
+            mnt = B._grow_slice(344)
+            self.assertEqual(mnt, self.vol)
+            self.assertEqual(calls, [("s_browser_0", 368)], "344+12 预留对齐 16 → 368MiB 单 slice")
+            # 已分配 64+368=432，剩余预算 80：再要 40MiB 目录 → 建 64MiB slice
+            fake_pm.idx["volumes"]["s_browser_0"] = {"key": "s_browser_0", "status": "active",
+                                                     "size_mib": 368, "mount": self.vol}
+            DU.total = 432 * 1048576
+            B._grow_slice(40)
+        self.assertEqual(calls[-1], ("s_browser_1", 64))
+
+    def test_b18_browser_proc_match_generic(self):
+        """B18：浏览器进程按应用名通用识别；Electron 应用（WorkBuddy/Slack）不算浏览器进程。"""
+        yes = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/150.0/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Arc.app/Contents/MacOS/Arc",
+            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+        ]
+        no = [
+            "/Applications/WorkBuddy.app/Contents/MacOS/Electron",
+            "/Applications/Slack.app/Contents/MacOS/Slack",
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            "/Applications/Firefox.app/Contents/MacOS/firefox",
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            "/usr/libexec/opendirectoryd",
+        ]
+        for p in yes:
+            self.assertTrue(B._browser_proc_match(p), p)
+        for p in no:
+            self.assertFalse(B._browser_proc_match(p), p)
 
 
 if __name__ == "__main__":
