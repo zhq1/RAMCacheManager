@@ -2206,6 +2206,18 @@ def _importance_mod():
 
 DIRECT_DIR = "_direct"
 GENERAL_DIR = "_importance"
+# 浏览器/Chromium 内核可再生缓存（Cache/Code Cache/GPU/Dawn/Shader）统一由
+# .ram_browser_cache.py 放内存盘（网页加载最敏感，内存盘延迟远低于显存 NFS）；
+# 显存层不再把这些目录直放显存，也不接管已迁回内存盘的旧记录。
+WEB_KERNEL_CACHE_NAMES = frozenset((
+    "Cache", "Code Cache", "GPUCache", "DawnCache",
+    "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
+    "ShaderCache", "GraphiteDawnCache", "Shared Dictionary",
+))
+
+
+def _is_browser_kernel_cache(path):
+    return os.path.basename(str(path or "").rstrip("/")) in WEB_KERNEL_CACHE_NAMES
 DIRECT_ACTIVE_SEC = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_ACTIVE_H", "72")) * 3600.0
 DIRECT_TTL_HOURS = float(os.environ.get("WB_VRAM_SOCIAL_DIRECT_TTL_H", "72"))
 
@@ -2320,6 +2332,8 @@ def _general_direct_entries(m, run, now, seen_src=None):
         src = os.path.abspath(d["path"])
         if src in seen_src:
             continue
+        if _is_browser_kernel_cache(src):
+            continue
         low = src.replace("\\", "/").lower()
         # 排除本系统自身 backing/日志与显存卷，避免自指循环
         if "/ramcachemanager/" in low or "/volumes/ramcache" in low or "/.wx_ramdisk/" in low:
@@ -2397,6 +2411,8 @@ def _general_direct_entries(m, run, now, seen_src=None):
                 continue
             src0 = os.path.abspath(src0)
             if not os.path.islink(src0):
+                continue
+            if _is_browser_kernel_cache(src0):
                 continue
             key0 = "importance:" + hashlib.sha1(src0.encode("utf-8")).hexdigest()[:16]
             if key0 in have:
@@ -2611,6 +2627,8 @@ def social_candidate_entries(m=None, running_map=None, allow_running_cache=True)
         for rel, kind in m.plan_targets(r, include_disabled=False):
             if kind not in ("cache", "log", "media"):
                 continue
+            if _is_browser_kernel_cache(rel):
+                continue  # 浏览器内核缓存归内存盘 .ram_browser_cache 统一管理，不进显存
             if not _social_safe(rel):
                 continue
             if running and kind == "media" and allow_running_cache:
@@ -2833,6 +2851,8 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         cands = []
         for src, rec in smap.items():
             if not isinstance(rec, dict) or not os.path.islink(src):
+                continue
+            if _is_browser_kernel_cache(src):
                 continue
             tgt = rec.get("target") or ""
             if not tgt or not (tgt == vroot or tgt.startswith(vroot.rstrip("/") + os.sep)):

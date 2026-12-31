@@ -2422,7 +2422,7 @@ def partition_tick():
     now_ts = time.time()
     mnt_active_guard = 300.0  # 刚重建/扩容的卷给足迁移与挂载窗口，防止「重建→判空→释放」振荡
     for key, rec in list(idx["volumes"].items()):
-        if "__resize" in key or rec.get("status") != "active" or rec.get("kind") in ("shared", "micro"):
+        if "__resize" in key or rec.get("status") != "active" or rec.get("kind") in ("shared", "micro", "webcache"):
             continue
         mnt = os.path.realpath(rec["mount"])
         # 真实软链落点优先于索引 vol_key，避免索引漂移把活卷误判为空卷

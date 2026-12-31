@@ -851,10 +851,12 @@ class TestSocialBehavior(unittest.TestCase):
             mk("global/nt_data/%s/f.bin" % sub)
         mk("global/nt_data/mmkv/state.bin")
         rels = dict(m.plan_targets(r))
+        # 浏览器内核缓存（QQ 内嵌浏览器 Partitions 的 Cache/Code Cache/GPU/Dawn/Shared Dictionary）
+        # 已改由 .ram_browser_cache.py 统一放专用内存盘 browser，不再由社交模块迁入显存层
         for sub in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache",
                     "DawnWebGPUCache", "Shared Dictionary"):
-            self.assertEqual(rels.get("Partitions/qq-browser-1/" + sub), "cache", sub)
-        self.assertEqual(rels.get("Partitions/qqnt_2/Cache"), "cache")
+            self.assertNotIn("Partitions/qq-browser-1/" + sub, rels, sub)
+        self.assertNotIn("Partitions/qqnt_2/Cache", rels)
         # 只写一次后续只读资源不自动进内存盘
         for sub in ("Emoji", "WeatherBgCache", "PokeFace"):
             self.assertIsNone(rels.get("global/nt_data/" + sub), sub)
@@ -877,11 +879,10 @@ class TestSocialBehavior(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(p, "f.bin")), sub)
         self.assertTrue(os.path.isfile(os.path.join(base, "Partitions/qq-browser-1/Preferences")))
         self.assertTrue(os.path.isfile(os.path.join(base, "Partitions/other/Cache/f.bin")))
+        # QQ 内嵌浏览器缓存保持真实目录，交由浏览器缓存层（内存盘）处理，社交层不碰
         qb_cache = os.path.join(base, "Partitions/qq-browser-1/Cache")
-        self.assertTrue(os.path.islink(qb_cache))
-        self.assertEqual(os.path.realpath(qb_cache),
-                         os.path.realpath(m.ram_of(r, "Partitions/qq-browser-1/Cache")))
-        self.assertFalse(os.path.exists(m.backing_of(r, "Partitions/qq-browser-1/Cache")))
+        self.assertFalse(os.path.islink(qb_cache))
+        self.assertTrue(os.path.isfile(os.path.join(qb_cache, "f.bin")))
         self.assertTrue(os.path.isfile(
             os.path.join(m.backing_of(r, "nt_qq_test/nt_data/Pic"), "a.jpg")))
 

@@ -407,7 +407,11 @@ def run_once(apply=False, state_dir_override=None, now=None):
     learned = coord.get("learned") or {}
     borrows = coord.get("borrows") or {}
     last_shrink = state.get("last_shrink") or {}
-    pre_plans = shrink_candidates(vols, learned, borrows=borrows, now=now,
+    # 浏览器内核缓存卷由 .ram_browser_cache 自管理，不参与统一池换卷缩容
+    pre_plans = shrink_candidates(
+        [v for v in vols if v.get("short") != "browser"
+         and not str(v.get("short") or "").startswith("s_browser_")],
+                                  learned, borrows=borrows, now=now,
                                   last_shrink=last_shrink, swap_used_mib=swap_used)
     # 换卷前必须确认无进程持有该卷文件句柄；否则 umount 会 Resource busy 并反复产生 staging 卷
     busy_volumes = {}

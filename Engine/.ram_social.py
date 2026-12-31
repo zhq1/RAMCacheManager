@@ -1678,23 +1678,8 @@ def plan_targets(r, level=1, include_disabled=False):
                 if _present(p):
                     out.append((os.path.join(u, "nt_data", sub),
                                 "media" if sub != "log" else "log"))
-        # QQ 内嵌浏览器（QQ空间/内嵌网页/广告）Chromium 缓存
-        part = os.path.join(base, "Partitions")
-        if os.path.isdir(part) and not os.path.islink(part):
-            try:
-                parts = sorted(os.listdir(part))
-            except OSError:
-                parts = []
-            for nm in parts:
-                if not (nm.startswith("qq-browser-") or nm.startswith("qqnt_")):
-                    continue
-                pd = os.path.join(part, nm)
-                if not os.path.isdir(pd) or os.path.islink(pd):
-                    continue
-                for sub in sorted(CHROMIUM_CACHE_DIRS):
-                    sp = os.path.join(pd, sub)
-                    if _present(sp):
-                        out.append(("Partitions/%s/%s" % (nm, sub), "cache"))
+        # QQ 内嵌浏览器 Chromium 缓存（Partitions/{qq-browser-*,qqnt_*}/Cache 等）已改由
+        # .ram_browser_cache.py 统一托管进专用内存卷 browser（不进显存），此处不再重复纳管。
         # QQ 全局资源/日志（表情包、天气背景、戳一戳动画、日志）
         gnd = os.path.join(base, "global", "nt_data")
         if os.path.isdir(gnd) and not os.path.islink(gnd):

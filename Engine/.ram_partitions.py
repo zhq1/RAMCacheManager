@@ -78,6 +78,7 @@ DISPLAY_LABELS = {
     "system_wetype": "微信输入法",
     "safari": "Safari",
     "shared": "共享卷",
+    "browser": "浏览器缓存",
 }
 
 # 测试可注入命令执行器：(argv, timeout) -> (rc, stdout, stderr)
@@ -2783,6 +2784,8 @@ def pool_rebalance(idx=None, reserve_mib=FREE_RESERVE_MIB, idle_sec=120,
     for k, rec in idx["volumes"].items():
         if k == "hot_io":
             continue  # 编译热文件差异化专用卷，不参与池化合并/释放
+        if rec.get("kind") == "webcache":
+            continue  # 浏览器内核缓存专用卷：由 .ram_browser_cache 自管理容量/清理
         if "__resize" in k or rec.get("kind") == "micro" \
                 or rec.get("status") != "active" or not is_mounted(rec["mount"]):
             continue
@@ -2924,7 +2927,7 @@ def auto_scale_volumes(idx=None, swap_mib=None):
     now = time.time()
     for key, rec in list(idx["volumes"].items()):
         if ("__resize" in key or rec.get("status") != "active"
-                or rec.get("kind") in ("shared", "micro")
+                or rec.get("kind") in ("shared", "micro", "webcache")
                 or not is_mounted(rec["mount"])):
             continue
         if now - _RESIZE_FAIL_AT.get(key, 0) < _RESIZE_COOLDOWN_SEC:

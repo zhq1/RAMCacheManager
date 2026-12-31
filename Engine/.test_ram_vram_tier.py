@@ -772,8 +772,9 @@ class VramSocialTierTests(unittest.TestCase):
         cont = os.path.join(self.home, "Library/Containers")
         self.qq = os.path.join(cont, "com.tencent.qq/Data/Library/Application Support/QQ")
         self.wx = os.path.join(cont, "com.tencent.xinWeChat.inst/Data/Documents/xwechat_files")
-        # QQ：浏览器广告/空间缓存 + 不重要日志 + 聊天图片(media)
-        self.qq_cache = os.path.join(self.qq, "Partitions/qq-browser-1/Cache")
+        # QQ：可再生缓存/日志 + 聊天图片(media)；浏览器内核缓存（Partitions/*/Cache 等）已改由
+        # .ram_browser_cache.py 放专用内存盘，不再进入显存层
+        self.qq_cache = os.path.join(self.qq, "global/nt_data/Log")
         self.qq_log = os.path.join(self.qq, "nt_qq_test/nt_data/log")
         self.qq_pic = os.path.join(self.qq, "nt_qq_test/nt_data/Pic")
         # 微信：朋友圈/广告图缓存 + 日志 + 聊天图片(media)
@@ -800,8 +801,10 @@ class VramSocialTierTests(unittest.TestCase):
         m, t = self.social, self.tier
         cands = t.social_candidate_entries(m, running_map={"qq": True, "wechat-inst": False})
         by = {(e["rkey"], e["rel"]): e for e in cands}
-        self.assertIn(("qq", "Partitions/qq-browser-1/Cache"), by)
+        self.assertIn(("qq", "global/nt_data/Log"), by)
         self.assertIn(("qq", "nt_qq_test/nt_data/log"), by)
+        self.assertNotIn(("qq", "Partitions/qq-browser-1/Cache"), by,
+                         "浏览器内核缓存归内存盘 browser 卷，不进显存")
         self.assertNotIn(("qq", "nt_qq_test/nt_data/Pic"), by, "运行中 QQ 的聊天图片不得改链")
         self.assertIn(("wechat-inst", "wxid_a/cache/2026-12/Sns"), by, "朋友圈图片缓存应入选")
         self.assertIn(("wechat-inst", "wxid_a/msg/attach"), by, "退出身份聊天图片可入选")
@@ -819,7 +822,7 @@ class VramSocialTierTests(unittest.TestCase):
         vroot = t.social_vram_root()
         self.assertTrue(os.path.islink(self.qq_cache))
         self.assertEqual(os.readlink(self.qq_cache),
-                         os.path.join(vroot, "qq", "Partitions/qq-browser-1/Cache"))
+                         os.path.join(vroot, "qq", "global/nt_data/Log"))
         self.assertTrue(os.path.isfile(os.path.join(os.path.realpath(self.qq_cache), "blob.bin")))
         smap = json.load(open(t.social_map_path(), encoding="utf-8"))
         self.assertIn(self.wx_sns, smap)
@@ -846,7 +849,7 @@ class VramSocialTierTests(unittest.TestCase):
         m, t = self.social, self.tier
         t.social_enforce(dry_run=False, active=True)
         r = [x for x in m.roots() if x["key"] == "qq"][0]
-        rel = "Partitions/qq-browser-1/Cache"
+        rel = "global/nt_data/Log"
         src = os.path.join(r["data_root"], rel)
         self.assertTrue(m.is_linked(src, rel))
         self.assertEqual(os.path.realpath(m.ram_of(r, rel)), os.path.realpath(src))

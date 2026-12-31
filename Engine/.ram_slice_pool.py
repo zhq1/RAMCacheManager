@@ -122,7 +122,7 @@ def logical_view(idx):
     for k, rec in vols.items():
         if not isinstance(rec, dict) or rec.get("status") != "active":
             continue
-        if rec.get("kind") == "micro" or "__resize" in k:
+        if rec.get("kind") in ("micro", "webcache") or "__resize" in k:
             continue
         lv = logical_of(k)
         if lv not in names:

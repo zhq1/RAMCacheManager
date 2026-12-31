@@ -164,7 +164,7 @@ def _own_used_mib(v):
 
 def donor_capacity(v):
     """可安全借出的空闲 MiB：共享卷留增长护栏，所有卷按学习峰值留一部分自用余量。"""
-    if not v.get("eligible") or v["kind"] == "volatile":
+    if not v.get("eligible") or v["kind"] in ("volatile", "webcache"):
         return 0.0
     if v["ratio"] > 1.0 - DONOR_RATIO:
         return 0.0
@@ -519,8 +519,10 @@ def daemon(interval=60):
     last_full = 0.0
     last_purge = 0.0
     last_hot = 0.0
+    last_browser = 0.0
     hot_roots = []
     hot_interval = max(4.0, float(os.environ.get("WB_BUILD_HOT_INTERVAL", "8")))
+    browser_interval = max(8.0, float(os.environ.get("WB_BROWSER_CACHE_INTERVAL", "20")))
     while running[0]:
         now = time.time()
         if now - last_purge >= 15:
@@ -558,6 +560,14 @@ def daemon(interval=60):
             except Exception as e:
                 sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
             last_hot = now
+        # 浏览器/Chromium 内核高速缓存 → 内存盘（非显存）：最多 20s 一轮，新缓存快速接管
+        if now - last_browser >= browser_interval:
+            try:
+                _bc_mod = _cached_mod("wb_browser_cache", ".ram_browser_cache.py")
+                _bc_mod.tick(now=now)
+            except Exception as e:
+                sys.stderr.write("[coordinator] browser_cache: %s\n" % e)
+            last_browser = now
         for _ in range(1):
             if not running[0]:
                 break

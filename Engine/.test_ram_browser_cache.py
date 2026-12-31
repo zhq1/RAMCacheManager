@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""浏览器/Chromium 内核缓存 → 内存盘（.ram_browser_cache.py）单元测试。"""
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("wb_browser_cache",
+                                              os.path.join(HERE, ".ram_browser_cache.py"))
+B = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(B)
+
+
+class BrowserCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wb_bcache_", dir="/tmp")
+        self.old_env = {k: os.environ.get(k) for k in (
+            "HOME", "WB_RAM_HOME", "WB_RAM_MNT", "WB_BROWSER_VRAM_MNT",
+            "WB_BROWSER_RAM_TEST", "WB_BROWSER_RAM_MIB", "WB_BROWSER_SKIP_LSOF",
+            "WB_BROWSER_RECENT_WRITE_SEC", "WB_BROWSER_CACHE_STATE",
+            "WB_BROWSER_CACHE_LOG")}
+        self.home = os.path.join(self.tmp, "home")
+        self.ram_home = os.path.join(self.tmp, "ramhome")
+        self.vol = os.path.join(self.tmp, "vol")
+        self.vram = os.path.join(self.tmp, "vram")
+        for d in (self.home, self.ram_home, self.vol, self.vram,
+                  os.path.join(self.ram_home, "logs")):
+            os.makedirs(d, exist_ok=True)
+        os.environ["HOME"] = self.home
+        os.environ["WB_RAM_HOME"] = self.ram_home
+        os.environ["WB_RAM_MNT"] = os.path.join(self.home, "shared")
+        os.environ["WB_BROWSER_VRAM_MNT"] = self.vram
+        os.environ["WB_BROWSER_RAM_TEST"] = "1"
+        os.environ["WB_BROWSER_RAM_MIB"] = "256"
+        os.environ["WB_BROWSER_SKIP_LSOF"] = "1"
+        os.environ["WB_BROWSER_RECENT_WRITE_SEC"] = "0"
+        os.environ["WB_BROWSER_CACHE_STATE"] = os.path.join(self.ram_home, "logs", "browser_cache.json")
+        os.environ["WB_BROWSER_CACHE_LOG"] = os.path.join(self.ram_home, "logs", "browser_cache.log")
+        os.makedirs(os.environ["WB_RAM_MNT"], exist_ok=True)
+        self._write_index()
+        B._DISCOVER_CACHE["ts"] = 0.0
+        B._DISCOVER_CACHE["paths"] = []
+        self._saved_consts = (B.RECENT_WRITE_SEC, B.DISCOVER_TTL)
+        B.RECENT_WRITE_SEC = 0.0
+
+    def tearDown(self):
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        B.RECENT_WRITE_SEC, B.DISCOVER_TTL = self._saved_consts
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_index(self):
+        idx = {"volumes": {"browser": {
+            "key": "browser", "mount": self.vol, "status": "active",
+            "kind": "webcache", "size_mib": 256}}, "targets": {}}
+        with open(os.path.join(self.ram_home, "partition_index.json"), "w", encoding="utf-8") as f:
+            json.dump(idx, f)
+
+    def _mk(self, *parts, data=b"cache-data"):
+        p = os.path.join(self.home, *parts)
+        os.makedirs(p, exist_ok=True)
+        with open(os.path.join(p, "data_0"), "wb") as f:
+            f.write(data)
+        return p
+
+    def test_b01_discovery_generic_and_nested(self):
+        cases = [
+            ("Library/Caches/SomeVendor/SomeApp/Default/Cache", True),
+            ("Library/Caches/SomeVendor/SomeApp/Default/Code Cache", True),
+            ("Library/Application Support/SomeVendor/SomeApp/Default/GPUCache", True),
+            ("Library/Application Support/SomeVendor/SomeApp/Default/Partitions/webview-1/DawnGraphiteCache", True),
+            ("Library/Caches/profiles/webview_abc/Code Cache", True),
+            (".hiddenapp/session/Cache", True),
+            (".hiddenapp/session/Partitions/agent-webview/Code Cache", True),
+            ("Library/Containers/com.example.app/Data/Library/Caches/App/Box/Cache", True),
+            ("Library/Containers/com.example.app/Data/Documents/app_data/radium/web/profiles/p1/GPUCache", True),
+            # 非缓存叶子不纳管
+            ("Library/Caches/SomeVendor/SomeApp/Default/IndexedDB", False),
+            ("Library/Caches/SomeVendor/SomeApp/Default/Cookies", False),
+            ("Library/Application Support/SomeVendor/SomeApp/Default/Local Storage", False),
+        ]
+        for rel, want in cases:
+            p = self._mk(*rel.split("/"))
+            if want and rel.endswith("GPUCache"):
+                pass
+        # 非缓存文件/目录不产生候选
+        paths = B.discover_candidates(refresh=True)
+        rels = {os.path.relpath(p, self.home).replace(os.sep, "/") for p in paths}
+        for rel, want in cases:
+            if want:
+                self.assertIn(rel, rels, rel)
+            else:
+                self.assertNotIn(rel, rels, rel)
+        # 已链接到共享内存盘的 Chrome 缓存不重复纳入
+        chrome = os.path.join(self.home, "Library/Caches/Google/Chrome/Default")
+        os.makedirs(chrome, exist_ok=True)
+        os.makedirs(os.path.join(os.environ["WB_RAM_MNT"], "Default/Default/Cache"), exist_ok=True)
+        os.symlink(os.path.join(os.environ["WB_RAM_MNT"], "Default/Default/Cache"),
+                   os.path.join(chrome, "Cache"))
+        self.assertEqual(B._classify(os.path.join(chrome, "Cache"))[0], "already_ram")
+
+    def test_b02_migrate_real_dir_and_idempotent(self):
+        src = self._mk(".app/session/Cache")
+        before = B._tree_size_bytes(src)
+        rep = B.tick(refresh=True)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        self.assertTrue(os.path.islink(src))
+        dest = os.readlink(src)
+        self.assertTrue(dest.startswith(self.vol + os.sep))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "data_0")))
+        self.assertFalse(os.path.exists(src + B.BACKUP_SUFFIX))
+        self.assertEqual(B._tree_size_bytes(dest), before)
+        st = B._load_state()
+        self.assertIn(src, st["entries"])
+        rep2 = B.tick(refresh=True)
+        self.assertEqual(rep2["migrated"], [])
+        self.assertGreaterEqual(rep2["already_ram"], 1)
+
+    def test_b03_busy_skipped_and_gpu_in_use_skipped(self):
+        cache = self._mk(".app/session/Cache")
+        cache_file = os.path.join(cache, "data_0")
+        with mock.patch.object(B, "_open_paths", return_value={cache_file}):
+            rep = B.tick(refresh=True)
+        self.assertFalse(os.path.islink(cache), "有打开句柄不得换链")
+        self.assertTrue(any(s.get("reason") == "busy" for s in rep["skipped"]))
+        # GPU 被占用时跳过，未占用的 Cache 仍迁移
+        gpu = self._mk(".app/session/GPUCache")
+        with mock.patch.object(B, "_open_paths", return_value={os.path.join(gpu, "data_0")}):
+            rep = B.tick(refresh=True)
+        self.assertTrue(os.path.islink(cache), rep)
+        self.assertFalse(os.path.islink(gpu))
+        self.assertTrue(any(s.get("reason") in ("gpu_in_use", "busy") and s.get("src") == gpu
+                            for s in rep["skipped"]), rep)
+
+    def test_b04_vram_link_migrated_to_ram_and_map_cleaned(self):
+        real_vram = os.path.join(self.vram, "_social/_importance/abc123")
+        os.makedirs(real_vram, exist_ok=True)
+        with open(os.path.join(real_vram, "data_0"), "wb") as f:
+            f.write(b"gpu-cache")
+        src = os.path.join(self.home, "Library/Application Support/App/Default")
+        os.makedirs(src, exist_ok=True)
+        link = os.path.join(src, "GPUCache")
+        os.symlink(real_vram, link)
+        with open(os.path.join(self.ram_home, "social_vram_map.json"), "w", encoding="utf-8") as f:
+            json.dump({link: {"target": real_vram, "direct": True}}, f)
+        rep = B.tick(refresh=True)
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        self.assertTrue(os.path.islink(link))
+        dest = os.readlink(link)
+        self.assertTrue(dest.startswith(self.vol + os.sep))
+        self.assertFalse(dest.startswith(self.vram))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "data_0")))
+        self.assertFalse(os.path.exists(real_vram), "旧显存目录应清理")
+        with open(os.path.join(self.ram_home, "social_vram_map.json"), encoding="utf-8") as f:
+            smap = json.load(f)
+        self.assertNotIn(link, smap)
+
+    def test_b05_dangling_legacy_link_repaired_into_ram(self):
+        src = os.path.join(self.home, ".app/session/Partitions/p1")
+        os.makedirs(src, exist_ok=True)
+        link = os.path.join(src, "Cache")
+        os.symlink("/tmp/wb_br_missing/vram/_social/x/Cache", link)
+        self.assertEqual(B._classify(link)[0], "dangling")
+        rep = B.tick(refresh=True)
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        self.assertTrue(os.path.islink(link))
+        dest = os.readlink(link)
+        self.assertTrue(dest.startswith(self.vol + os.sep))
+        self.assertTrue(os.path.isdir(dest))
+
+    def test_b06_restore_all_returns_local_dir_with_content(self):
+        src = self._mk(".app/session/Code Cache")
+        B.tick(refresh=True)
+        self.assertTrue(os.path.islink(src))
+        rep = B.restore()
+        self.assertEqual(rep["restored"], [src])
+        self.assertFalse(os.path.islink(src))
+        self.assertTrue(os.path.isdir(src))
+        self.assertTrue(os.path.isfile(os.path.join(src, "data_0")))
+        self.assertEqual(B._load_state()["entries"], {})
+
+    def test_b07_auto_create_volume_when_missing(self):
+        self._write_index()
+        # 删除卷记录，验证按待迁移总量自动申请容量
+        with open(os.path.join(self.ram_home, "partition_index.json"), "w", encoding="utf-8") as f:
+            json.dump({"volumes": {}, "targets": {}}, f)
+        self._mk(".app/session/Cache")
+        created = {}
+
+        def fake_create(key, size):
+            created["key"] = key
+            created["size"] = size
+            os.makedirs(self.vol, exist_ok=True)
+            self._write_index()
+            return {"ok": True, "volume": {"key": key, "mount": self.vol, "size_mib": size}}
+
+        with mock.patch.object(B, "_create_volume", side_effect=fake_create):
+            rep = B.tick(refresh=True)
+        self.assertEqual(created.get("key"), "browser")
+        self.assertGreaterEqual(created.get("size", 0), 128)
+        self.assertEqual(len(rep["migrated"]), 1, rep)
+        with open(os.path.join(self.ram_home, "partition_index.json"), encoding="utf-8") as f:
+            idx = json.load(f)
+        self.assertEqual(idx["volumes"]["browser"].get("kind"), "webcache")
+
+    def test_b08_trim_deletes_old_cache_files_only(self):
+        old = os.path.join(self.vol, "a", "old.bin")
+        new = os.path.join(self.vol, "a", "new.bin")
+        os.makedirs(os.path.dirname(old), exist_ok=True)
+        with open(old, "wb") as f:
+            f.write(b"x" * 4096)
+        with open(new, "wb") as f:
+            f.write(b"y" * 4096)
+        past = time.time() - 3600
+        os.utime(old, (past, past))
+        r = B.trim_volume(self.vol, min_free_mib=1e9, target_free_mib=1e9,
+                          min_age_sec=120)
+        self.assertGreaterEqual(r["deleted"], 1)
+        self.assertFalse(os.path.exists(old), "旧缓存应删除")
+        self.assertTrue(os.path.exists(new), "新缓存不得删")
+
+    def test_b09_heal_nested_partitions_and_no_touch_non_cache(self):
+        os.makedirs(os.path.join(self.home, ".app/session"), exist_ok=True)
+        keep = os.path.join(self.home, ".app/session/Cookies")
+        with open(keep, "w", encoding="utf-8") as f:
+            f.write("secret")
+        src = self._mk(".app/session/Partitions/webview-1/Cache")
+        B.tick(refresh=True)
+        self.assertTrue(os.path.islink(src))
+        self.assertTrue(os.path.isfile(keep) and not os.path.islink(keep))
+        with open(keep, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "secret")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
