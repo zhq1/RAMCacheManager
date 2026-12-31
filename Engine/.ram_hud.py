@@ -695,6 +695,17 @@ def daemon(interval=2.0, idle_exit=60.0, http_port=HTTP_PORT):
         chrome_prev = None
         while True:
             try:
+                _mt = globals().get("_MEMTRIM_MOD")
+                if _mt is None:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(HERE, ".ram_memtrim.py"))
+                    _mt = _ilu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_mt)
+                    globals()["_MEMTRIM_MOD"] = _mt
+                _mt.maybe()
+            except Exception:
+                pass
+            try:
                 metrics = collect_metrics()
                 chrome_prev = chrome_swap_tick(chrome_prev)
                 latest["metrics"] = metrics

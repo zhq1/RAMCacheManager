@@ -3642,6 +3642,17 @@ def daemon():
     last_premount = 0.0
     while running[0]:
         try:
+            try:
+                _mt = globals().get("_MEMTRIM_MOD")
+                if _mt is None:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(HERE, ".ram_memtrim.py"))
+                    _mt = _ilu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_mt)
+                    globals()["_MEMTRIM_MOD"] = _mt
+                _mt.maybe()
+            except Exception:
+                pass
             load_suspended()
             rs = roots()
             # 清理历史/测试遗留的未知 suspended 键，避免污染真实运行态判断

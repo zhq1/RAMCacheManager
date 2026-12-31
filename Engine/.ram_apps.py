@@ -2674,6 +2674,17 @@ def daemon():
     while running[0]:
         try:
             now = time.time()
+            try:
+                _mt = globals().get("_MEMTRIM_MOD")
+                if _mt is None:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(HERE, ".ram_memtrim.py"))
+                    _mt = _ilu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_mt)
+                    globals()["_MEMTRIM_MOD"] = _mt
+                _mt.maybe(now)
+            except Exception:
+                pass
             # 配置变更（如用户新勾选文件夹）后刷新 TARGETS：保证回写/清理/待生效消费覆盖新目标
             sig = _settings_sig()
             if sig != last_targets_sig:

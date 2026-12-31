@@ -690,6 +690,17 @@ def daemon():
             signal.signal(sig, on_signal)
         while not stop["v"]:
             try:
+                _mt = globals().get("_MEMTRIM_MOD")
+                if _mt is None:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_memtrim.py"))
+                    _mt = _ilu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_mt)
+                    globals()["_MEMTRIM_MOD"] = _mt
+                _mt.maybe()
+            except Exception:
+                pass
+            try:
                 nettop_guard_check()
             except Exception as e:
                 print("NETTOP_GUARD_ERR %r" % (e,), flush=True)

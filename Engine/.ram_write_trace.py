@@ -220,6 +220,17 @@ def main():
           % (iso, LOG), flush=True)
     try:
         while True:
+            try:
+                _mt = globals().get("_MEMTRIM_MOD")
+                if _mt is None:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(HERE, ".ram_memtrim.py"))
+                    _mt = _ilu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_mt)
+                    globals()["_MEMTRIM_MOD"] = _mt
+                _mt.maybe()
+            except Exception:
+                pass
             time.sleep(max(1.0, a.interval))
             try:
                 P = importlib.util.spec_from_file_location("wb_proc_io", os.path.join(HERE, ".ram_proc_io.py"))

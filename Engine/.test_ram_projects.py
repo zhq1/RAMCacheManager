@@ -1485,6 +1485,55 @@ class TestDiskIoParse(unittest.TestCase):
         self.assertEqual((c["today_read_mib"], c["today_write_mib"]), (3.0, 2.0))
 
 
+    def test_p27_physical_kernel_runtime_loss_same_boot_preserves_baseline(self):
+        """P27：非今日开机场景下内存盘 runtime 丢失时，必须沿用 SSD 留档的当日基线与 carry，不能重置 start 冻结统计。"""
+        m = load("wb_test_phys_rtloss", ".ram_io.py")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = tmp.name
+        m.PHYS_KERNEL_RUNTIME = os.path.join(base, "ram_io_phys_kernel.json")
+        m.KERNEL_RUNTIME = os.path.join(base, "ram_io_kernel.json")
+        m.STATE = os.path.join(base, "ram_io_stats.json")
+        os.environ["WB_RAM_DAILY_WAL"] = os.path.join(base, "daily_stats.jsonl")
+        m._WAL_MOD = None
+        m.PHYS_KERNEL_PERSIST_INTERVAL = 0.0
+        m._LAST_PHYS_PERSIST = 0.0
+        lt = time.localtime()
+        today0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 1, 0, 0, -1))
+        boot = today0 - 3600  # 昨日开机：boot_today=False，走 disk_prev 恢复分支
+        m._boot_time = lambda: boot
+        m._kernel_ioreg = lambda: ""
+
+        def raw(r, w):
+            return ("+-o IOBlockStorageDriver  <class IOBlockStorageDriver>\n"
+                    "  | +-o KIOXIA Media  <class IOMedia>\n"
+                    "  |   | \"Bytes (Read)\"=%d\n"
+                    "  |   | \"Bytes (Write)\"=%d\n") % (r, w)
+
+        mb = 1048576
+        # 昨日最后一笔：90/40 MiB
+        m.physical_kernel_sample(now=today0 - 100, raw=raw(90 * mb, 40 * mb))
+        # 跨日后：昨日末次累计成为今日基线；今日先写到 120/70（今日 30/30）
+        a = m.physical_kernel_sample(now=today0 + 100, raw=raw(120 * mb, 70 * mb))
+        self.assertEqual((a["start_r"], a["start_w"]), (90 * mb, 40 * mb))
+        self.assertEqual((a["today_read_mib"], a["today_write_mib"]), (30.0, 30.0))
+        persist = os.path.join(base, "ram_io_phys_kernel_persist.json")
+        with open(persist, encoding="utf-8") as f:
+            pr = json.load(f)
+        self.assertEqual(pr.get("carry_r"), 0)
+        self.assertIn("carry_w", pr)
+        # 模拟内存盘重建导致 runtime 丢失；累计继续增长到 130/80（今日真实 40/40）
+        os.unlink(m.PHYS_KERNEL_RUNTIME)
+        b = m.physical_kernel_sample(now=today0 + 200, raw=raw(130 * mb, 80 * mb))
+        self.assertEqual((b["start_r"], b["start_w"]), (90 * mb, 40 * mb),
+                         "runtime 丢失后必须沿用留档基线，不能重置为上次累计")
+        self.assertEqual((b["today_read_mib"], b["today_write_mib"]), (40.0, 40.0),
+                         "WAL 已记 30/30，恢复后应继续累加到 40/40 而非冻结")
+        # 再采一次保持单调（不重复叠加）
+        c = m.physical_kernel_sample(now=today0 + 203, raw=raw(131 * mb, 81 * mb))
+        self.assertEqual((c["today_read_mib"], c["today_write_mib"]), (41.0, 41.0))
+
+
     def test_p16_ram_media_locale_independent(self):
         """中英文 macOS 的 ram:// 介质名均须从物理盘排除、计入内存盘。"""
         m = load("wb_test_io_locale", ".ram_io.py")

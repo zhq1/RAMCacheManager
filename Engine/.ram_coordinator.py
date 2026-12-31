@@ -554,6 +554,17 @@ def daemon(interval=60):
     while running[0]:
         now = time.time()
         try:
+            _mt = globals().get("_MEMTRIM_MOD")
+            if _mt is None:
+                import importlib.util as _ilu
+                _sp = _ilu.spec_from_file_location("wb_memtrim", os.path.join(HERE, ".ram_memtrim.py"))
+                _mt = _ilu.module_from_spec(_sp)
+                _sp.loader.exec_module(_mt)
+                globals()["_MEMTRIM_MOD"] = _mt
+            _mt.maybe(now)
+        except Exception:
+            pass
+        try:
             _load1 = os.getloadavg()[0]
         except OSError:
             _load1 = 0.0

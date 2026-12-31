@@ -604,7 +604,17 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
               and int(disk_prev.get("read_bytes", 0) or 0) <= cum_r
               and int(disk_prev.get("write_bytes", 0) or 0) <= cum_w
               and _phys_same_boot(disk_prev, boot)):
-            start_r, start_w = int(disk_prev.get("read_bytes", 0) or 0), int(disk_prev.get("write_bytes", 0) or 0)
+            if disk_prev.get("day") == day:
+                # 同一开机、同一日内内存盘 runtime 丢失（如内存卷重建）：沿用留档里的
+                # 当日基线与 carry，不能把 start 重置为上次累计（否则增量远小于 WAL
+                # 已记值，WAL max 会永久冻结）；旧版留档缺字段时退回上次累计。
+                start_r = int(disk_prev.get("start_r", disk_prev.get("read_bytes", 0)) or 0)
+                start_w = int(disk_prev.get("start_w", disk_prev.get("write_bytes", 0)) or 0)
+                carry_r = int(disk_prev.get("carry_r", 0) or 0)
+                carry_w = int(disk_prev.get("carry_w", 0) or 0)
+            else:
+                # 跨日（未重启）且 runtime 缺失：以上一日末次累计为今日基线
+                start_r, start_w = int(disk_prev.get("read_bytes", 0) or 0), int(disk_prev.get("write_bytes", 0) or 0)
         else:
             start_r, start_w = cum_r, cum_w
         samples = [[float(now), cum_r, cum_w]]
@@ -655,7 +665,8 @@ def physical_kernel_sample(now=None, raw=None, force_persist=False):
             pass
         rec = {"day": day, "boot_ts": boot, "today_r": today_r, "today_w": today_w,
                "read_bytes": cum_r, "write_bytes": cum_w,
-               "start_r": start_r, "start_w": start_w, "ts": float(now)}
+               "start_r": start_r, "start_w": start_w,
+               "carry_r": carry_r, "carry_w": carry_w, "ts": float(now)}
         try:
             pp = _phys_persist_file()
             # 同日同开机单调保护：内存盘 runtime 丢失瞬间不得用偏小值覆盖全天累计
