@@ -23,6 +23,7 @@ import math
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -36,6 +37,17 @@ AUTO_SHRINK_RATIO = 0.25
 AUTO_SHRINK_HOLD_S = 30.0
 AUTO_SAMPLE_INTERVAL_S = 2.0
 AUTO_MAX_SAMPLES = 288
+
+# 高水位驱逐：外部进程直写显存卷的可重建构建缓存（如 Go GOCACHE）无预算约束，
+# 配额打满会产生 NFS ENOSPC（VramStore.alloc -> MemoryError -> NFSERR_NOSPC）。
+# 配额已达 0.9×hard 自动上限无法再扩时，按 mtime 最旧优先驱逐到目标水位。
+EVICT_RATIO = float(os.environ.get("WB_RAM_VRAM_EVICT_RATIO", "0.88"))
+EVICT_TARGET_RATIO = float(os.environ.get("WB_RAM_VRAM_EVICT_TARGET_RATIO", "0.75"))
+EVICT_MIN_FREE_MIB = float(os.environ.get("WB_RAM_VRAM_EVICT_MIN_FREE_MIB", "64"))
+EVICT_INTERVAL_S = float(os.environ.get("WB_RAM_VRAM_EVICT_INTERVAL_S", "3"))
+EVICT_MAX_MIB = float(os.environ.get("WB_RAM_VRAM_EVICT_MAX_MIB", "128"))
+EVICT_DIR_PREFIXES = tuple(s.strip() for s in
+                           os.environ.get("WB_RAM_VRAM_EVICT_DIRS", "gocache").split(",") if s.strip())
 # 配额变更迟滞：真实故障为 21:15–21:22 之间配额在 96/128/160 间每 1–3 秒来回抖动（60 次调配额）。
 # 两道闸门：① 任何变更距上次变更 ≥ AUTO_CHANGE_MIN_INTERVAL_S；
 # ② 方向确认：缩容需连续 AUTO_SHRINK_CONFIRM 轮同向；gate_quota 默认 growth_confirm=AUTO_SHRINK_CONFIRM
@@ -232,6 +244,7 @@ class VramfsDaemon(object):
         self.last_probe = 0.0
         self.stopping = False
         self.last_gc = 0.0
+        self.last_evict = 0.0
         self.known_hard_mib = 0
         self.was_auto = True
         os.makedirs(self.state_dir, exist_ok=True)
@@ -493,6 +506,74 @@ class VramfsDaemon(object):
         if removed:
             self.log("清理显存卷遗留文件 %d 个，释放 %.1f MiB" % (removed, freed / 1048576.0))
 
+    def evict_rebuildable(self, stats, now):
+        """显存卷高水位驱逐：外部进程直写的可重建编译缓存（默认 gocache*，如 Go GOCACHE）
+        在配额逼近打满时按 mtime 最旧优先删除，降到目标水位，防 NFS 写 ENOSPC。
+
+        - 只删白名单前缀目录内的普通文件（绝不碰社交/日志/软链目标/用户数据）；
+        - 配额已达 0.9×hard 自动上限不可再扩时的唯一防线；
+        - 每轮限量 EVICT_MAX_MIB，避免长时占用 NFS 锁；间隔 EVICT_INTERVAL_S 节流。
+        """
+        if not EVICT_DIR_PREFIXES:
+            return
+        if now - self.last_evict < EVICT_INTERVAL_S:
+            return
+        try:
+            quota = float(stats.get("quota_mib") or 0.0)
+            used = float(stats.get("used_mib") or 0.0)
+        except (TypeError, ValueError):
+            return
+        if quota <= 0:
+            return
+        avail = quota - used
+        if used < quota * EVICT_RATIO and avail >= EVICT_MIN_FREE_MIB:
+            return
+        self.last_evict = now
+        target_used = quota * EVICT_TARGET_RATIO
+        need = used - target_used
+        if need <= 0:
+            return
+        try:
+            names = os.listdir(self.mount_point)
+        except OSError:
+            return
+        cands = []
+        for name in names:
+            if not any(name.startswith(p) for p in EVICT_DIR_PREFIXES):
+                continue
+            root = os.path.join(self.mount_point, name)
+            if os.path.islink(root) or not os.path.isdir(root):
+                continue
+            for dp, _dns, fns in os.walk(root, followlinks=False):
+                for fn in fns:
+                    p = os.path.join(dp, fn)
+                    try:
+                        st = os.lstat(p)
+                        if stat.S_ISREG(st.st_mode):
+                            cands.append((st.st_mtime, st.st_size, p))
+                    except OSError:
+                        continue
+        if not cands:
+            self.log("显存卷高水位 %.0f/%.0f MiB 但无 gocache 候选可驱逐" % (used, quota))
+            return
+        cands.sort(key=lambda x: x[0])
+        need_b = need * 1048576.0
+        cap = EVICT_MAX_MIB * 1048576.0
+        freed = 0.0
+        removed = 0
+        for _mt, sz, p in cands:
+            if freed >= need_b or freed >= cap:
+                break
+            try:
+                os.unlink(p)
+                freed += sz
+                removed += 1
+            except OSError:
+                continue
+        if removed:
+            self.log("显存卷高水位驱逐可重建缓存 %d 个 / %.1f MiB（used %.0f/%.0f -> 目标 %.0f）" % (
+                removed, freed / 1048576.0, used, quota, target_used))
+
     def read_demand(self, now):
         """读取分层上报的待迁入显存需求（≤2s 缓存，文件缺失视为 0）。"""
         if now - self.last_demand_read < 2.0:
@@ -612,6 +693,8 @@ class VramfsDaemon(object):
         if self.is_mounted():
             self.cleanup_legacy_artifacts(now)
         stats = read_json(self.stats_path, {}) or {}
+        if self.is_mounted():
+            self.evict_rebuildable(stats, now)
         hard = int(stats.get("hard_limit_mib") or 0)
         if hard > 0:
             self.known_hard_mib = hard

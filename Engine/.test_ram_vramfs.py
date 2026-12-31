@@ -1153,5 +1153,72 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
                 self.assertEqual(pre_type, 2, "%s wcc.pre_op_attr not dir" % name)
 
 
+    def test_v33_high_water_evicts_oldest_gocache_only(self):
+        """显存卷高水位驱逐：仅删 gocache* 可重建缓存，最旧优先，降到目标水位；白名单外不动；低水位/节流不触发。"""
+        import tempfile
+        dm = load("wb_vramfs_daemon_v33", ".ram_vramfs_daemon.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "gocache-local", "aa")
+            os.makedirs(root)
+            files = []
+            for i in range(5):
+                p = os.path.join(root, "f%d" % i)
+                with open(p, "wb") as f:
+                    f.truncate(4 * 1024 * 1024)
+                os.utime(p, (1000 + i * 10, 1000 + i * 10))
+                files.append(p)
+            keep = os.path.join(td, "_social", "keep.bin")
+            os.makedirs(os.path.dirname(keep))
+            with open(keep, "wb") as f:
+                f.truncate(1024)
+            gomod = os.path.join(td, "gomod", "mod.zip")
+            os.makedirs(os.path.dirname(gomod))
+            with open(gomod, "wb") as f:
+                f.truncate(1024)
+            obj = dm.VramfsDaemon.__new__(dm.VramfsDaemon)
+            obj.mount_point = td
+            obj.last_evict = 0.0
+            logs = []
+            obj.log = lambda m: logs.append(m)
+
+            # ① 92/100：avail=8<64 且 used≥88% → need=17MiB → 删最旧 5 个(20MiB) 才够
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 92.0}, now=2000.0)
+            self.assertEqual([os.path.exists(p) for p in files],
+                             [False, False, False, False, False])
+            self.assertTrue(os.path.exists(keep), "非白名单目录不得删除")
+            self.assertTrue(os.path.exists(gomod), "非白名单目录不得删除")
+            self.assertTrue(any("驱逐" in s for s in logs))
+
+            # ② 低水位（50/100 且 avail≥64）不触发
+            p2 = os.path.join(root, "late1")
+            with open(p2, "wb") as f:
+                f.truncate(4 * 1024 * 1024)
+            os.utime(p2, (9000, 9000))
+            obj.last_evict = 0.0
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 50.0}, now=3000.0)
+            self.assertTrue(os.path.exists(p2), "低水位不得驱逐")
+
+            # ③ 间隔节流：3s 内不重复驱逐
+            obj.last_evict = 3000.0
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 95.0}, now=3001.0)
+            self.assertTrue(os.path.exists(p2), "间隔内不得驱逐")
+
+            # ④ avail<64MiB（80/100 → avail=20）触发：need=5MiB → 删最旧 2 个(8MiB)
+            p3 = os.path.join(root, "late2")
+            with open(p3, "wb") as f:
+                f.truncate(4 * 1024 * 1024)
+            os.utime(p3, (9100, 9100))
+            obj.last_evict = 0.0
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 80.0}, now=5000.0)
+            self.assertFalse(os.path.exists(p2), "最旧文件应先被驱逐")
+            self.assertFalse(os.path.exists(p3), "次旧文件应继续被驱逐到目标水位")
+            self.assertTrue(os.path.exists(keep) and os.path.exists(gomod),
+                            "白名单外始终不动")
+
+            # ⑤ 无候选不报错、不抛
+            obj.last_evict = 0.0
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 95.0}, now=6000.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
