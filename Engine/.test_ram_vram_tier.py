@@ -2422,7 +2422,71 @@ class S2TierPolicyTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WB_VRAM_TIER_SWAP_USED_MIB": "bad"}):
             self.assertGreaterEqual(self.t.swap_used_mib(), 0.0)
 
+    def _prod_swap_env(self, avail=5200.0, swap_used=2300.0, pps_out=0.0, pps_in=0.0):
+        """生产口径（未注入 WB_VRAM_TIER_SWAP_USED_MIB）：用 WB_RAM_MEM_* 驱动真实 memguard。"""
+        saved = {k: os.environ.pop(k) for k in list(os.environ)
+                 if k.startswith("WB_VRAM_TIER_SWAP_USED_MIB") or k.startswith("WB_RAM_MEM_")}
+        env = {"WB_RAM_MEM_PHYS_MIB": "16384", "WB_RAM_MEM_AVAIL_MIB": str(avail),
+               "WB_RAM_MEM_SWAP_USED_MIB": str(swap_used),
+               "WB_RAM_MEM_SWAPOUT_PPS": str(pps_out), "WB_RAM_MEM_SWAPIN_PPS": str(pps_in)}
+        d = mock.patch.dict(os.environ, env)
+        d.start()
+        def _restore():
+            d.stop()
+            for k in list(os.environ):
+                if k.startswith("WB_RAM_MEM_"):
+                    os.environ.pop(k, None)
+            os.environ.update(saved)
+        self.addCleanup(_restore)
 
+    def test_t2_05_stale_swap_stock_does_not_block_ram_tier(self):
+        """T2-05：swap 历史存量 2300MiB 但写 0B/s、可用 5.2GiB → 不判内存压力、预算不收紧。"""
+        self._prod_swap_env(avail=5200.0, swap_used=2300.0, pps_out=0.0)
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 2000.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=5200.0):
+            self.assertFalse(self.t.swap_pressure())
+            self.assertFalse(self.t.ram_pressure())
+            # fs 余量 2000 - reserve(16) = 1984 > 5200*0.15=780 → 应是 780 而非被存量打到 0
+            self.assertAlmostEqual(self.t.ram_budget_mib(), 5200.0 * self.t.RAM_SHARE, places=1)
+
+    def test_t2_06_active_swap_still_blocks_ram_tier(self):
+        """T2-06：真实活跃换出（swapout 500页/s）仍判压力、预算降为 0。"""
+        self._prod_swap_env(avail=5200.0, swap_used=900.0, pps_out=500.0)
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 2000.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=5200.0):
+            self.assertTrue(self.t.swap_pressure())
+            self.assertTrue(self.t.ram_pressure())
+            self.assertEqual(self.t.ram_budget_mib(), 0.0)
+
+    def test_t2_07_low_available_memory_still_pressure(self):
+        """T2-07：可用物理内存低于 400MiB 判压力、预算 0（即使 swap 无活动）。"""
+        self._prod_swap_env(avail=200.0, swap_used=0.0, pps_out=0.0)
+        with mock.patch.object(self.t, "_ram_volumes", return_value=[(self.vols[0], 2000.0)]), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=200.0):
+            self.assertTrue(self.t.ram_pressure())
+            self.assertEqual(self.t.ram_budget_mib(), 0.0)
+
+    def test_t2_08_build_ram_budget_uses_active_swap_not_stock(self):
+        """T2-08：热构建回退内存盘预算不再被 swap 存量冻结（活跃时仍为 0）。"""
+        with mock.patch.object(self.t, "ram_pressure", return_value=False), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=5000.0):
+            self._prod_swap_env(avail=5200.0, swap_used=2300.0, pps_out=0.0)
+            self.assertGreater(self.t.build_ram_budget_mib(), 0.0)
+        with mock.patch.object(self.t, "ram_pressure", return_value=False), \
+             mock.patch.object(self.t, "mem_avail_mib", return_value=5000.0):
+            self._prod_swap_env(avail=5200.0, swap_used=900.0, pps_out=500.0)
+            self.assertEqual(self.t.build_ram_budget_mib(), 0.0)
+
+    def test_t2_09_ram_demote_gate_uses_active_pressure_only(self):
+        """T2-09：RAM 层热构建缓存降层只看活跃压力（pressure），不再被 swap 存量触发赶回物理盘。"""
+        import inspect
+        self._prod_swap_env(avail=5200.0, swap_used=2300.0, pps_out=0.0)
+        self.assertFalse(self.t.ram_pressure())
+        src = inspect.getsource(self.t.enforce)
+        self.assertNotIn("swap_used_mib() >= SWAP_CRITICAL_MIB", src)
+        self.assertIn("active and not dry_run and pressure", src)
+        # 活跃压力时仍会进入降层（pressure=True → 段内动作分支存在）
+        self.assertIn('"ram->disk(pressure)"', src)
 
 
 class BuildHotWriteStabilityTests(unittest.TestCase):

@@ -46,8 +46,19 @@ IDLE_FLUSH_SEC = float(os.environ.get("WB_BUILD_IDLE_FLUSH", "1800"))
 ACTIVE_WINDOW_SEC = 120.0
 # 显存限额与单轮限额（防 NFS 全局锁长时占用）
 MAX_HOT_FILES = int(os.environ.get("WB_BUILD_HOT_MAX_FILES", "2000"))
-MAX_HOT_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_MIB", "768"))
-MAX_FILE_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_FILE_MIB", "128"))
+MAX_HOT_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_MIB", "880"))
+# 显存内其它消费者（社交/日志/_tier）预留：热文件预算不再与 vramfs used_mib 双重计数
+VRAM_OTHER_RESERVE_MIB = float(os.environ.get("WB_BUILD_HOT_VRAM_RESERVE_MIB", "280"))
+# 历史热编译产物预热常驻：显存空闲时把已证明的热文件提前放入显存（VRAM 丢失后自动回填，
+# 下一次编译的首次写入直接落显存而非先写物理盘）；连续无写入超过此时长不再预热。
+PREWARM_MAX_AGE_SEC = float(os.environ.get("WB_BUILD_HOT_PREWARM_MAX_AGE", "604800"))
+# 增量编译会话内在的高频重写缓存文件名（每次编译都会原地改写，属于结构性热文件）：
+# 即使状态历史丢失（显存重建/状态重建）也允许在显存空闲时预热回显存。
+HOT_CACHE_BASENAMES = frozenset((
+    "query-cache.bin", "dep-graph.bin", "dep-graph.part.bin", "work-products.bin",
+))
+PREWARM_MIN_FREE_MIB = float(os.environ.get("WB_BUILD_HOT_PREWARM_MIN_FREE_MIB", "96"))
+MAX_FILE_MIB = float(os.environ.get("WB_BUILD_HOT_MAX_FILE_MIB", "256"))  # 单个热文件上限：增量 query-cache 可达 190MiB+
 TICK_MAX_FILES = int(os.environ.get("WB_BUILD_HOT_TICK_FILES", "200"))
 TICK_MAX_MIB = float(os.environ.get("WB_BUILD_HOT_TICK_MIB", "128"))
 BASENAME_SUFFIX = ".wb_baseline"
@@ -243,6 +254,20 @@ def hot_active(root, layer=None):
     return vram_active(root) if layer == "vram" else os.path.isdir(root)
 
 
+def vram_room_mib():
+    """显存卷当前可再写入余量（quota - used - 预热保留）；状态缺失返回 0（保守不预热）。"""
+    try:
+        with open(os.path.join(RAM_HOME, "vramfs_status.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        quota = float(d.get("quota_mib") or 0.0)
+        used = float(d.get("used_mib") or 0.0)
+        if quota <= 0:
+            return 0.0
+        return max(0.0, quota - used - PREWARM_MIN_FREE_MIB)
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
 def hot_limits(root, layer=None):
     """按实际目标卷净余收口热文件上限，避免写爆内存盘/显存。"""
     if layer is None:
@@ -257,14 +282,15 @@ def hot_limits(root, layer=None):
         except OSError:
             pass
     else:
-        # 显存层：按当前配额余量收口，给社交缓存/预留在显存卷留出空间
+        # 显存层：热文件自身占用的显存会同时反映在 vramfs used_mib 中，
+        # 因此不能再用 used_mib 扣减预算（否则与 used[lay] 双重计数，热层实际只用到一半、显存大量空闲）；
+        # 改为按配额给其它消费者（社交/日志/_tier）固定预留后收口总预算。
         try:
             with open(os.path.join(RAM_HOME, "vramfs_status.json"), encoding="utf-8") as f:
                 d = json.load(f)
             quota = float(d.get("quota_mib") or 0.0)
-            used = float(d.get("used_mib") or 0.0)
             if quota > 0:
-                room = max(0.0, quota * 0.92 - used - 48.0)
+                room = max(0.0, quota * 0.90 - VRAM_OTHER_RESERVE_MIB)
                 max_mib = min(max_mib, room)
         except (OSError, ValueError, TypeError):
             pass
@@ -578,6 +604,35 @@ def is_idle(rec, now=None, idle_sec=IDLE_FLUSH_SEC):
     return now - float(rec.get("last_write") or 0) >= idle_sec
 
 
+def prewarm_ok(rec, path, now=None):
+    """显存空闲/恢复后是否可把历史热编译产物预热常驻显存。
+
+    依据：文件旁存在 .wb_baseline（此前已嵌入过 → 确认是热写产物），或写入次数达热阈值
+    且最近 PREWARM_MAX_AGE_SEC 内仍有写入。预热后文件软链指向显存，下一次编译首次改写
+    即直接落显存；显存丢失时已由 restore 从基线无写盘恢复，并在下一轮自动回填。
+    """
+    if os.environ.get("WB_BUILD_HOT_PREWARM", "1") == "0":
+        return False
+    if not isinstance(rec, dict):
+        return False
+    try:
+        baseline = rec.get("baseline") or (path + BASENAME_SUFFIX)
+        if os.path.isfile(baseline):
+            return True
+    except OSError:
+        pass
+    now = time.time() if now is None else float(now)
+    age = now - float(rec.get("last_write") or 0)
+    if age > PREWARM_MAX_AGE_SEC:
+        return False
+    if int(rec.get("writes") or 0) >= HOT_WRITE_COUNT:
+        return True
+    # 增量编译内在缓存：文件名本身即结构性热文件（每次编译原地改写），不依赖写入计数
+    if os.path.basename(path) in HOT_CACHE_BASENAMES:
+        return True
+    return False
+
+
 def vram_path_for(path, vroot=None):
     vroot = vroot or vram_root()
     key = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:24]
@@ -628,8 +683,13 @@ def embed(path, rec, vroot=None, dry_run=False, layer=None):
     return True, "ok"
 
 
-def flush(path, rec, dry_run=False):
-    """空闲后仅把与基线不同的文件写回硬盘；内容相同则 0 写盘。"""
+def flush(path, rec, dry_run=False, restore=False):
+    """把与物理基线不同的内容写回硬盘（内容相同则 0 写盘）。
+
+    restore=False（默认，空闲回写）：只把差异固化到物理基线，**保留显存副本与软链**，
+    下次编译的改写仍直接落显存（频繁编译常驻显存，显存空闲时持续被利用）；
+    restore=True（关机/退出 --flush）：额外恢复为物理文件，避免易失卷丢失后悬空。
+    """
     target = rec.get("vram") or ""
     baseline = rec.get("baseline") or (path + BASENAME_SUFFIX)
     if not target or not os.path.isfile(target) or not os.path.isfile(baseline):
@@ -637,6 +697,8 @@ def flush(path, rec, dry_run=False):
     if not differs(target, baseline):
         if dry_run:
             return True, "same_dry_run"
+        if not restore:
+            return True, "same_no_write"
         try:
             if os.path.islink(path):
                 os.unlink(path)
@@ -651,10 +713,11 @@ def flush(path, rec, dry_run=False):
     try:
         shutil.copy2(target, tmp)
         os.replace(tmp, baseline)
-        if os.path.islink(path):
-            os.unlink(path)
-        os.rename(baseline, path)
-        os.unlink(target)
+        if restore:
+            if os.path.islink(path):
+                os.unlink(path)
+            os.rename(baseline, path)
+            os.unlink(target)
     except OSError as e:
         if os.path.lexists(tmp):
             try:
@@ -777,7 +840,7 @@ def _refresh_embedded(rec, target, now):
 
 
 def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state_file=None,
-         imp=None, max_scan_files=4000, ram_volumes=None):
+         imp=None, max_scan_files=12000, ram_volumes=None):
     """一轮文件级差异化调度。返回摘要 dict。绝不抛出。"""
     now = time.time() if now is None else now
     explicit_vroot = vroot is not None
@@ -810,10 +873,23 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         lay = rec.get("layer") or ("vram" if _is_vram_root(target) else "ram")
         if os.path.islink(path):
             if not os.path.exists(path):
-                # 易失副本丢失/悬空：物理基线 rename 回原路径（0 写盘）
+                # 易失副本丢失/悬空：物理基线 rename 回原路径（0 写盘）。
+                # 保留写入历史（不 pop 记录）：显存恢复/空闲时按历史热文件重新预热回填，
+                # 避免一次显存重启就把热写知识清零、下次编译重新先写物理盘。
                 ok, why = restore_on_missing(path, rec)
                 (actions if ok else errors).append((path, "restore", why))
-                files.pop(path, None)
+                if ok:
+                    rec["vram"] = ""
+                    rec["root"] = ""
+                    rec.pop("layer", None)
+                    rec.pop("flushed_sig", None)
+                    try:
+                        st = os.stat(path)
+                        rec["size"], rec["mtime_ns"] = st.st_size, st.st_mtime_ns
+                        rec["sig"] = list(_sig(st))
+                    except OSError:
+                        pass
+                    rec["restored_at"] = now
                 dirty = True
                 continue
             if lay in used:
@@ -835,16 +911,16 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                     continue
             if not is_idle(rec, now):
                 continue
+            if rec.get("flushed_sig") == [rec.get("size"), rec.get("mtime_ns")]:
+                continue  # 本轮空闲基线已同步，保留显存常驻不重复写盘
             if dry_run:
                 actions.append((path, "flush", "dry_run"))
                 continue
-            ok, why = flush(path, rec, dry_run=False)
+            ok, why = flush(path, rec, dry_run=False, restore=False)
             (actions if ok else errors).append((path, "flush", why))
-            files.pop(path, None)
-            dirty = True
-            if lay in used:
-                used[lay] = max(0.0, used[lay] - float(rec.get("size") or 0) / 1048576.0)
-                count[lay] = max(0, count[lay] - 1)
+            if ok:
+                rec["flushed_sig"] = [rec.get("size"), rec.get("mtime_ns")]
+                dirty = True
             continue
         # 路径不再是软链：编译工具以 rename 覆盖了软链（变成真实物理文件）
         if os.path.isfile(path) and os.path.isfile(rec.get("baseline") or (path + BASENAME_SUFFIX)):
@@ -868,10 +944,64 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         files.pop(path, None)
         dirty = True
 
+    # 1b) 预热常驻：显存空闲或显存重建后，把历史热文件（此前嵌入过/写入多次/增量编译内在缓存）
+    #     提前放回显存。这样显存不再空转，下一次编译的首次改写直接经软链落显存、不先写物理盘。
+    #     按最近写入优先，受显存热层预算与单轮限额约束；不改变物理文件语义。
+    seen = set()
+    prewarm_n = 0
+    if active:
+        try:
+            pre_cands = []
+            for path, rec in files.items():
+                if not isinstance(rec, dict) or rec.get("vram"):
+                    continue
+                if not prewarm_ok(rec, path, now):
+                    continue
+                try:
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                pre_cands.append((float(rec.get("last_write") or 0), path, rec, st))
+            pre_cands.sort(key=lambda x: -x[0])
+            for _lw, path, rec, st in pre_cands:
+                if tick_files >= TICK_MAX_FILES:
+                    break
+                size_mib = st.st_size / 1048576.0
+                if size_mib <= 0 or size_mib > MAX_FILE_MIB:
+                    continue
+                if not is_build_artifact(path, imp=imp, check_link=True):
+                    continue
+                if explicit_vroot:
+                    root, lay, available = vroot, layer, active
+                else:
+                    root, lay, available = target_layer_root(size_mib, rec, ram_volumes)
+                if not available or lay == "none" or not root:
+                    continue
+                lay_files, lay_mib = hot_limits(root, lay)
+                if count[lay] >= lay_files or used[lay] + size_mib > lay_mib:
+                    continue
+                if lay == "vram" and size_mib > vram_room_mib():
+                    continue  # 显存余量不足（高水位/其它消费者增长）时暂停预热，避免与驱逐互相抖动
+                if tick_files > 0 and tick_mib + size_mib > TICK_MAX_MIB:
+                    continue
+                ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
+                (actions if ok else errors).append((path, "embed", why))
+                if ok and not dry_run:
+                    dirty = True
+                    prewarm_n += 1
+                    rec["last_write"] = max(float(rec.get("last_write") or 0), now)
+                    count[lay] += 1
+                    used[lay] += size_mib
+                    tick_files += 1
+                    tick_mib += size_mib
+        except Exception as e:
+            errors.append(("prewarm", repr(e)))
+
     # 2) 文件差异化：仅「变更过/刚写入」的热产物进易失层，未变更文件始终从物理盘读；
     #    小体积高频写→内存盘，其余（大体积/增量会话）→显存优先。
     scanned = 0
-    seen = set()
     try:
         roots = _dedupe_roots(discover_build_dirs(home=home, extra_roots=extra_roots))
         for path, st in iter_build_artifacts(roots, max_files=max_scan_files, imp=imp, seen_out=seen):
@@ -883,7 +1013,8 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             if record_writes(state, path, now=now, st=st) or not had:
                 dirty = True
             rec = files.get(path)
-            if not is_hot(rec, now):
+            hot_now = is_hot(rec, now)
+            if not hot_now and not prewarm_ok(rec, path, now):
                 continue
             size_mib = st.st_size / 1048576.0
             if size_mib <= 0 or size_mib > MAX_FILE_MIB:
@@ -897,7 +1028,11 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             lay_files, lay_mib = hot_limits(root, lay)
             if count[lay] >= lay_files or used[lay] + size_mib > lay_mib:
                 continue
-            if tick_files >= TICK_MAX_FILES or tick_mib + size_mib > TICK_MAX_MIB:
+            if tick_files >= TICK_MAX_FILES:
+                continue
+            # 单文件可大于单轮预算：每轮至少允许嵌入 1 个文件，避免大热文件（如 190MiB query-cache）
+            # 因 tick_mib+size > TICK_MAX_MIB 永远无法嵌入、长期滞留物理盘
+            if tick_files > 0 and tick_mib + size_mib > TICK_MAX_MIB:
                 continue
             ok, why = embed(path, rec, vroot=root, dry_run=dry_run, layer=lay)
             (actions if ok else errors).append((path, "embed", why))
@@ -926,9 +1061,11 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
 
     hot_count = count["ram"] + count["vram"]
     hot_used = used["ram"] + used["vram"]
+    prewarmed = prewarm_n
     if not dry_run and dirty:
         save_state(state, st_path)
     return {"ts": now, "active": active, "layer": layer, "state_dirty": bool(dirty),
+            "prewarmed": prewarmed,
             "layers": {"ram": {"files": count["ram"], "mib": round(used["ram"], 2)},
                        "vram": {"files": count["vram"], "mib": round(used["vram"], 2)}},
             "hot_files": hot_count, "hot_mib": round(hot_used, 2),
@@ -957,7 +1094,7 @@ def flush_all(state_file=None, dry_run=False):
         if dry_run:
             actions.append((path, "flush", "dry_run"))
             continue
-        ok, why = flush(path, rec, dry_run=False)
+        ok, why = flush(path, rec, dry_run=False, restore=True)
         (actions if ok else errors).append((path, "flush", why))
         if ok:
             state["files"].pop(path, None)

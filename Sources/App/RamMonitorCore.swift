@@ -3663,9 +3663,17 @@ ReadWriteRow(
     writeAvg: mounted ? avgW : "未挂载",
     labelTint: cVram)
 let vramSrcPaths = vv.tierEntries.filter { $0.tier == "vram" }.prefix(3).map { $0.path }
-Text("显存盘数据来源：" + (vramSrcPaths.isEmpty
-    ? "暂无放置到显存卷的目录（放置层自动发现/手动纳入后软链到卷内 _tier/auto_*）"
-    : vramSrcPaths.joined(separator: "、") + "（显存优先放置层软链到卷内 _tier/auto_*）"))
+let vramDirNames = vv.vramDirs.sorted { $0.bytes > $1.bytes }.prefix(4).map { $0.name }
+let vramSrcText: String = { () -> String in
+    if !vramSrcPaths.isEmpty {
+        return vramSrcPaths.joined(separator: "、") + "（显存优先放置层软链到卷内 _tier/auto_*）"
+    }
+    if !vramDirNames.isEmpty {
+        return "卷内目录 " + vramDirNames.joined(separator: "、") + "（日志/社交缓存/编译热文件自动分层，空闲显存常驻预热热文件）"
+    }
+    return "暂无放置到显存卷的目录（日志/社交缓存/编译热产物检测到高频写入后自动切入）"
+}()
+Text("显存盘数据来源：" + vramSrcText)
     .font(.system(size: 10.5))
     .foregroundColor(cSub)
     .lineLimit(2)

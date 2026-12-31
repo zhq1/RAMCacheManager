@@ -465,6 +465,73 @@ def swap_used_mib():
         return 0.0
 
 
+_MEMGUARD_MOD = []
+
+
+def _memguard_mod():
+    """加载 .ram_memguard（活跃 swap 速率判定）；失败返回 None 由调用方回退存量口径。"""
+    if _MEMGUARD_MOD:
+        return _MEMGUARD_MOD[0]
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_memguard.py")
+    try:
+        spec = importlib.util.spec_from_file_location("wb_vram_tier_memguard", p)
+        mg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mg)
+        _MEMGUARD_MOD[:] = [mg]
+        return mg
+    except Exception:
+        return None
+
+
+def _swap_gate_legacy():
+    """测试/显式注入 WB_VRAM_TIER_SWAP_USED_MIB 时沿用存量阈值模型（保持可测与显式语义）。"""
+    return os.environ.get("WB_VRAM_TIER_SWAP_USED_MIB") not in (None, "")
+
+
+def swap_pressure(now=None):
+    """活跃 swap/低可用内存压力。
+
+    `sysctl vm.swapusage used` 只是历史换出页仍占用交换文件，macOS 不会主动回收，
+    存量高不代表正在换页（实测 used 2.3GiB 时写 0 B/s、可用物理内存 5.5GiB）。
+    生产口径复用 .ram_memguard：只有活跃换出（vm_stat Swapouts 速率）或可用内存低才算压力；
+    否则历史存量不得阻断内存盘增长/迁入，避免 5GiB 空闲内存白白闲置、缓存被赶去写 SSD。
+    """
+    if _swap_gate_legacy():
+        return swap_used_mib() >= SWAP_CRITICAL_MIB
+    mg = _memguard_mod()
+    if mg is not None:
+        try:
+            b = mg.growth_budget()
+            return bool(b.get("swap_active")) or b.get("level") in ("PRESSURE", "CRITICAL")
+        except Exception:
+            pass
+    return swap_used_mib() >= SWAP_CRITICAL_MIB
+
+
+def _swap_budget_factor(now=None):
+    """内存盘预算 swap 系数：活跃压力时为 0，CAUTION 减半；历史存量不收紧。"""
+    if _swap_gate_legacy():
+        swap = swap_used_mib()
+        if swap > SWAP_USED_MAX_MIB:
+            return max(0.0, 1.0 - (swap - SWAP_USED_MAX_MIB) / SWAP_USED_MAX_MIB)
+        return 1.0
+    mg = _memguard_mod()
+    if mg is not None:
+        try:
+            b = mg.growth_budget()
+            if bool(b.get("swap_active")) or b.get("level") in ("PRESSURE", "CRITICAL"):
+                return 0.0
+            if b.get("level") == "CAUTION":
+                return 0.5
+            return 1.0
+        except Exception:
+            pass
+    swap = swap_used_mib()
+    if swap > SWAP_USED_MAX_MIB:
+        return max(0.0, 1.0 - (swap - SWAP_USED_MAX_MIB) / SWAP_USED_MAX_MIB)
+    return 1.0
+
+
 def ram_budget_mib(now=None):
     """内存盘回退层可用预算：min(物理可用内存×15%×swap系数, 各卷按容量比例保留后可写余量)。"""
     override = os.environ.get("WB_VRAM_TIER_RAM_BUDGET_MIB")
@@ -478,10 +545,7 @@ def ram_budget_mib(now=None):
         return 0.0
     share = _env_float("WB_VRAM_TIER_RAM_SHARE", RAM_SHARE)
     mem_budget = max(0.0, mem_avail_mib(now) * share)
-    swap = swap_used_mib()
-    if swap > SWAP_USED_MAX_MIB:
-        factor = max(0.0, 1.0 - (swap - SWAP_USED_MAX_MIB) / SWAP_USED_MAX_MIB)
-        mem_budget *= factor
+    mem_budget *= _swap_budget_factor(now)
     fs_budget = sum(max(0.0, avail - _volume_reserve_mib(avail)) for _, avail in vols)
     return min(mem_budget, fs_budget)
 
@@ -492,7 +556,7 @@ def ram_pressure(now=None):
         return ram_budget_mib(now) <= 0.0
     if mem_avail_mib(now) < MEM_LOW_MIB:
         return True
-    if swap_used_mib() >= SWAP_USED_MAX_MIB * 2:
+    if swap_pressure(now):
         return True
     vols = _ram_volumes()
     return bool(vols) and sum(max(0.0, avail - _volume_reserve_mib(avail))
@@ -1385,7 +1449,7 @@ def build_ram_budget_mib(now=None):
     """热构建回退内存盘实时预算：内存紧张/swap 危险时为 0；显存放不下才适度用内存。"""
     if ram_pressure(now):
         return 0.0
-    if swap_used_mib() >= SWAP_CRITICAL_MIB:
+    if swap_pressure(now):
         return 0.0
     share = _env_float("WB_VRAM_TIER_RAM_BUILD_SHARE", RAM_BUILD_SHARE)
     cap = _env_float("WB_VRAM_TIER_RAM_BUILD_MAX_MIB", RAM_BUILD_MAX_MIB)
@@ -1493,7 +1557,7 @@ def _ensure_build_ram_capacity(need_mib, now, dry_run=False):
     avail = max(0.0, free - _volume_reserve_mib(free))
     if avail >= need:
         return avail
-    if ram_pressure(now) or swap_used_mib() >= SWAP_CRITICAL_MIB:
+    if ram_pressure(now) or swap_pressure(now):
         return avail
     step = int(_env_float("WB_VRAM_TIER_RAM_GROW_STEP_MIB", RAM_BUILD_GROW_STEP_MIB))
     max_mib = _env_float("WB_VRAM_TIER_RAM_GROW_MAX_MIB", RAM_BUILD_GROW_MAX_MIB)
@@ -4371,7 +4435,7 @@ def enforce(now=None, dry_run=False, max_items=64, refresh_discover=False):
                     errors.append((k, "冷构建回退物理盘失败"))
 
     # 5) 内存紧张/swap 危险时，把空闲的热构建内存盘项回写物理盘释放真实内存（运行中缩容）
-    if active and not dry_run and (pressure or swap_used_mib() >= SWAP_CRITICAL_MIB):
+    if active and not dry_run and pressure:
         for k, ent in list(entries.items()):
             if not isinstance(ent, dict) or ent.get("tier") != "ram":
                 continue

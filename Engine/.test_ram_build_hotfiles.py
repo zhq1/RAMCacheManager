@@ -37,6 +37,7 @@ class BuildHotfilesTests(unittest.TestCase):
         os.environ["WB_BUILD_HOT_STATE"] = self.state
         with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
             json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 1326.0, "used_mib": 100.0,
                        "heartbeat": time.time()}, f)
 
     def tearDown(self):
@@ -107,9 +108,9 @@ class BuildHotfilesTests(unittest.TestCase):
         self.assertEqual(os.stat(baseline).st_mtime_ns, b_mtime)
         self.assertTrue(os.path.islink(p))
 
-    # --- H05/H06：空闲后仅回写差异 ---
+    # --- H05/H06：空闲后仅回写差异（写回物理基线但保留显存常驻） ---
     def test_h05_idle_flushes_only_diff_files(self):
-        """H05：两个热文件仅一个被编译改写 → 只有差异化文件写回硬盘。"""
+        """H05：两个热文件仅一个被编译改写 → 仅差异文件写回物理基线；显存副本保留常驻，供下次编译直接写显存。"""
         p1, _ = self._hot("changed.rlib")
         p2, _ = self._hot("unchanged.rlib")
         vroot = os.path.join(self.vram, ".build_hot")
@@ -129,13 +130,20 @@ class BuildHotfilesTests(unittest.TestCase):
         self.assertEqual(len(written), 1)
         with open(p1, "rb") as f:
             self.assertEqual(f.read(), b"DIFFERENT-COMPILED-BYTES")
-        self.assertFalse(os.path.islink(p1))
+        # 差异已固化到物理基线（数据不丢），同时保留显存常驻（下次改写直接落显存）
+        with open(b1, "rb") as f:
+            self.assertEqual(f.read(), b"DIFFERENT-COMPILED-BYTES")
+        self.assertTrue(os.path.islink(p1), "空闲回写后热文件仍常驻显存，避免显存空闲浪费与下次首写落盘")
+        self.assertTrue(os.path.realpath(p1).startswith(os.path.realpath(self.vram)))
         self.assertEqual(os.stat(p2).st_mtime_ns, m2)  # 未差异文件零写盘
         self.assertTrue(any(a[0] == p2 and a[1] == "flush" and a[2] == "same_no_write"
                             for a in rep["actions"]))
+        # 空闲回写后状态已同步 → 下一轮不再重复写盘/重复 SHA1
+        rep0 = self.m.tick(home=self.home, now=time.time() + 1, vroot=vroot, state_file=self.state)
+        self.assertEqual([a for a in rep0["actions"] if a[1] == "flush"], [])
 
     def test_h06_idle_same_content_zero_write(self):
-        """H06：空闲且内容相同 → 0 写盘，仅清理显存副本。"""
+        """H06：空闲且内容相同 → 0 写盘，显存副本保留常驻。"""
         p, _ = self._hot("same.o")
         vroot = os.path.join(self.vram, ".build_hot")
         self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
@@ -145,22 +153,33 @@ class BuildHotfilesTests(unittest.TestCase):
         self.m.save_state(st, self.state)
         rep = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
         self.assertTrue(any(a[1] == "flush" and a[2] == "same_no_write" for a in rep["actions"]))
-        self.assertEqual(os.stat(p).st_mtime_ns, b_mtime)
-        self.assertFalse(os.path.islink(p))
+        self.assertEqual(os.stat(p + self.m.BASENAME_SUFFIX).st_mtime_ns, b_mtime)
+        self.assertTrue(os.path.islink(p), "内容相同无需清理显存副本（常驻打满显存利用）")
+        self.assertEqual(open(p, "rb").read(), b"build-v1-1")
 
     # --- H07：显存丢失自愈 ---
     def test_h07_vram_loss_restores_baseline(self):
-        """H07：显存目标丢失 → 基线 rename 回原路径，程序不中断。"""
+        """H07：显存目标丢失 → 基线 rename 回原路径不丢数据；写入历史保留，显存可用时自动重新预热。"""
         p, _ = self._hot("lost.rlib")
         vroot = os.path.join(self.vram, ".build_hot")
         self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
         st = self.m.load_state(self.state)
         os.unlink(st["files"][p]["vram"])
-        rep = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
+        # 显存仍不可写：恢复为物理文件，不嵌回，且历史 writes 不清零
+        with mock.patch.object(self.m, "vram_active", return_value=False), \
+                mock.patch.object(self.m, "hot_root", return_value=(os.path.join(self.vram, "none"), "ram")):
+            rep = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
         self.assertTrue(any(a[1] == "restore" and a[2] == "restored" for a in rep["actions"]))
         self.assertTrue(os.path.isfile(p))
         self.assertFalse(os.path.islink(p))
-        self.assertTrue(os.path.isfile(p))
+        self.assertEqual(open(p, "rb").read(), b"build-v1-1")
+        st2 = self.m.load_state(self.state)
+        self.assertGreaterEqual(int(st2["files"][p]["writes"]), self.m.HOT_WRITE_COUNT,
+                                "显存丢失后必须保留热写历史，不能清零成冷文件")
+        # 显存恢复：自动预热回填显存（无需等待下一次编译改写）
+        rep2 = self.m.tick(home=self.home,vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p), rep2["actions"])
+        self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
 
     # --- H08/H09：限额与单轮限流 ---
     def test_h08_global_hot_cap(self):
@@ -226,6 +245,121 @@ class BuildHotfilesTests(unittest.TestCase):
         self.assertNotIn(hidden, dirs)
 
 
+    # --- H21..H24：显存常驻预热与预算修复 ---
+    def test_h21_after_idle_flush_next_write_lands_in_vram_not_disk(self):
+        """H21：空闲回写差异后仍驻留显存 → 下一次编译改写直接写显存，物理基线在下一次空闲前不再被写。"""
+        p, _ = self._hot("next.rlib")
+        vroot = os.path.join(self.vram, ".build_hot")
+        self.m.tick(home=self.home, vroot=vroot, state_file=self.state)
+        st = self.m.load_state(self.state)
+        target = st["files"][p]["vram"]
+        baseline = p + self.m.BASENAME_SUFFIX
+        base_mtime = os.stat(baseline).st_mtime_ns
+        # 模拟长时间空闲 → 回写差异（保留显存）
+        with open(target, "wb") as f:
+            f.write(b"v2-compiled")
+        idle = time.time() - self.m.IDLE_FLUSH_SEC - 10
+        st["files"][p]["last_write"] = idle
+        self.m.save_state(st, self.state)
+        self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.assertEqual(open(baseline, "rb").read(), b"v2-compiled")
+        self.assertTrue(os.path.islink(p))
+        base_mtime2 = os.stat(baseline).st_mtime_ns
+        # 下一次编译写入（通过软链直接落到显存）
+        now3 = time.time()
+        with open(p, "wb") as f:
+            f.write(b"v3-compiled-next-build")
+        st = self.m.load_state(self.state)
+        rec = st["files"][p]
+        start = float(rec["last_write"])
+        self.assertAlmostEqual(abs(start - idle), 0.0, delta=2.0)
+        self.m._refresh_embedded(rec, target, now3)
+        self.assertEqual(open(target, "rb").read(), b"v3-compiled-next-build")
+        self.assertEqual(open(baseline, "rb").read(), b"v2-compiled",
+                         "再次编译的改写应落显存；物理盘仍是上次空闲回写内容")
+        self.assertEqual(os.stat(baseline).st_mtime_ns, base_mtime2)
+        self.assertTrue(os.path.islink(p))
+
+    def test_h22_vram_hot_limits_no_double_count(self):
+        """H22：显存热文件预算不再与 vramfs used_mib 双重计数（旧版 used 含热文件自身导致实际仅用一半）。"""
+        with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 1326.0, "used_mib": 210.0, "heartbeat": time.time()}, f)
+        _, lim = self.m.hot_limits(self.m.vram_root(), "vram")
+        self.assertEqual(lim, self.m.MAX_HOT_MIB)
+        self.assertGreaterEqual(lim, 800.0, "显存配额 1326MiB、其它占用 210MiB 时热层预算应接近 880MiB")
+        self.assertGreaterEqual(self.m.MAX_HOT_MIB, 860.0)
+        # 小配额仍按 0.9×quota - 预留 收口
+        with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
+            json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 400.0, "used_mib": 100.0, "heartbeat": time.time()}, f)
+        _, lim_small = self.m.hot_limits(self.m.vram_root(), "vram")
+        self.assertAlmostEqual(lim_small, max(0.0, 400.0 * 0.90 - self.m.VRAM_OTHER_RESERVE_MIB), places=2)
+
+    def test_h23_prewarm_historical_hot_when_idle_but_not_cold(self):
+        """H23：历史热文件（writes≥2 且 7 天内写过）显存空闲时预热；仅写 1 次的冷文件不预热。"""
+        p_hot, _ = self._artifact("hist_hot.rlib", writes=self.m.HOT_WRITE_COUNT)
+        p_cold, _ = self._artifact("hist_cold.rlib", writes=1)
+        old = time.time() - self.m.HOT_WINDOW_SEC - 600  # 超过 HOT_WINDOW 但远小于 PREWARM 年龄上限
+        st = self.m.load_state(self.state)
+        for p in (p_hot, p_cold):
+            st["files"][p]["last_write"] = old
+        self.m.save_state(st, self.state)
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p_hot), rep["actions"])
+        self.assertFalse(os.path.islink(p_cold), "仅写一次的冷产物不得被预热进显存")
+        self.assertTrue(any(a[0] == p_hot and a[1] == "embed" for a in rep["actions"]))
+
+    def test_h24_baseline_marker_prewarm_after_state_loss(self):
+        """H24：状态文件记录丢失但磁盘残留 .wb_baseline（曾嵌入热文件）→ 显存空闲自动重新预热。"""
+        p = os.path.join(self.build, "orphan.qcache")
+        with open(p, "wb") as f:
+            f.write(b"cache-v1")
+        with open(p + self.m.BASENAME_SUFFIX, "wb") as f:
+            f.write(b"cache-v0")
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p), rep["actions"])
+        self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.vram)))
+        self.assertEqual(open(p, "rb").read(), b"cache-v1")
+
+
+
+    def test_h25_known_incremental_cache_prewarmed_without_write_history(self):
+        """H25：增量编译内在缓存（query-cache.bin 等）即使历史写入计数=1 也可在显存空闲时预热常驻。"""
+        p = os.path.join(self.build, "query-cache.bin")
+        with open(p, "wb") as f:
+            f.write(b"cache-bytes" * 100)
+        st = self.m.load_state(self.state)
+        now = time.time()
+        self.m.record_writes(st, p, now=now)
+        self.m.save_state(st, self.state)
+        self.assertEqual(st["files"][p]["writes"], 1)
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, now=now + 5, vroot=vroot, state_file=self.state)
+        self.assertTrue(os.path.islink(p), rep["actions"])
+        self.assertEqual(rep["prewarmed"], 1)
+        # 普通冷文件（非内在缓存名、仅 1 次写入）仍不预热
+        cold = os.path.join(self.build, "cold.o")
+        with open(cold, "wb") as f:
+            f.write(b"obj")
+        st = self.m.load_state(self.state)
+        self.m.record_writes(st, cold, now=now)
+        self.m.save_state(st, self.state)
+        self.m.tick(home=self.home, now=now + 6, vroot=vroot, state_file=self.state)
+        self.assertFalse(os.path.islink(cold))
+
+    def test_h26_prewarm_pass_covers_records_beyond_scan_budget(self):
+        """H26：扫描文件数受限（max_scan_files=0）时，已记录热文件仍由预热通道回填显存。"""
+        p, _ = self._hot("deep.rlib")
+        vroot = os.path.join(self.vram, ".build_hot")
+        rep = self.m.tick(home=self.home, now=time.time(), vroot=vroot,
+                          state_file=self.state, max_scan_files=0)
+        self.assertTrue(os.path.islink(p), rep["actions"])
+        self.assertEqual(rep["prewarmed"], 1)
+        self.assertEqual(rep["scanned"], 0)
+
 class S3HotPolicyTests(unittest.TestCase):
     """高频写小文件内存盘优先、限额收口、关机差异回写逐实例回归。"""
 
@@ -245,6 +379,7 @@ class S3HotPolicyTests(unittest.TestCase):
         os.environ["WB_BUILD_HOT_STATE"] = self.state
         with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
             json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 1326.0, "used_mib": 100.0,
                        "heartbeat": time.time()}, f)
 
     def tearDown(self):
@@ -452,6 +587,7 @@ class BuildHotfilesV2Tests(unittest.TestCase):
         os.environ["WB_BUILD_HOT_STATE"] = self.state
         with open(os.path.join(self.root, "vramfs_status.json"), "w", encoding="utf-8") as f:
             json.dump({"daemon": True, "enabled": True, "mounted": True,
+                       "quota_mib": 1326.0, "used_mib": 100.0,
                        "heartbeat": time.time()}, f)
 
     def tearDown(self):
