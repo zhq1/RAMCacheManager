@@ -344,5 +344,100 @@ class SlicePoolTests(unittest.TestCase):
         self.assertEqual(len(pm.created), 1)
         self.assertEqual(len(pm.moved), 1)
 
+    # --- S19-S22 低利用大 base 卷：分批迁移可迁移目标后卸载 base（绝不整卷复制） ---
+    def _setup_base_targets(self):
+        bm = os.path.join(self.tmp, "system")
+        self.idx["volumes"]["system"]["mount"] = bm
+        os.makedirs(bm, exist_ok=True)
+        for key in ("t1", "t2"):
+            d = os.path.join(bm, key)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "f.bin"), "wb") as f:
+                f.write(b"x" * 4096)
+            src = os.path.join(self.tmp, "link_" + key)
+            if not os.path.lexists(src):
+                os.symlink(d, src)
+            self.idx["targets"][key] = {"key": key, "vol_key": "system", "src": src,
+                                        "dest": d, "size_mib": 1.0}
+        return bm
+
+    def test_s19_base_shrink_migrates_targets_and_detaches(self):
+        bm = self._setup_base_targets()
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertEqual(rep.get("detached_base"), "system")
+        self.assertEqual(pm.detached, ["system"])
+        self.assertEqual(len(pm.moved), 2)
+        for k in ("t1", "t2"):
+            self.assertNotEqual(self.idx["targets"][k]["vol_key"], "system")
+            self.assertTrue(str(self.idx["targets"][k]["dest"]).startswith("/tmp/"))
+        self.assertTrue(os.path.isdir(bm))
+
+    def test_s20_base_shrink_creates_slice_when_none_available(self):
+        self.idx["volumes"]["s_system_0"]["status"] = "released"
+        self.idx["volumes"]["s_system_1"]["status"] = "released"
+        self._setup_base_targets()
+        pm = FakePM(self.idx)
+        pm._growth_gate = lambda delta: (True, {"reason": "ok"})
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 32, apply=True, pm=pm)
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertEqual(rep.get("detached_base"), "system")
+        self.assertIn(rep.get("created_slice"), [c[0] for c in pm.created])
+        self.assertEqual(pm.created[0][1], 32)
+        self.assertEqual(pm.moved and len(pm.moved), 2)
+
+    def test_s21_base_shrink_skips_non_movable_and_busy(self):
+        bm = self._setup_base_targets()
+        os.makedirs(os.path.join(bm, "_pool", "x"), exist_ok=True)
+        with open(os.path.join(bm, "_pool", "x", "data.bin"), "wb") as f:
+            f.write(b"pool")
+        pm = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertTrue(rep.get("skipped") == "non_movable_content", rep)
+        self.assertIn("_pool", rep.get("blockers") or [])
+        self.assertEqual(pm.moved, [])
+        self.assertEqual(pm.detached, [])
+        # 忙卷同样跳过
+        os.unlink(os.path.join(bm, "_pool", "x", "data.bin"))
+        shutil.rmtree(os.path.join(bm, "_pool"))
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=True):
+            rep2 = SP.shrink_base_step(self.idx, "system", 16, apply=True, pm=pm)
+        self.assertTrue(rep2.get("skipped") == "busy", rep2)
+        self.assertEqual(pm.moved, [])
+
+    def test_s22_reconcile_split_triggers_base_shrink(self):
+        self.idx["volumes"]["s_system_0"]["status"] = "released"
+        self.idx["volumes"]["s_system_1"]["status"] = "released"
+        self._setup_base_targets()
+        st = {}
+        pm = FakePM(self.idx)
+        pm._growth_gate = lambda delta: (True, {"reason": "ok"})
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                               apply=True, now=1000.0, state=st, pm=pm, load_avg=1.0, split=True)
+        self.assertTrue(rep["actions"])
+        act = rep["actions"][0]
+        self.assertEqual(act["action"], "shrink_base")
+        self.assertEqual(act["result"].get("detached_base"), "system")
+        self.assertIn("system", rep["last_action"])
+        # 默认 split=False 不触发 base 拆分收缩
+        self.idx["volumes"]["system"]["status"] = "active"
+        pm2 = FakePM(self.idx)
+        with mock.patch.object(SP, "_used_mib", return_value=(4.0, 96.0)), \
+             mock.patch.object(SP, "_busy", return_value=False):
+            rep2 = SP.reconcile(self.idx, {"part:system": {"p90": 8, "peak": 24, "samples": 288}},
+                                apply=True, now=2000.0, state={}, pm=pm2, load_avg=1.0)
+        self.assertFalse([a for a in rep2["actions"] if a.get("action") == "shrink_base"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

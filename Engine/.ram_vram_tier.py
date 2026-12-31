@@ -3078,7 +3078,15 @@ def _save_media_cleanup(d):
 
 
 def _lsof_open_paths():
-    """一次性 lsof 路径快照；失败返回 None（调用方保守视为忙）。"""
+    """一次性 lsof 路径快照（共享 TTL 缓存，跨调用/多守护复用）；失败返回 None（调用方保守视为忙）。"""
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_lsof.py")
+        spec = importlib.util.spec_from_file_location("wb_tier_lsof", p)
+        lf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lf)
+        return lf.paths()
+    except Exception:
+        pass
     try:
         r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-F", "pn"],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)

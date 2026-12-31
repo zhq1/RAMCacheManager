@@ -122,5 +122,49 @@ class DailyStatsTests(unittest.TestCase):
         self.assertEqual(snap["phys_kernel"]["today_r"], 9)
 
 
+    def test_s09_snapshot_incremental_cache_and_partial_tail(self):
+        """S09：快照增量缓存仅解析新增字节；半行尾等待换行补齐后再计入；重写/替换自动全量重建。"""
+        day = self.m.day_stamp()
+        self.m.record("ram_kernel", {"today_r": 100, "today_w": 10}, day=day)
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 100)
+        # 命中缓存（同 inode/size/mtime）
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 100)
+        # 追加新行 → 增量解析
+        self.m.record("ram_kernel", {"today_r": 200, "today_w": 20}, day=day)
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 200)
+        # 半行尾：不推进到半行，补齐后能读到
+        with open(self.m.WAL, "ab") as f:
+            f.write(b'{"day":"%s","source":"ram_kernel","today_r":30' % day.encode())
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 200)
+        with open(self.m.WAL, "ab") as f:
+            f.write(b'0,"today_w":30,"ts":9999999999}\n')
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 300)
+        # 原子替换（inode 变化）→ 全量重建
+        tmp = self.m.WAL + ".swap"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write('{"day":"%s","source":"ram_kernel","today_r":42,"today_w":4,"ts":2}\n' % day)
+        os.replace(tmp, self.m.WAL)
+        self.assertEqual(self.m.snapshot(day)["ram_kernel"]["today_r"], 42)
+
+    def test_s10_record_fsync_throttled(self):
+        """S10：高频 record 按最短间隔节流 fsync，仍保持每行完整写入并可读。"""
+        calls = [0]
+        real_fsync = self.m.os.fsync
+        try:
+            def counting(fd):
+                calls[0] += 1
+                return real_fsync(fd)
+            self.m.os.fsync = counting
+            self.m._LAST_SYNC["ts"] = 0.0
+            self.m.FSYNC_MIN_INTERVAL = 3600.0
+            for i in range(5):
+                r = self.m.record("ram_kernel", {"today_r": i})
+                self.assertTrue(r["ok"])
+            self.assertLessEqual(calls[0], 1, "同窗口内不应每次都 fsync")
+            self.assertEqual(self.m.snapshot()["ram_kernel"]["today_r"], 4)
+        finally:
+            self.m.os.fsync = real_fsync
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

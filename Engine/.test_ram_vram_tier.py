@@ -1877,6 +1877,7 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
         os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
         os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
         os.environ["WB_VRAM_TIER_SOCIAL"] = "0"
+        os.environ["WB_VRAM_TIER_SWAP_USED_MIB"] = "0"
         self.t = self._tier()
         self._fill(self.vols[0], 20)
         self._fill(self.vols[1], 90)
@@ -1889,7 +1890,8 @@ class RamVolumeAndDiagnosticsTests(unittest.TestCase):
     def tearDown(self):
         for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_RAM_VOLUMES",
                   "WB_VRAM_TIER_TEST_MOUNT", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
-                  "WB_VRAM_TIER_SOCIAL", "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_BUILD_SPLIT_MIB", "WB_SOCIAL_HOME"):
+                  "WB_VRAM_TIER_SOCIAL", "WB_VRAM_TIER_DISCOVER_TTL", "WB_VRAM_TIER_BUILD_SPLIT_MIB", "WB_SOCIAL_HOME",
+                  "WB_VRAM_TIER_SWAP_USED_MIB"):
             os.environ.pop(k, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -2026,12 +2028,13 @@ class O40ResourceOptimizationTests(unittest.TestCase):
         os.environ["WB_VRAM_TIER_ONLY_CUSTOM"] = "1"
         os.environ["WB_VRAM_TIER_STATUS"] = os.path.join(self.state, "vramfs_status.json")
         os.environ["WB_VRAM_TIER_STATE"] = os.path.join(self.state, "vram_tier.json")
+        os.environ["WB_VRAM_TIER_SWAP_USED_MIB"] = "0"
         self.t = load("wb_o40_tier", ".ram_vram_tier.py")
 
     def tearDown(self):
         for k in ("WB_RAM_HOME", "WB_VRAM_MNT", "WB_RAM_MNT", "WB_VRAM_TIER_TEST_MOUNT",
                   "WB_VRAM_TIER_ONLY_CUSTOM", "WB_VRAM_TIER_STATUS", "WB_VRAM_TIER_STATE",
-                  "WB_SOCIAL_HOME", "WB_VRAM_TIER_RAM_VOLUMES"):
+                  "WB_SOCIAL_HOME", "WB_VRAM_TIER_RAM_VOLUMES", "WB_VRAM_TIER_SWAP_USED_MIB"):
             os.environ.pop(k, None)
         self.t._LAST_DANGLING_REPAIR[0] = 0.0
         shutil.rmtree(self.root, ignore_errors=True)

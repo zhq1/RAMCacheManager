@@ -484,9 +484,16 @@ def log_throttled(key, msg, interval=600):
 
 
 def _mark_no_index(mp):
-    """禁止 Spotlight 索引易失 RAM 卷（避免 mds 索引写内存盘并长期持有句柄阻塞缩容）。"""
+    """禁止 Spotlight/FSEvents 索引易失 RAM 卷（避免 mds/fseventsd 写索引并长期持有句柄阻塞缩容）。"""
     try:
         with open(os.path.join(mp, ".metadata_never_index"), "wb"):
+            pass
+    except OSError:
+        pass
+    try:
+        fsd = os.path.join(mp, ".fseventsd")
+        os.makedirs(fsd, exist_ok=True)
+        with open(os.path.join(fsd, "no_log"), "wb"):
             pass
     except OSError:
         pass
@@ -2951,10 +2958,30 @@ def restore_root(r):
     return left == 0
 
 
+def _shared_lsof():
+    """加载共享 lsof 快照模块；失败返回 None（回退本模块原有 _run 调用，保持可测）。"""
+    try:
+        p = os.path.join(HERE, ".ram_lsof.py")
+        spec = importlib.util.spec_from_file_location("wb_social_lsof", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
 def live_open_refs(mp):
     """统计挂载点内活跃打开/映射的常规文件引用。返回 (refs, pids)；None 表示检测不可用需保守禁止。"""
     if not os.path.isdir(mp):
         return 0, set()
+    lf = _shared_lsof()
+    if lf is not None:
+        try:
+            refs, pids = lf.reg_refs_under(mp)
+            if refs is not None:
+                return refs, pids
+        except Exception:
+            pass
     rc, out, err = _run(["/usr/sbin/lsof", "-F", "pftn", "+f", "--", mp], timeout=15)
     # lsof 在「0 个匹配 fd」时正常返回 rc=1 且 stdout/stderr 均空；
     # 只有非零退出且带错误输出（或无权限）才是检测不可用，不得把空闲卷误判为不可用。

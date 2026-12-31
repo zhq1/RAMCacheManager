@@ -76,11 +76,14 @@ class UnifiedPoolTests(unittest.TestCase):
         borrows = {"x": {"owner": "part:system", "donor": "part:hot_io"}}
         self.assertEqual(U.shrink_candidates([self._vol()], self._learn(), borrows=borrows, now=1000.0), [])
 
-    def test_u10_cooldown_and_swap_and_volatile_block(self):
+    def test_u10_cooldown_and_swap_not_blocking_and_volatile_block(self):
         self.assertEqual(U.shrink_candidates([self._vol()], self._learn(), now=1000.0,
                                              last_shrink={"part:system": 900.0}), [])
-        self.assertEqual(U.shrink_candidates([self._vol()], self._learn(), now=1000.0,
-                                             swap_used_mib=600.0), [])
+        # 高 swap 不再冻结缩容：swap 只约束增长，缩容用于释放真实内存缓解 swap
+        got = U.shrink_candidates([self._vol()], self._learn(), now=1000.0,
+                                  swap_used_mib=600.0)
+        self.assertEqual(len(got), 1, got)
+        self.assertEqual(got[0]["target_mib"], 32.0)
         self.assertEqual(U.shrink_candidates([self._vol(kind="volatile")], self._learn(), now=1000.0), [])
 
     # --- U11..U14 统一水位线逐实例 ---
@@ -230,15 +233,13 @@ class UnifiedPoolTests(unittest.TestCase):
              mock.patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)), \
              mock.patch.object(U, "_load_mod", side_effect=fake_load):
             rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
-        # 门控通过后执行自学习缩容（RAM→RAM 换卷），仍委托小卷池处理 slice 增量
-        self.assertEqual(len(rep["executed"]), 1)
-        self.assertEqual(rep["executed"][0]["action"], "shrink")
-        self.assertEqual(rep["executed"][0]["key"], "system")
-        self.assertEqual(rep["executed"][0]["to"], 32)
-        self.assertTrue(rep["executed"][0]["ok"])
-        pm_mod.resize_volume.assert_called_once_with("system", 32)
+        # 统一池不再整卷复制换卷：唯一执行器为小卷池（split=True 允许低利用 base 拆分为 slice）
+        self.assertEqual(rep["executed"], [])
+        pm_mod.resize_volume.assert_not_called()
+        self.assertTrue(slice_mod.reconcile.called)
+        self.assertTrue(slice_mod.reconcile.call_args.kwargs.get("split"))
         self.assertTrue(rep["slice_actions"])
-        self.assertIn("system", rep["last_shrink"])
+        self.assertEqual(rep["last_shrink"].get("part:system"), 1000.0)
 
     def test_u24_high_load_blocks_shrink_execution(self):
         base = os.path.join(self.tmp, "state3")
@@ -260,6 +261,7 @@ class UnifiedPoolTests(unittest.TestCase):
             rep = U.run_once(apply=True, state_dir_override=base, now=1000.0)
         self.assertEqual(rep["executed"], [])
         pm_mod.resize_volume.assert_not_called()
+        self.assertEqual(rep["slice_actions"], [])
 
     def test_u25_low_utilization_shrink_without_full_samples(self):
         """U25：策略切换后样本未满但卷长期低利用，也允许即时缩容还真实内存。"""
@@ -322,6 +324,49 @@ class UnifiedPoolTests(unittest.TestCase):
         self.assertEqual(len(got2), 1, got2)
         # 无 busy 记录时正常入选（对照）
         self.assertEqual(len(U.adaptive_shrink_candidates([vol], {}, now=now)), 1)
+
+
+    def test_u28_slice_volumes_filtered_and_no_whole_volume_resize_with_high_swap(self):
+        """U28：slice 卷被过滤；高 swap 下仍产出缩容计划，且 apply 只走小卷池、绝不调用整卷 resize。"""
+        base = os.path.join(self.tmp, "state4")
+        os.makedirs(os.path.join(base, "日志"))
+        os.makedirs(os.path.join(base, "logs"))
+        json.dump({"learned": {"part:system": {"p90": 8, "peak": 24, "samples": 288},
+                               "part:s_system_0": {"p90": 1, "peak": 1, "samples": 288}}},
+                  open(os.path.join(base, "日志", "ram_coordinator.json"), "w"))
+        json.dump({"used_mib": 600, "quota_mib": 1474},
+                  open(os.path.join(base, "vramfs_status.json"), "w"))
+        json.dump({"volumes": {"system": {"size_mib": 96, "status": "active", "mount": "/tmp/system"}},
+                   "targets": {}}, open(os.path.join(base, "partition_index.json"), "w"))
+        sslice = self._vol(key="part:s_system_0", size=32.0, used=0.5)
+        slice_mod = mock.Mock()
+        slice_mod.reconcile.return_value = {"ok": True, "actions": [], "last_action": {}}
+        pm_mod = mock.Mock()
+        def fake_load(name, fname):
+            if "tier" in fname:
+                return mock.Mock(swap_used_mib=lambda: 1231.0, mem_avail_mib=lambda: 6000.0)
+            if "partitions" in fname:
+                return pm_mod
+            return slice_mod
+        st_path = os.path.join(base, "ram_unified_pool_state.json")
+        with mock.patch.object(U, "state_dir", return_value=base), \
+             mock.patch.object(U, "_ram_volumes", return_value=[self._vol(), sslice]), \
+             mock.patch.object(U, "volume_open_files", return_value=0), \
+             mock.patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)), \
+             mock.patch.object(U, "_load_mod", side_effect=fake_load):
+            rep = U.run_once(apply=False, state_dir_override=base, now=1000.0)
+        keys = [p["key"] for p in rep["shrink_plans"]]
+        self.assertEqual(keys, ["part:system"])
+        self.assertTrue(rep["watermark"]["block_ram_growth"])
+        self.assertTrue(rep["watermark"]["shrink_ram_first"])
+        with mock.patch.object(U, "state_dir", return_value=base), \
+             mock.patch.object(U, "_ram_volumes", return_value=[self._vol(), sslice]), \
+             mock.patch.object(U, "volume_open_files", return_value=0), \
+             mock.patch.object(os, "getloadavg", return_value=(1.0, 1.0, 1.0)), \
+             mock.patch.object(U, "_load_mod", side_effect=fake_load):
+            rep2 = U.run_once(apply=True, state_dir_override=base, now=1000.0)
+        pm_mod.resize_volume.assert_not_called()
+        self.assertEqual(rep2["executed"], [])
 
 
 if __name__ == "__main__":

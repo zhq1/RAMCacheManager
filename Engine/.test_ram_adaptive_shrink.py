@@ -48,13 +48,16 @@ class AdaptiveShrinkTests(unittest.TestCase):
             volume_busy={"part:system": True})
         self.assertEqual(reps, [])
 
-    def test_a06_cooldown_and_high_swap_gate(self):
+    def test_a06_cooldown_and_high_swap_does_not_freeze_shrink(self):
         self.assertEqual(U.adaptive_shrink_candidates(
             [vol("system", 96, 9.3)], self.learned(9.25, 9.27), now=1000.0,
             last_shrink={"part:system": 900.0}), [])
-        self.assertEqual(U.adaptive_shrink_candidates(
+        # swap 高压只约束增长（unified_watermark.block_ram_growth），缩容释放真实内存应被允许
+        got = U.adaptive_shrink_candidates(
             [vol("system", 96, 9.3)], self.learned(9.25, 9.27), now=1000.0,
-            swap_used_mib=600.0), [])
+            swap_used_mib=600.0)
+        self.assertEqual(len(got), 1, got)
+        self.assertEqual(got[0]["target_mib"], 16.0)
 
     def test_a07_well_utilized_volume_not_shrunk(self):
         reps = U.adaptive_shrink_candidates(
@@ -66,6 +69,18 @@ class AdaptiveShrinkTests(unittest.TestCase):
         # 无历史样本且低利用但未到 45s 静默，不立即换卷（防正在写盘瞬间）
         reps = U.adaptive_shrink_candidates([vol("wx", 48, 1.0, quiet=5.0)], {}, now=1000.0)
         self.assertEqual(reps, [])
+
+    def test_a09_slice_volumes_excluded_from_independent_shrink(self):
+        """A09：s_<logical>_<n> slice 卷由小卷池统一调度，不得再被独立卷缩容重复处理后端。"""
+        sv = {"key": "part:s_system_0", "short": "s_system_0", "mount": "/tmp/s_system_0",
+              "size_mib": 32.0, "used_mib": 0.5, "quiet_age_sec": 900.0, "eligible": True}
+        self.assertEqual(U.adaptive_shrink_candidates([sv], {}, now=1000.0), [])
+        self.assertEqual(U.shrink_candidates([sv], {"part:s_system_0": {
+            "p90": 0.4, "peak": 0.5, "samples": 288}}, now=1000.0), [])
+        # 非 slice 键仍正常入选（对照）
+        ok = {"key": "part:system", "short": "system", "mount": "/tmp/system",
+              "size_mib": 96.0, "used_mib": 9.3, "quiet_age_sec": 900.0, "eligible": True}
+        self.assertEqual(len(U.adaptive_shrink_candidates([ok], self.learned(9.25, 9.27), now=1000.0)), 1)
 
 
 if __name__ == "__main__":

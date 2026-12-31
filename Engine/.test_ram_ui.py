@@ -4510,11 +4510,11 @@ if os.path.lexists(t1["src"]):
 target1 = os.path.join(mnt, "Apps", "workbuddy_caches")
 os.symlink(target1, t1["src"])
 # 2) 无 backing：悬空软链替换为空真实目录
-t2 = by["workbuddy_http"]
+t2 = by["workbuddy_app_support"]
 if os.path.lexists(t2["src"]):
     shutil.rmtree(t2["src"]) if os.path.isdir(t2["src"]) and not os.path.islink(t2["src"]) else os.unlink(t2["src"])
 os.makedirs(os.path.dirname(t2["src"]), exist_ok=True)
-os.symlink(os.path.join(mnt, "Apps", "workbuddy_http"), t2["src"])
+os.symlink(os.path.join(mnt, "Apps", "workbuddy_app_support"), t2["src"])
 res = A.boot_guard()
 cfg = json.load(open(os.environ["WB_RAM_SETTINGS"], encoding="utf-8"))
 print(json.dumps({"ok": res.get("ok"), "restored": res.get("restored"),
@@ -4534,14 +4534,14 @@ print(json.dumps({"ok": res.get("ok"), "restored": res.get("restored"),
         d = json.loads(rr.stdout.strip().splitlines()[-1])
         self.assertTrue(d["ok"])
         self.assertIn("workbuddy_caches", d["restored"])
-        self.assertIn("workbuddy_http", d["restored"])
+        self.assertIn("workbuddy_app_support", d["restored"])
         self.assertTrue(d["t1_islink"])
         self.assertEqual(d["t1_real"], d["t1_backing"])
         self.assertEqual(d["t1_file"], "backup-data")
         self.assertFalse(d["t2_islink"])
         self.assertTrue(d["t2_isdir"])
         self.assertTrue(d["pending"].get("workbuddy_caches") is True)
-        self.assertTrue(d["pending"].get("workbuddy_http") is True)
+        self.assertTrue(d["pending"].get("workbuddy_app_support") is True)
         apps = read(os.path.join(ROOT, "Engine", ".ram_apps.py"))
         self.assertIn("def boot_guard()", apps)
         self.assertIn("BOOT_GUARD_RESTORED", apps)

@@ -1381,12 +1381,13 @@ class TestSocialBehavior(unittest.TestCase):
         out = ("p101\nftxt\ntREG\nn%s/mmap.bin\n"
                "f3\ntREG\nn%s/mmap.bin\n"
                "p102\nftxt\ntDIR\nn%s\n") % (mp, mp, mp)
-        with mock.patch.object(m, "_run", lambda argv, timeout=20: (0, out, "")):
-            refs, pids = m.live_open_refs(mp)
-        self.assertEqual(refs, 2)
-        self.assertEqual(pids, {"101"})
-        with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "denied")):
-            self.assertIsNone(m.live_open_refs(mp)[0])
+        with mock.patch.object(m, "_shared_lsof", return_value=None):
+            with mock.patch.object(m, "_run", lambda argv, timeout=20: (0, out, "")):
+                refs, pids = m.live_open_refs(mp)
+            self.assertEqual(refs, 2)
+            self.assertEqual(pids, {"101"})
+            with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "denied")):
+                self.assertIsNone(m.live_open_refs(mp)[0])
 
     def test_c27_live_resize_root_swaps_volume_keeping_path_and_data(self):
         """C27：0 活跃引用时在线换卷缩容，挂载点与软链不变、数据完整、旧设备释放。"""
@@ -1918,12 +1919,24 @@ class TestSocialBehavior(unittest.TestCase):
         """C67：lsof 无匹配 fd（rc=1、无 stderr）应判 0 引用，不得误判检测不可用挡住扩容/缩容。"""
         m, r = self.m, self.root
         mp = r["mount"]
-        with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "")):
-            self.assertEqual(m.live_open_refs(mp), (0, set()))
-        with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "denied")):
-            self.assertIsNone(m.live_open_refs(mp)[0])
-        with mock.patch.object(m, "_run", lambda argv, timeout=20: (2, "", "")):
-            self.assertIsNone(m.live_open_refs(mp)[0])
+        with mock.patch.object(m, "_shared_lsof", return_value=None):
+            with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "")):
+                self.assertEqual(m.live_open_refs(mp), (0, set()))
+            with mock.patch.object(m, "_run", lambda argv, timeout=20: (1, "", "denied")):
+                self.assertIsNone(m.live_open_refs(mp)[0])
+            with mock.patch.object(m, "_run", lambda argv, timeout=20: (2, "", "")):
+                self.assertIsNone(m.live_open_refs(mp)[0])
+
+    def test_c67b_shared_lsof_snapshot_reused(self):
+        """C67b：共享 lsof 快照路径正确返回常规文件引用数与 pid 集合。"""
+        m, r = self.m, self.root
+        mp = r["mount"]
+        class FakeLsof:
+            @staticmethod
+            def reg_refs_under(root):
+                return (3, {"11", "22"})
+        with mock.patch.object(m, "_shared_lsof", return_value=FakeLsof):
+            self.assertEqual(m.live_open_refs(mp), (3, {"11", "22"}))
 
     def test_c68_rebalance_applies_byte_free_floor(self):
         """C68：rebalance 必须共用字节级可用护栏，不能只靠 target_mib 导致满卷永不扩容。"""

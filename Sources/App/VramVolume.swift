@@ -616,8 +616,10 @@ final class VramVolumeModel: ObservableObject {
         lastGpuFetch = now
         let mp = mountPoint
         let mountedNow = mounted
-        // 内容明细只在挂载且用量变化或满 20s 时扫描，避免每 3s 全卷枚举制造大量 NFS RPC
-        let contentKey = "\(mountedNow)|\(Int(usedMiB))|\(Int(allocatedMiB))|\(quotaMiB)"
+        // 内容明细仅按固定 60s 周期（或挂载状态切换）扫描。
+        // 不能随 usedMiB/allocatedMiB 变化触发：构建写入期间每 4s 会全卷枚举最多 6000 项，
+        // 经 NFS 产生大量 LOOKUP/GETATTR RPC 反过来拖慢编译与显存卷服务。
+        let contentKey = "\(mountedNow)"
         let nowMain = Date().timeIntervalSince1970
         let scanContent = mountedNow && (nowMain - lastContentScan >= 60.0 || contentKey != lastContentKey)
         if scanContent {

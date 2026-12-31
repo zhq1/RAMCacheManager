@@ -1226,6 +1226,73 @@ class VramfsRFC1813ShapeTests(unittest.TestCase):
             obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 95.0}, now=6000.0)
 
 
+    def test_v33b_evict_includes_gomod_build_hot_and_empty_backoff(self):
+        """V33b：白名单覆盖 gocache/gomod/gomod2/_build_hot；非白名单不删；无候选退避避免空扫。"""
+        import tempfile
+        dm = load("wb_vramfs_daemon_v33b", ".ram_vramfs_daemon.py")
+        with tempfile.TemporaryDirectory() as td:
+            # gomod 最旧 → 应优先被驱逐
+            gomod = os.path.join(td, "gomod", "old.zip")
+            os.makedirs(os.path.dirname(gomod))
+            with open(gomod, "wb") as f:
+                f.truncate(8 * 1024 * 1024)
+            os.utime(gomod, (100, 100))
+            bh = os.path.join(td, "_build_hot", "hot.bin")
+            os.makedirs(os.path.dirname(bh))
+            with open(bh, "wb") as f:
+                f.truncate(4 * 1024 * 1024)
+            os.utime(bh, (200, 200))
+            keep = os.path.join(td, "_social", "keep.bin")
+            os.makedirs(os.path.dirname(keep))
+            with open(keep, "wb") as f:
+                f.truncate(16 * 1024 * 1024)
+            os.utime(keep, (50, 50))
+            obj = dm.VramfsDaemon.__new__(dm.VramfsDaemon)
+            obj.mount_point = td
+            obj.last_evict = 0.0
+            logs = []
+            obj.log = lambda m: logs.append(m)
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 92.0}, now=2000.0)
+            self.assertFalse(os.path.exists(gomod), "gomod 属于可重建编译缓存应可驱逐")
+            self.assertFalse(os.path.exists(bh), "_build_hot 属于可重建编译缓存应可驱逐")
+            self.assertTrue(os.path.exists(keep), "_social 永不驱逐")
+            # 无候选：置退避，间隔内不重复全树扫描
+            obj.mount_point = os.path.join(td, "empty")
+            os.makedirs(obj.mount_point)
+            obj.last_evict = 0.0
+            obj.next_evict_at = 0.0
+            obj.evict_rebuildable({"quota_mib": 100.0, "used_mib": 95.0}, now=3000.0)
+            self.assertGreater(obj.next_evict_at, 3000.0)
+            self.assertGreaterEqual(dm.EVICT_INTERVAL_S, 10.0)
+
+    def test_v33c_stale_detection_binary_fingerprint_change(self):
+        """V33c：二进制指纹变化/挂载参数不符时能识别需安全重挂，未变化时不打扰。"""
+        import tempfile
+        dm = load("wb_vramfs_daemon_v33c", ".ram_vramfs_daemon.py")
+        with tempfile.TemporaryDirectory() as td:
+            binp = os.path.join(td, "ram-vramfs")
+            with open(binp, "wb") as f:
+                f.write(b"old-binary")
+            os.chmod(binp, 0o755)
+            obj = dm.VramfsDaemon.__new__(dm.VramfsDaemon)
+            obj.vramfs = os.path.join(td, ".ram_vramfs.py")
+            obj.vramfs_rs = binp
+            obj.mount_point = os.path.join(td, "mnt")
+            obj.running_fp = obj.binary_fingerprint()
+            self.assertTrue(obj.running_fp.startswith("rust:"))
+            obj.mount_opts_signature = lambda: ""
+            self.assertEqual(obj.stale_reason(), "")
+            with open(binp, "wb") as f:
+                f.write(b"new-binary-longer")
+            os.utime(binp, (os.path.getatime(binp), os.path.getmtime(binp) + 10))
+            self.assertEqual(obj.stale_reason(), "binary_changed")
+            obj.running_fp = obj.binary_fingerprint()
+            obj.mount_opts_signature = lambda: "rsize=65536,wsize=65536"
+            self.assertIn("mount_opts", obj.stale_reason())
+            obj.mount_opts_signature = lambda: "rsize=262144,wsize=262144"
+            self.assertEqual(obj.stale_reason(), "")
+
+
     def test_v34_daemon_boosts_server_nice_for_high_load(self):
         """高负载下 NFS 服务线程防 CPU 饥饿：start_server 用 preexec_fn 对子进程 os.nice(-10)。"""
         import re

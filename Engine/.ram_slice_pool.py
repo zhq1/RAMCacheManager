@@ -29,6 +29,11 @@ GROW_HYSTERESIS_MIB = 8.0
 SHRINK_HYSTERESIS_MIB = 8.0
 MAX_SLICES_PER_LV = 8
 LOAD_BLOCK = 12.0
+BASE_STEP_COOLDOWN_SEC = float(os.environ.get("WB_RAM_SLICE_STEP_COOLDOWN", "30"))
+
+# base 卷根目录噪音项（HFS/系统元数据）：不算不可迁移内容
+_BASE_NOISE = frozenset((".fseventsd", ".Trashes", ".TemporaryItems", ".metadata_never_index",
+                         ".DS_Store", ".Spotlight-V100"))
 
 
 _MG_CACHE = {"mtime": None, "mod": None}
@@ -266,6 +271,207 @@ def _busy(mount):
         return True
 
 
+def _is_micro_pool_entry(t):
+    """微块池/_pool/_borrow 内容由 .ram_blocks/.ram_partitions 管理，切片迁移不得触碰。"""
+    dest = str((t or {}).get("dest") or "")
+    return bool((t or {}).get("pool")) or "/_pool/" in dest or "/_borrow/" in dest or dest.endswith("/_pool")
+
+
+def _base_targets(idx, logical, base):
+    """挂在 base 卷根目录内、可通过软链原子迁移的托管目标（不含微块池存储）。"""
+    bm = os.path.realpath(base.get("mount") or "")
+    if not bm:
+        return []
+    out = []
+    for tk, t in (idx.get("targets") or {}).items():
+        if not isinstance(t, dict) or t.get("vol_key") != logical:
+            continue
+        if _is_micro_pool_entry(t):
+            continue
+        src = t.get("src") or ""
+        if not src or not os.path.islink(src):
+            continue
+        try:
+            rp = os.path.realpath(src)
+            dp = os.path.realpath(t.get("dest") or "")
+        except OSError:
+            continue
+        if rp == bm or rp.startswith(bm + os.sep) or dp == bm or dp.startswith(bm + os.sep):
+            out.append((tk, t))
+    return out
+
+
+def _base_non_movable(idx, logical, base):
+    """base 根目录里除噪音与可迁移目标外的实际内容（如 _pool/_borrow/未知文件）→ 阻断卸载。"""
+    bm = os.path.realpath(base.get("mount") or "")
+    if not bm:
+        return ["<no-mount>"]
+    allowed = set()
+    for _tk, t in _base_targets(idx, logical, base):
+        for val in (t.get("dest") or "", t.get("src") or ""):
+            if not val:
+                continue
+            try:
+                rp = os.path.realpath(val)
+            except OSError:
+                continue
+            if rp.startswith(bm + os.sep):
+                allowed.add(rp[len(bm) + 1:].split(os.sep, 1)[0])
+    # 任何微块池条目落在 base 下：其目录不可通过软链目标迁移
+    for t in (idx.get("targets") or {}).values():
+        if not isinstance(t, dict):
+            continue
+        d = t.get("dest") or ""
+        if not d:
+            continue
+        try:
+            dp = os.path.realpath(d)
+        except OSError:
+            continue
+        if dp.startswith(bm + os.sep):
+            allowed.add(dp[len(bm) + 1:].split(os.sep, 1)[0])
+    blockers = []
+    try:
+        entries = os.listdir(bm)
+    except OSError:
+        return ["<unreadable>"]
+    for name in entries:
+        if name in _BASE_NOISE:
+            continue
+        if name in ("_pool", "_borrow"):
+            blockers.append(name)
+            continue
+        if name in allowed:
+            continue
+        p = os.path.join(bm, name)
+        try:
+            if os.path.islink(p):
+                blockers.append(name)
+                continue
+            if os.path.isdir(p):
+                has = False
+                for _dp, _dn, fns in os.walk(p, followlinks=False):
+                    if fns:
+                        has = True
+                        break
+                if has:
+                    blockers.append(name)
+            else:
+                blockers.append(name)
+        except OSError:
+            blockers.append(name)
+    return blockers
+
+
+def shrink_base_step(idx, logical, want_mib, apply=False, pm=None, max_moves=16,
+                     time_budget=1.5):
+    """把低利用大 base 卷内可迁移目标分批迁入小 slice，全部迁空后卸载 base。
+
+    不整卷复制、不卸载正在使用的目标：逐目标 RAM→RAM 原子换链；
+    有 _pool/_borrow 等不可迁移内容或目标有打开句柄时拒绝/跳过，绝不丢数据。
+    """
+    pm = pm or _pm()
+    want = max(0.0, float(want_mib or 0))
+    ms = members(idx, logical)
+    base = next((m for m in ms if m["is_base"]), None)
+    if not base:
+        return {"ok": True, "skipped": "no_base"}
+    if want <= 0 or base["size_mib"] <= want * 1.3 or base["used_mib"] > base["size_mib"] * 0.5:
+        return {"ok": True, "skipped": "base_not_overallocated"}
+    movable = _base_targets(idx, logical, base)
+    blockers = _base_non_movable(idx, logical, base)
+    if blockers:
+        return {"ok": True, "skipped": "non_movable_content", "blockers": blockers[:6]}
+    if not movable:
+        if _busy(base["mount"]):
+            return {"ok": True, "skipped": "busy"}
+        if not apply:
+            return {"ok": True, "detached_base": logical, "plan": True}
+        r = pm.detach_volume(logical, idx)
+        ok = bool(r and r.get("ok"))
+        return {"ok": ok, "detached_base": logical if ok else None,
+                "error": "" if ok else (r or {}).get("error", "detach failed")}
+    if _busy(base["mount"]):
+        return {"ok": True, "skipped": "busy"}
+    need = sum(max(0.0, float((t or {}).get("size_mib") or 0.0)) for _tk, t in movable)
+    if need <= 0:
+        need = max(0.0, float(base.get("used_mib") or 0.0))
+    others = [m for m in ms if not m["is_base"]]
+    dest = None
+    for m in sorted(others, key=lambda m: -(m["size_mib"] - m["used_mib"])):
+        if m["size_mib"] - m["used_mib"] >= need + 1.0:
+            dest = m
+            break
+    create_key = None
+    new_size = int(max(8.0, min(64.0, math.ceil(max(want, need + 1.0, 8.0) / 8.0) * 8)))
+    if dest is None:
+        if len(ms) >= MAX_SLICES_PER_LV:
+            return {"ok": True, "skipped": "too_many_slices", "movable": len(movable)}
+        create_key = slice_key(logical, next_slice_index(idx, logical))
+        if not apply:
+            return {"ok": True, "plan": {
+                "logical": logical, "targets": [tk for tk, _ in movable],
+                "new_slice": create_key, "slice_mib": new_size}}
+        gg = getattr(pm, "_growth_gate", None)
+        if callable(gg):
+            try:
+                ok_g, info_g = gg(float(new_size))
+            except Exception as e:
+                ok_g, info_g = True, {"reason": repr(e)}
+            if not ok_g:
+                return {"ok": False, "error": "memory pressure blocked grow: %s" % (
+                    (info_g or {}).get("reason") or "insufficient memory headroom")}
+        r = pm.create_volume(create_key, new_size, idx)
+        if not (r and r.get("ok")):
+            return {"ok": False, "error": str((r or {}).get("error"))}
+        dest = next((m for m in members(idx, logical) if m["key"] == create_key), None)
+        if dest is None:
+            return {"ok": False, "error": "slice missing after create"}
+    if not apply:
+        return {"ok": True, "plan": {
+            "logical": logical, "targets": [tk for tk, _ in movable],
+            "to_slice": dest["key"], "new_slice": create_key,
+            "slice_mib": new_size if create_key else None}}
+    moved, failed = [], None
+    t0 = time.time()
+    for tk, t in movable[:max(1, int(max_moves))]:
+        if time.time() - t0 > time_budget:
+            break
+        try:
+            r = pm._move_linked_dir(t, dest["key"], os.path.join(dest["mount"], tk),
+                                    os.path.realpath(t.get("src") or ""), idx)
+        except Exception as e:
+            r = {"ok": False, "error": repr(e)}
+        if not r or not r.get("ok"):
+            failed = {"target": tk, "error": (r or {}).get("error", "move failed")}
+            break
+        moved.append(tk)
+        try:
+            dest["used_mib"] = min(dest["size_mib"], float(dest.get("used_mib") or 0.0) +
+                                   float((t or {}).get("size_mib") or 0.0))
+        except (TypeError, ValueError):
+            pass
+        if dest["size_mib"] - dest["used_mib"] < 1.0 and len(moved) < len(movable):
+            break
+    remaining = [tk for tk, _ in _base_targets(idx, logical, base)]
+    out = {"ok": failed is None, "moved": moved, "remaining": len(remaining),
+           "to_slice": dest["key"], "created_slice": create_key}
+    if failed:
+        out["error"] = failed.get("error")
+    if remaining:
+        return out
+    if _busy(base["mount"]):
+        out["skipped_detach"] = "busy"
+        return out
+    r = pm.detach_volume(logical, idx)
+    if r and r.get("ok"):
+        out["detached_base"] = logical
+    else:
+        out["error"] = (r or {}).get("error", "detach failed")
+        out["ok"] = False
+    return out
+
+
 def shrink(idx, logical, want_mib, apply=False, pm=None, now=None):
     """迁出低利用 slice 内目标后卸载该 slice；忙卷/有活跃目标时跳过。"""
     pl = plan(idx, logical, want_mib)
@@ -347,7 +553,8 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
               pm=None, load_avg=None, split=False):
     """每轮至多一个 slice 动作；同逻辑卷冷却，防抖且绝不阻塞。
 
-    split=True 时对低利用 base 卷执行一次「拆分 base → 小 slice」单步迁移（仍受 load/忙卷门控）。
+    split=True 时允许对低利用大 base 卷执行分批迁移目标并卸载 base（shrink_base_step），
+    不整卷复制；忙卷/高负载/不可迁移内容（_pool/_borrow）一律跳过。split_base_step 仍保留为单步工具。
     """
     now = time.time() if now is None else now
     pm = pm or _pm()
@@ -365,6 +572,31 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
             continue
         if now - float(last.get(lv, 0) or 0) < COOLDOWN_SEC:
             continue
+        base_m = next((m for m in view[lv]["slices"] if m.get("is_base")), None)
+        if (split and base_m and want > 0 and base_m["size_mib"] > want * 1.3
+                and base_m["used_mib"] <= base_m["size_mib"] * 0.5):
+            mg, mg_base = _mount_guard()
+            fd = mg.try_acquire("slice-shrink-base:" + lv, base_dir=mg_base) if mg else None
+            if mg and fd is None:
+                continue
+            try:
+                rb = shrink_base_step(idx, lv, want, apply=apply, pm=pm)
+            finally:
+                if mg and fd is not None:
+                    mg.release(fd)
+            if apply and (rb.get("moved") or rb.get("detached_base") or rb.get("error")):
+                if rb.get("error") and not rb.get("moved"):
+                    last[lv] = now
+                elif rb.get("moved") and rb.get("remaining"):
+                    # 分批迁移：短冷却后继续下一步，避免 600s 冷却导致几十个目标永远拆不完
+                    last[lv] = now - COOLDOWN_SEC + BASE_STEP_COOLDOWN_SEC
+                else:
+                    last[lv] = now
+                actions.append({"logical": lv, "action": "shrink_base", "result": rb})
+                break
+            if (not apply) and rb.get("plan"):
+                actions.append({"logical": lv, "action": "shrink_base", "plan": rb["plan"]})
+                break
         pl = plan(idx, lv, want)
         mg, mg_base = _mount_guard()
         if pl["grow_slices"] > 0:
@@ -393,33 +625,6 @@ def reconcile(idx=None, learned=None, apply=False, now=None, state=None,
             if r.get("dropped"):
                 last[lv] = now
                 actions.append({"logical": lv, "action": "shrink", "dropped": r["dropped"]})
-                if apply:
-                    break
-    # 拆分既有大 base 卷为小 slice（每轮最多一个逻辑卷、单步迁移，忙卷/高负载跳过）
-    if split and not actions:
-        for lv in view:
-            if lv in ("shared", "hot_io") or lv.startswith("volatile"):
-                continue
-            ms = view[lv]["slices"]
-            base = next((m for m in ms if m["is_base"]), None)
-            if not base or base["size_mib"] < SLICE_MIB_MID:
-                continue
-            if base["used_mib"] > base["size_mib"] * 0.5:
-                continue
-            if now - float(last.get(lv, 0) or 0) < COOLDOWN_SEC:
-                continue
-            mg, mg_base = _mount_guard()
-            fd = mg.try_acquire("slice-split:" + lv, base_dir=mg_base) if mg else None
-            if mg and fd is None:
-                continue
-            try:
-                r = split_base_step(idx, lv, apply=apply, pm=pm)
-            finally:
-                if mg and fd is not None:
-                    mg.release(fd)
-            if r.get("detached_base") or r.get("to_slice"):
-                last[lv] = now
-                actions.append({"logical": lv, "action": "split", "result": r})
                 if apply:
                     break
     return {"ok": True, "actions": actions, "last_action": last}

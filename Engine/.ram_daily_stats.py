@@ -25,6 +25,12 @@ LOG_DIR = os.environ.get("WB_RAM_DAILY_LOG_DIR", os.path.join(RAM_HOME, "日志"
 WAL = os.environ.get("WB_RAM_DAILY_WAL", os.path.join(LOG_DIR, "daily_stats.jsonl"))
 KEEP_DAYS = 2
 WAL_COMPACT_BYTES = 1024 * 1024
+# 高频 record 的 fsync 节流：同进程内最短间隔（秒），仍保持单行原子 append；
+# 崩溃最多丢失该窗口内的最后一条快照（state/下一采样取 max 兜底，计数不回退）。
+FSYNC_MIN_INTERVAL = float(os.environ.get("WB_RAM_DAILY_FSYNC_MIN", "10"))
+_LAST_SYNC = {"ts": 0.0}
+# snapshot 增量解析缓存：按 path 记录 (inode, size, mtime_ns, 已解析字节偏移, 结果)
+_SNAP_CACHE = {}
 
 
 @contextmanager
@@ -157,7 +163,11 @@ def record(source, metrics, day=None, ts=None):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             try:
                 _write_all(fd, line)
-                os.fsync(fd)
+                wall = time.time()
+                if os.environ.get("WB_RAM_DAILY_FSYNC_ALWAYS") == "1" or \
+                        wall - _LAST_SYNC["ts"] >= FSYNC_MIN_INTERVAL:
+                    os.fsync(fd)
+                    _LAST_SYNC["ts"] = wall
             finally:
                 os.close(fd)
             if path == WAL and os.path.getsize(path) >= WAL_COMPACT_BYTES:
@@ -168,12 +178,11 @@ def record(source, metrics, day=None, ts=None):
         return {"ok": False, "error": repr(e)}
 
 
-def snapshot(day=None):
-    """返回当天每个来源的最新一条计数器（损坏行自动跳过）。"""
-    day = day or day_stamp()
-    path = _paths(day)
-    out = {}
-    for ln in _read_lines(path):
+def _apply_wal_lines(snap, text, day):
+    out = snap
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
         try:
             obj = json.loads(ln)
         except Exception:
@@ -185,6 +194,64 @@ def snapshot(day=None):
         if float(obj.get("ts") or 0) >= float(prev.get("ts") or 0):
             out[src] = obj
     return out
+
+
+def invalidate_snapshot_cache(path=None):
+    """清除快照增量缓存（测试或外部替换文件后调用）。"""
+    if path is None:
+        _SNAP_CACHE.clear()
+    else:
+        _SNAP_CACHE.pop(path, None)
+
+
+def snapshot(day=None):
+    """返回当天每个来源的最新一条计数器（损坏行自动跳过）。
+
+    WAL 按 (inode, size, mtime_ns) 缓存解析结果：未变化直接命中；
+    仅尾部追加时只解析新增字节（高频调用由每次全量解析 ~600KB 降到 μs 级）；
+    文件被压缩/轮转替换时自动全量重建。
+    """
+    day = day or day_stamp()
+    path = _paths(day)
+    try:
+        st = os.stat(path)
+    except OSError:
+        _SNAP_CACHE.pop(path, None)
+        return {}
+    ent = _SNAP_CACHE.get(path)
+    if ent and ent["ino"] == st.st_ino and ent["size"] == st.st_size \
+            and ent["mtime_ns"] == st.st_mtime_ns:
+        return dict(ent["snap"])
+    if (ent and ent["ino"] == st.st_ino and st.st_size > ent["size"]
+            and ent.get("pos") is not None and ent["pos"] <= st.st_size):
+        try:
+            with open(path, "rb") as f:
+                f.seek(ent["pos"])
+                raw = f.read()
+        except OSError:
+            raw = None
+        if raw is not None:
+            nl = raw.rfind(b"\n")
+            usable = raw[:nl + 1] if nl >= 0 else b""
+            snap = dict(ent["snap"])
+            if usable:
+                _apply_wal_lines(snap, usable.decode("utf-8", "ignore"), day)
+            pos = ent["pos"] + len(usable)
+            _SNAP_CACHE[path] = {"ino": st.st_ino, "size": st.st_size,
+                                 "mtime_ns": st.st_mtime_ns, "pos": pos, "snap": snap}
+            return dict(snap)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        _SNAP_CACHE.pop(path, None)
+        return {}
+    nl = data.rfind(b"\n")
+    complete_end = nl + 1 if nl >= 0 else 0
+    snap = _apply_wal_lines({}, data[:complete_end].decode("utf-8", "ignore"), day)
+    _SNAP_CACHE[path] = {"ino": st.st_ino, "size": st.st_size,
+                         "mtime_ns": st.st_mtime_ns, "pos": complete_end, "snap": snap}
+    return dict(snap)
 
 
 def merge_max(source, current, keys, day=None):

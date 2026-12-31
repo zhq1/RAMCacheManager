@@ -150,8 +150,8 @@ def build_targets():
                      "WorkBuddy", "WorkBuddy", "cache", max_mib=16, max_age_hours=72))
     t.append(_target("workbuddy/app_support", os.path.join(HOME, "Library/Application Support/com.tencent.workbuddy.mac"),
                      "WorkBuddy", "WorkBuddy"))
-    t.append(_target("workbuddy/http", os.path.join(HOME, "Library/HTTPStorages/com.tencent.workbuddy.mac"),
-                     "WorkBuddy", "WorkBuddy"))
+    # HTTPStorages（含 SQLite -wal/-shm）属于运行中持续打开的登录/会话状态，不纳入内存盘；
+    # 统一列入 SENSITIVE_LOCAL，已迁移的由 restore_sensitive_local 在应用退出后安全还原。
     for name, bundle in (("wbswitch", "com.wbswitch.app"),
                          ("wb_switch", "com.trae.workbuddy.switch.app")):
         t.append(_target("workbuddy/" + name, os.path.join(HOME, "Library/Caches", bundle),
@@ -248,7 +248,8 @@ def _discovered_targets(static):
         if not p.startswith(HOME + os.sep) or p == HOME:
             continue
         low = p.lower()
-        if any(s in low for s in ("cookies", "preferences", "keychain", "login", "accounts", "signal", "message")):
+        if any(s in low for s in ("cookies", "preferences", "keychain", "login", "accounts",
+                                  "signal", "message", "httpstorages")):
             continue
         rp = os.path.realpath(p)
         # 已链接到本方案内存盘的发现项须继续保留在 TARGETS，否则界面无法断开
@@ -296,7 +297,7 @@ def _user_folder_targets(static):
             continue
         low = p.lower()
         if any(tok in low for tok in ("/library/keychains", "/cookies", "keychain",
-                                      "/login data", "/local state")):
+                                      "/login data", "/local state", "/httpstorages")):
             continue
         rp = os.path.realpath(p)
         if rp in existing or not os.path.isdir(p):
@@ -360,10 +361,11 @@ TARGETS = _fresh_targets()
 # 重要状态目录：Cookie / 偏好设置 / 窗口状态 / HTTPStorages 属于登录与配置状态，
 # 异常断电丢失或损坏会导致登录态失效/配置回退，必须始终留在真实磁盘，禁止纳管迁移。
 SENSITIVE_LOCAL = (
-    ("qq/cookies", "Library/Cookies"),
-    ("qq/saved_state", "Library/Saved Application State"),
-    ("qq/prefs", "Library/Preferences"),
-    ("qq/http", "Library/HTTPStorages"),
+    ("qq/cookies", "Library/Cookies", "app"),
+    ("qq/saved_state", "Library/Saved Application State", "app"),
+    ("qq/prefs", "Library/Preferences", "app"),
+    ("qq/http", "Library/HTTPStorages", "app"),
+    ("workbuddy/http", "Library/HTTPStorages/com.tencent.workbuddy.mac", "home"),
 )
 
 
@@ -371,13 +373,17 @@ def sensitive_local_targets():
     """枚举应留在真实磁盘的敏感状态目录（与 TARGETS 隔离，供还原与审计）。"""
     qq = _app_dir("com.tencent.qq")
     out = []
-    for name, rel in SENSITIVE_LOCAL:
+    for item in SENSITIVE_LOCAL:
+        name, rel = item[0], item[1]
+        scope = item[2] if len(item) > 2 else "app"
         key = name.replace("/", "_")
+        app = "WorkBuddy" if name.startswith("workbuddy/") else "QQ"
+        base = os.path.join(HOME, "") if scope == "home" else qq
         out.append({
             "name": name,
             "key": key,
-            "app": "QQ",
-            "src": os.path.join(qq, rel),
+            "app": app,
+            "src": os.path.join(base, rel),
             "ram": os.path.join(RAM_ROOT, key),
             "backing": os.path.join(BACK_ROOT, key),
         })
@@ -1756,7 +1762,7 @@ def rollback(only_names=None, targets=None):
     return 1 if failures else 0
 
 
-def restore_sensitive_local(only_names=None, dry_run=False):
+def restore_sensitive_local(only_names=None, dry_run=False, quiet=False):
     """把曾被迁入内存盘的敏感状态目录还原回真实磁盘（先同步最新数据再替换 symlink）。"""
     restored, skipped = [], []
     failures = 0
@@ -1768,7 +1774,29 @@ def restore_sensitive_local(only_names=None, dry_run=False):
             skipped.append((name, "already-local" if os.path.isdir(src) else "missing-src"))
             continue
         try:
-            if os.path.realpath(src) != os.path.realpath(ram):
+            cur = os.path.realpath(src)
+            rm = os.path.realpath(ram)
+            allowed_roots = [rm]
+            # 允许指到内存盘目录或独立分区卷目录（历史 workbuddy_http 等曾被迁入 Partitions/<vol>/）
+            try:
+                allowed_roots.append(os.path.realpath(os.path.join(RAM_HOME, "Partitions")))
+            except OSError:
+                pass
+            try:
+                pm_p = os.path.join(HERE if "HERE" in globals() else os.path.dirname(os.path.abspath(__file__)),
+                                    ".ram_partitions.py")
+                spec = importlib.util.spec_from_file_location("wb_apps_restore_pm", pm_p)
+                pm_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(pm_mod)
+                allowed_roots.append(os.path.realpath(pm_mod.part_root()))
+            except Exception:
+                pass
+            ok_loc = cur == rm
+            for root in allowed_roots:
+                if root and (cur == root or cur.startswith(root.rstrip(os.sep) + os.sep)):
+                    ok_loc = True
+                    break
+            if not ok_loc:
                 print("错误：%s 指向其它位置，拒绝还原" % src, file=sys.stderr)
                 failures += 1
                 continue
@@ -1784,9 +1812,9 @@ def restore_sensitive_local(only_names=None, dry_run=False):
             continue
         changed = 0
         os.makedirs(backing, exist_ok=True)
-        if os.path.isdir(ram) and not os.path.islink(ram):
-            changed = changed_bytes(snapshot(backing), snapshot(ram))
-            rc, _, err = _run(["/usr/bin/rsync", "-a", ram + "/", backing + "/"])
+        if os.path.isdir(cur) and not os.path.islink(cur):
+            changed = changed_bytes(snapshot(backing), snapshot(cur))
+            rc, _, err = _run(["/usr/bin/rsync", "-a", cur.rstrip("/") + "/", backing + "/"])
             if rc != 0:
                 print("错误：同步 %s 到真实磁盘失败: %s" % (name, err), file=sys.stderr)
                 failures += 1
@@ -1809,12 +1837,40 @@ def restore_sensitive_local(only_names=None, dry_run=False):
             _record_backing(to_disk=changed)
         if os.path.isdir(ram) and not os.path.islink(ram):
             shutil.rmtree(ram, ignore_errors=True)
+        # 原目标位于独立分区卷时：删除旧副本并清理 partition_index 残留目标，防止再链接回内存盘
+        rm = os.path.realpath(ram)
+        try:
+            part_root_real = os.path.realpath(os.path.join(RAM_HOME, "Partitions"))
+            if cur != rm and cur.startswith(part_root_real + os.sep):
+                shutil.rmtree(cur, ignore_errors=True)
+                try:
+                    pm_p = os.path.join(HERE if "HERE" in globals() else os.path.dirname(os.path.abspath(__file__)),
+                                        ".ram_partitions.py")
+                    spec = importlib.util.spec_from_file_location("wb_apps_restore_pm2", pm_p)
+                    pm_mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(pm_mod)
+                    idx = pm_mod.load_index()
+                    changed_idx = False
+                    for tk, e in list((idx.get("targets") or {}).items()):
+                        if not isinstance(e, dict):
+                            continue
+                        if e.get("src") == src or (e.get("dest") and os.path.realpath(e.get("dest")) == cur):
+                            idx["targets"].pop(tk, None)
+                            changed_idx = True
+                    if changed_idx:
+                        pm_mod.save_index(idx)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         restored.append((name, "restored"))
-        print("RESTORED_SENSITIVE %s -> %s" % (name, src))
-    for name, why in skipped:
-        print("SKIP_SENSITIVE %s（%s）" % (name, why))
-    print("SENSITIVE_SUMMARY restored=%d skipped=%d failures=%d"
-          % (len(restored), len(skipped), failures))
+        if not quiet:
+            print("RESTORED_SENSITIVE %s -> %s" % (name, src))
+    if not quiet:
+        for name, why in skipped:
+            print("SKIP_SENSITIVE %s（%s）" % (name, why))
+        print("SENSITIVE_SUMMARY restored=%d skipped=%d failures=%d"
+              % (len(restored), len(skipped), failures))
     return 1 if failures else 0
 
 
@@ -2612,6 +2668,7 @@ def daemon():
     last_partition = 0.0
     last_ram_check = 0.0
     last_volatile = 0.0
+    last_sensitive = 0.0
     last_targets_sig = _settings_sig()
     chrome_prev = chrome_running()
     while running[0]:
@@ -2662,6 +2719,13 @@ def daemon():
                     partition_tick()
                 except Exception as e:
                     log("PARTITION_TICK_ERR %r" % e)
+            # 敏感状态目录（Cookie/HTTPStorages 等）还原：应用退出后 60s 内安全回迁真实磁盘
+            if now - last_sensitive >= 60:
+                last_sensitive = now
+                try:
+                    restore_sensitive_local(quiet=True)
+                except Exception as e:
+                    log("SENSITIVE_RESTORE_ERR %r" % e)
             # 易失日志卷轮转（120s）：高频日志卷小，不能等 30 分钟常规清理，写满后应用写入会失败
             if now - last_volatile >= 120:
                 last_volatile = now

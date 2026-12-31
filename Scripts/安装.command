@@ -64,6 +64,18 @@ install_vram_daemon() {
   tmp="$(mktemp "${TMPDIR:-/tmp}/wb-vramfs-plist.XXXXXX")"
   trap 'rm -f "$tmp"' RETURN
   sed -e "s|__REPO__|$REPO|g" -e "s|__RAM_HOME__|$RAM_HOME|g" -e "s|__PY__|$PY|g" "$src" > "$tmp"
+  # 引擎指纹写入 plist 注释：显存守护源码/二进制更新后 plist 变化 → 触发 launchd 重启守护并让新参数生效
+  local rev
+  rev="$({ /usr/bin/shasum -a 256 "$REPO/Engine/.ram_vramfs_daemon.py" "$REPO/Engine/.ram_vramfs.py" "$REPO/Engine/bin/ram-vramfs" 2>/dev/null || true; } | /usr/bin/shasum -a 256 | /usr/bin/cut -c1-16)"
+  "$PY" - "$tmp" "$rev" <<'PYEOF'
+import sys
+path, rev = sys.argv[1], sys.argv[2]
+s = open(path, encoding="utf-8").read()
+i = s.rfind("</dict>")
+if i >= 0 and "WB_ENGINE_REV" not in s:
+    s = s[:i] + "    <!-- WB_ENGINE_REV %s -->\n" % rev + s[i:]
+open(path, "w", encoding="utf-8").write(s)
+PYEOF
   plutil -lint "$tmp" >/dev/null || return 1
   # 已安装且内容完全一致、服务已加载：无需再次授权（幂等）
   if [ -f "$dst" ] && /usr/bin/cmp -s "$tmp" "$dst" && /bin/launchctl print "system/$dst_name" >/dev/null 2>&1; then

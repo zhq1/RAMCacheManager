@@ -44,10 +44,14 @@ AUTO_MAX_SAMPLES = 288
 EVICT_RATIO = float(os.environ.get("WB_RAM_VRAM_EVICT_RATIO", "0.88"))
 EVICT_TARGET_RATIO = float(os.environ.get("WB_RAM_VRAM_EVICT_TARGET_RATIO", "0.75"))
 EVICT_MIN_FREE_MIB = float(os.environ.get("WB_RAM_VRAM_EVICT_MIN_FREE_MIB", "64"))
-EVICT_INTERVAL_S = float(os.environ.get("WB_RAM_VRAM_EVICT_INTERVAL_S", "3"))
+EVICT_INTERVAL_S = float(os.environ.get("WB_RAM_VRAM_EVICT_INTERVAL_S", "10"))
 EVICT_MAX_MIB = float(os.environ.get("WB_RAM_VRAM_EVICT_MAX_MIB", "128"))
+EVICT_EMPTY_BACKOFF_S = float(os.environ.get("WB_RAM_VRAM_EVICT_EMPTY_BACKOFF_S", "60"))
+# 显存卷外部直写的可重建编译缓存前缀：Go 构建缓存（gocache*）、模块缓存（gomod*）、
+# 构建热文件占位（_build_hot）。按 mtime 最旧优先驱逐，绝不触碰 _social/_tier/_logs/_vramfb。
 EVICT_DIR_PREFIXES = tuple(s.strip() for s in
-                           os.environ.get("WB_RAM_VRAM_EVICT_DIRS", "gocache").split(",") if s.strip())
+                           os.environ.get("WB_RAM_VRAM_EVICT_DIRS",
+                                          "gocache,gomod,gomod2,_build_hot").split(",") if s.strip())
 # 配额变更迟滞：真实故障为 21:15–21:22 之间配额在 96/128/160 间每 1–3 秒来回抖动（60 次调配额）。
 # 两道闸门：① 任何变更距上次变更 ≥ AUTO_CHANGE_MIN_INTERVAL_S；
 # ② 方向确认：缩容需连续 AUTO_SHRINK_CONFIRM 轮同向；gate_quota 默认 growth_confirm=AUTO_SHRINK_CONFIRM
@@ -263,6 +267,66 @@ class VramfsDaemon(object):
             return False
         return os.path.isfile(self.vramfs_rs) and os.access(self.vramfs_rs, os.X_OK)
 
+    def binary_fingerprint(self):
+        """当前磁盘上的数据面二进制/脚本指纹（升级替换后用于识别需安全重启）。"""
+        rust = self.use_rust()
+        p = self.vramfs_rs if rust else self.vramfs
+        try:
+            st = os.stat(p)
+        except OSError:
+            return ""
+        return "%s:%d:%d:%d" % ("rust" if rust else "py", int(getattr(st, "st_ino", 0)),
+                                int(st.st_size), int(st.st_mtime))
+
+    def mount_opts_signature(self):
+        """解析当前 NFS 挂载行里的传输尺寸参数（若内核输出暴露）。"""
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout or ""
+        except Exception:
+            return ""
+        for line in out.splitlines():
+            if (" on %s (nfs" % self.mount_point) in line:
+                import re as _re
+                opts = _re.findall(r"(rsize|wsize)=([0-9]+)", line)
+                return ",".join("%s=%s" % (k, v) for k, v in opts)
+        return ""
+
+    def stale_reason(self):
+        """返回需要重挂/重启的原因：二进制指纹变化或挂载传输尺寸与期望不符；正常返回空串。"""
+        fp = self.binary_fingerprint()
+        run_fp = getattr(self, "running_fp", "") or ""
+        if run_fp and fp and fp != run_fp:
+            return "binary_changed"
+        sig = self.mount_opts_signature()
+        if sig:
+            opts = dict(x.split("=", 1) for x in sig.split(",") if "=" in x)
+            want = "262144"
+            for k in ("rsize", "wsize"):
+                v = opts.get(k)
+                if v and v != want:
+                    return "mount_opts(%s)" % sig
+        return ""
+
+    def _mount_idle(self):
+        """卷内当前无任何打开文件句柄才允许自动重启/重挂，避免打断运行中任务。"""
+        try:
+            import importlib.util as _ilu
+            p = os.path.join(self.repo, "Engine", ".ram_lsof.py")
+            spec = _ilu.spec_from_file_location("wb_vd_lsof", p)
+            lf = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(lf)
+            cnt = lf.count_under(self.mount_point)
+            if cnt >= 0:
+                return cnt == 0
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", self.mount_point],
+                               capture_output=True, text=True, timeout=8)
+            return len((r.stdout or "").splitlines()) <= 1
+        except Exception:
+            return False
+
     # ---------- mount helpers ----------
     def is_mounted(self):
         try:
@@ -461,6 +525,7 @@ class VramfsDaemon(object):
             except Exception:
                 pass
         self.server_started = now_ts()
+        self.running_fp = self.binary_fingerprint()
         try:
             write_text_atomic(self.pid_path, "%d\n" % self.proc.pid)
         except OSError:
@@ -536,6 +601,8 @@ class VramfsDaemon(object):
             return
         if now - self.last_evict < EVICT_INTERVAL_S:
             return
+        if now < float(getattr(self, "next_evict_at", 0.0) or 0.0):
+            return
         try:
             quota = float(stats.get("quota_mib") or 0.0)
             used = float(stats.get("used_mib") or 0.0)
@@ -572,10 +639,12 @@ class VramfsDaemon(object):
                     except OSError:
                         continue
         if not cands:
+            # 无候选时退避，避免每轮全树遍历反复空扫产生大量 NFS 元数据 RPC
+            self.next_evict_at = now + EVICT_EMPTY_BACKOFF_S
             _ll = getattr(self, "last_evict_log", 0.0)
             if now - _ll >= 60.0:
                 self.last_evict_log = now
-                self.log("显存卷高水位 %.0f/%.0f MiB 但无 gocache 候选可驱逐" % (used, quota))
+                self.log("显存卷高水位 %.0f/%.0f MiB 但无可驱逐编译缓存候选" % (used, quota))
             return
         cands.sort(key=lambda x: x[0])
         need_b = need * 1048576.0
@@ -592,6 +661,7 @@ class VramfsDaemon(object):
             except OSError:
                 continue
         if removed:
+            self.next_evict_at = 0.0
             self.last_evict_log = now
             self.log("显存卷高水位驱逐可重建缓存 %d 个 / %.1f MiB（used %.0f/%.0f -> 目标 %.0f）" % (
                 removed, freed / 1048576.0, used, quota, target_used))
@@ -713,6 +783,22 @@ class VramfsDaemon(object):
             return
 
         if self.is_mounted():
+            # 指纹/挂载参数检查每 30s 一次（不随 0.5s tick 反复 spawn /sbin/mount）
+            if now - float(getattr(self, "last_stale_check", 0.0) or 0.0) >= 30.0:
+                self.last_stale_check = now
+                reason = self.stale_reason()
+                if reason:
+                    last_try = float(getattr(self, "last_upgrade_try", 0.0) or 0.0)
+                    if now - last_try >= 60.0:
+                        self.last_upgrade_try = now
+                        if self._mount_idle():
+                            self.log("检测到显存服务/挂载参数更新（%s），卷空闲，安全重启并重挂" % reason)
+                            self.stop_service()
+                            return
+                        _ll = float(getattr(self, "last_upgrade_log", 0.0) or 0.0)
+                        if now - _ll >= 300.0:
+                            self.last_upgrade_log = now
+                            self.log("检测到显存服务/挂载参数更新（%s），卷内仍有打开句柄，等待空闲后重挂" % reason)
             self.cleanup_legacy_artifacts(now)
         stats = read_json(self.stats_path, {}) or {}
         if self.is_mounted():

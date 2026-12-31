@@ -508,15 +508,28 @@ final class MonitorModel: ObservableObject {
         VramAccelerator.shared.mirrorJSON(key: key, object: object)
     }
 
-    /// 显存冷日志分层扫描根目录（本程序管理的独立可变卷与自产日志）
+    /// 显存冷日志分层扫描根目录（外层显存卷 `_logs`、兼容旧 WBVolatileLogs 卷与自产日志）
     func vramLogRoots() -> [String] {
         var out: [String] = []
         let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let vramMnt = env["WB_VRAM_MNT"] ?? env["WB_RAM_VRAM_MNT"] ?? "/Volumes/RAMCacheVRAM"
+        let vramLogs = env["WB_VRAM_LOGS_ROOT"] ?? (vramMnt + "/_logs")
+        if let names = try? fm.contentsOfDirectory(atPath: vramLogs) {
+            for n in names {
+                let p = vramLogs + "/" + n
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue,
+                   !fm.stringIsSymbolicLink(atPath: p) {
+                    out.append(p)
+                }
+            }
+        }
         let vol = RAM_HOME_DIR + "/WBVolatileLogs/Apps"
         if let names = try? fm.contentsOfDirectory(atPath: vol) {
             for n in names where n.hasPrefix("user_auto_") {
                 let p = vol + "/" + n
-                if fm.fileExists(atPath: p) { out.append(p) }
+                if fm.fileExists(atPath: p) && !out.contains(p) { out.append(p) }
             }
         }
         let own = RAM_HOME_DIR + "/logs"

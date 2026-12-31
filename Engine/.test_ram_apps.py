@@ -49,9 +49,9 @@ class TestRamAppsContracts(unittest.TestCase):
         groups = {}
         for x in t:
             groups[x["group"]] = groups.get(x["group"], 0) + 1
-        self.assertEqual(groups, {"QQ": 4, "WorkBuddy": 5, "系统缓存": 7,
+        self.assertEqual(groups, {"QQ": 4, "WorkBuddy": 4, "系统缓存": 7,
                                   "开发缓存": 15, "Safari": 2}, groups)
-        self.assertEqual(len(t), 33)
+        self.assertEqual(len(t), 32)
         # D-01：不得整体链接 ~/.cache（fontconfig 常驻 mmap 会锁死 dev 卷）
         self.assertNotIn("dev/dotcache", {x["name"] for x in t})
         # 上游补齐的 4 个开发者预设逐项在列且限额一致
@@ -70,7 +70,10 @@ class TestRamAppsContracts(unittest.TestCase):
                              for x in t))
         # 重要状态目录（Cookie/偏好/窗口状态/HTTPStorages）永不纳管
         sensitive = {x[0] for x in self.mod.SENSITIVE_LOCAL}
-        self.assertEqual(sensitive, {"qq/cookies", "qq/saved_state", "qq/prefs", "qq/http"})
+        self.assertEqual(sensitive, {"qq/cookies", "qq/saved_state", "qq/prefs", "qq/http",
+                                     "workbuddy/http"})
+        # 运行中 SQLite(-wal/-shm) HTTPStorages 不得再作为普通 target 迁入内存盘
+        self.assertNotIn("workbuddy/http", {x["name"] for x in t})
         self.assertFalse(sensitive & {x["name"] for x in t},
                          "敏感状态目录不得出现在 TARGETS")
         self.assertFalse(any(x["name"].startswith("wechat-") for x in t),
@@ -366,11 +369,14 @@ class TestRamAppsBehavior(unittest.TestCase):
         # 子进程使用隔离的临时 settings，不把真实机器动态用户目录计入固定清单
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
-        self.assertEqual(d["targets"], 33)
+        self.assertEqual(d["targets"], 32)
         self.assertIn("items", d)
-        self.assertEqual(len(d.get("sensitive_local", [])), 4)
-        self.assertTrue(all(not x["linked"] for x in d["sensitive_local"]),
-                        "重要状态目录不得链接到内存盘")
+        self.assertEqual(len(d.get("sensitive_local", [])), 5)
+        snames = {x["name"] for x in d["sensitive_local"]}
+        self.assertIn("workbuddy/http", snames)
+        # 敏感状态目录不得出现在可迁移 target 清单（历史已迁移项由 restore_sensitive_local 还原）
+        self.assertFalse(snames & {x["name"] for x in d.get("items", [])},
+                         "重要状态目录不得作为普通内存盘 target 纳管")
 
     def test_b08_capacity_guard_skips_oversized_target(self):
         m, t = self.m, self.t
@@ -414,10 +420,14 @@ class TestSensitiveLocalState(unittest.TestCase):
 
     def _with_env(self, base, running=False):
         m = self.m
-        orig = (m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing)
+        orig = (m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing,
+                m.HOME, m.RAM_HOME)
         m._app_dir = lambda bundle: os.path.join(base, "qq")
         m.RAM_ROOT = os.path.join(base, "ram")
         m.BACK_ROOT = os.path.join(base, "back")
+        m.HOME = os.path.join(base, "home")
+        m.RAM_HOME = os.path.join(base, "ramhome")
+        os.makedirs(m.HOME, exist_ok=True)
         m.app_running = lambda app: running
         rec = []
         m._record_backing = lambda to_disk=0, from_disk=0: rec.append((to_disk, from_disk))
@@ -450,7 +460,7 @@ class TestSensitiveLocalState(unittest.TestCase):
                     rc = m.restore_sensitive_local()
                 self.assertEqual(rc, 0, buf.getvalue())
                 out = buf.getvalue()
-                self.assertIn("SENSITIVE_SUMMARY restored=4 skipped=0 failures=0", out)
+                self.assertIn("SENSITIVE_SUMMARY restored=5 skipped=0 failures=0", out)
                 for t in specs:
                     self.assertFalse(os.path.islink(t["src"]), t["name"])
                     self.assertTrue(os.path.isdir(t["src"]), t["name"])
@@ -459,14 +469,15 @@ class TestSensitiveLocalState(unittest.TestCase):
                     self.assertFalse(os.path.exists(t["ram"]), t["name"])
                     self.assertFalse(os.path.exists(t["backing"]), t["name"])
                 # 最新内存盘数据同步到真实磁盘，记录 backing 写入
-                self.assertGreaterEqual(sum(x[0] for x in rec), 15 * 4)
+                self.assertGreaterEqual(sum(x[0] for x in rec), 15 * 5)
                 # 幂等：再次执行为 already-local
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     self.assertEqual(m.restore_sensitive_local(), 0)
-                self.assertIn("SENSITIVE_SUMMARY restored=0 skipped=4 failures=0", buf.getvalue())
+                self.assertIn("SENSITIVE_SUMMARY restored=0 skipped=5 failures=0", buf.getvalue())
             finally:
-                m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing = orig
+                (m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing,
+                 m.HOME, m.RAM_HOME) = orig
 
     def test_s02_restore_sensitive_skips_running_app(self):
         import contextlib
@@ -480,13 +491,14 @@ class TestSensitiveLocalState(unittest.TestCase):
                 with contextlib.redirect_stdout(buf):
                     rc = m.restore_sensitive_local(dry_run=True)
                 self.assertEqual(rc, 0, buf.getvalue())
-                self.assertIn("SENSITIVE_SUMMARY restored=0 skipped=4 failures=0", buf.getvalue())
+                self.assertIn("SENSITIVE_SUMMARY restored=0 skipped=5 failures=0", buf.getvalue())
                 self.assertEqual(rec, [])
                 for t in specs:
                     self.assertTrue(os.path.islink(t["src"]), t["name"])
                     self.assertTrue(os.path.exists(t["backing"]), t["name"])
             finally:
-                m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing = orig
+                (m._app_dir, m.RAM_ROOT, m.BACK_ROOT, m.app_running, m._record_backing,
+                 m.HOME, m.RAM_HOME) = orig
 
 
 class TestChromeExitSwitch(unittest.TestCase):

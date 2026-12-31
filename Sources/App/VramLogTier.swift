@@ -38,9 +38,13 @@ final class VramLogTier: ObservableObject {
         let fm = FileManager.default
         let real = (root as NSString).resolvingSymlinksInPath
         let home = NSHomeDirectory()
-        let ramHome = ProcessInfo.processInfo.environment["WB_RAM_HOME"]
+        let env = ProcessInfo.processInfo.environment
+        let ramHome = env["WB_RAM_HOME"]
             ?? (home + "/Library/Application Support/RAMCacheManager")
-        let allowed = [ramHome, home + "/Library/Application Support/RAMCacheManager/WBVolatileLogs"]
+        let vramMnt = env["WB_VRAM_MNT"] ?? env["WB_RAM_VRAM_MNT"] ?? "/Volumes/RAMCacheVRAM"
+        let vramLogs = env["WB_VRAM_LOGS_ROOT"] ?? (vramMnt + "/_logs")
+        let allowed = [ramHome, home + "/Library/Application Support/RAMCacheManager/WBVolatileLogs",
+                       vramLogs]
         return allowed.contains { base in
             let b = (base as NSString).resolvingSymlinksInPath
             return real == b || real.hasPrefix(b + "/")

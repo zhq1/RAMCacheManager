@@ -281,9 +281,16 @@ def _mounted_of_dev(dev):
 
 
 def _mark_no_index(mnt):
-    """禁止 Spotlight 索引易失 RAM 卷：避免 mds 在内存盘里写索引并长期持有句柄阻塞缩容。"""
+    """禁止 Spotlight/FSEvents 索引易失 RAM 卷：避免 mds/fseventsd 在内存盘写索引并长期持有句柄阻塞缩容。"""
     try:
         with open(os.path.join(mnt, ".metadata_never_index"), "wb"):
+            pass
+    except OSError:
+        pass
+    try:
+        fsd = os.path.join(mnt, ".fseventsd")
+        os.makedirs(fsd, exist_ok=True)
+        with open(os.path.join(fsd, "no_log"), "wb"):
             pass
     except OSError:
         pass
@@ -992,13 +999,29 @@ def adopt_from_shared(t, vol_key, shared_ram, idx=None, flush_backing=True):
 
 
 def _move_linked_dir(t, vol_key, dest, rp, idx):
-    """把软链当前指向的目录内容 RAM→RAM / backing→RAM 迁入目标专有卷，并原子换链。"""
+    """把软链当前指向的目录内容 RAM→RAM / backing→RAM 迁入目标专有卷，并原子换链。
+
+    迁移前必须确认源/目标目录无进程打开句柄（如运行中的 SQLite -wal/-shm、日志 fd），
+    防止运行中目录被搬移造成数据分裂/损坏；忙时返回 busy 由调用方稍后重试。
+    """
     src = t["src"]
     tkey = str(t["key"])
     if not os.path.isdir(rp):
         return {"ok": False, "error": "source directory missing", "src": rp}
     if os.path.realpath(src) == os.path.realpath(dest):
         return {"ok": True, "already_linked": True, "src": src, "dest": dest, "vol_key": vol_key}
+    if os.environ.get("WB_RAM_PARTITIONS_FAKE") != "1":
+        snap = None
+        lf = _lsof_mod()
+        if lf is not None:
+            try:
+                snap = lf.snapshot()
+            except Exception:
+                snap = None
+        if _path_open_busy(rp, snap=snap):
+            return {"ok": False, "error": "busy (open handles on source)", "busy": True, "src": rp}
+        if os.path.exists(dest) and _path_open_busy(dest, snap=snap):
+            return {"ok": False, "error": "busy (open handles on destination)", "busy": True, "dest": dest}
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     if os.path.isdir(dest) and os.listdir(dest):
         if not _resumable_dest(dest, tkey, rp, idx):
@@ -1283,6 +1306,35 @@ def heal_missing_volumes(idx=None):
     return {"ok": not failed, "healed": healed, "failed": failed, "fixed_links": fixed}
 
 
+def _lsof_mod():
+    """加载共享 lsof 快照模块（失败返回 None，调用方回退/保守处理）。"""
+    try:
+        p = os.path.join(HERE, ".ram_lsof.py")
+        spec = importlib.util.spec_from_file_location("wb_part_lsof", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _path_open_busy(path, snap=None):
+    """路径（含子项）是否存在打开句柄；检测不可用返回 True（保守视为忙）。"""
+    if not path:
+        return False
+    lf = _lsof_mod()
+    if lf is not None:
+        cnt = lf.count_under(path, snap=snap)
+        if cnt >= 0:
+            return cnt > 0
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", path],
+                           capture_output=True, text=True, timeout=6)
+        return len(r.stdout.splitlines()) > 1
+    except Exception:
+        return True
+
+
 def _volume_busy(mount):
     """只读检查卷上是否有进程打开句柄；fake 模式或检测失败返回 False，不阻断既有调度。"""
     if os.environ.get("WB_RAM_PARTITIONS_FAKE") == "1":
@@ -1290,6 +1342,11 @@ def _volume_busy(mount):
     if not mount or not os.path.isdir(mount):
         return False
     try:
+        lf = _lsof_mod()
+        if lf is not None:
+            cnt = lf.count_under(mount)
+            if cnt >= 0:
+                return cnt > 0
         r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", mount],
                            capture_output=True, text=True, timeout=4)
         return len(r.stdout.splitlines()) > 1

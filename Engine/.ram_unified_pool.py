@@ -13,6 +13,7 @@
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -128,11 +129,39 @@ def target_size_mib(learned, current_mib, used_mib=0.0, min_mib=MIN_VOLUME_MIB,
     return min(cur, float(_round_up_step(max(base, floor), step)))
 
 
-def volume_open_files(mount, timeout=6):
-    """只读检测卷上是否存在打开的文件句柄；-1 表示检测失败（保守视为忙）。"""
+def is_slice_key(key):
+    """slice 小卷键（s_<logical>_<n>）由其逻辑卷统一调度，不参与独立卷缩容。"""
+    k = str(key or "")
+    if ":" in k:
+        k = k.split(":", 1)[-1]
+    if not k.startswith("s_") or "__" in k:
+        return False
+    parts = k.rsplit("_", 1)
+    return len(parts) == 2 and parts[1].isdigit()
+
+
+def load_lsof_module():
+    spec = importlib.util.spec_from_file_location("wb_up_lsof", os.path.join(ENGINE, ".ram_lsof.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def volume_open_files(mount, timeout=6, snap=None):
+    """只读检测卷上是否存在打开的文件句柄；-1 表示检测失败（保守视为忙）。
+
+    优先复用共享 lsof 快照（一次全量采集供多卷/多守护复用），失败回退直接调用。
+    """
     import subprocess
     if not mount or not os.path.isdir(mount):
         return -1
+    try:
+        lf = load_lsof_module()
+        cnt = lf.count_under(mount, snap=snap)
+        if cnt >= 0:
+            return cnt
+    except Exception:
+        pass
     try:
         r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", mount],
                            capture_output=True, text=True, timeout=timeout)
@@ -155,8 +184,8 @@ def adaptive_shrink_candidates(vols, learned, borrows=None, now=None, last_shrin
     now = time.time() if now is None else now
     borrows = borrows or {}
     last_shrink = last_shrink or {}
-    if float(swap_used_mib) >= SWAP_CRITICAL_MIB:
-        return []
+    # swap 高压只约束「增长/新建卷」（见 unified_watermark.block_ram_growth），
+    # 缩容是释放真实内存、缓解 swap 的正向动作，绝不能被历史 swap 存量反向冻结。
     active_borrow_keys = set()
     for entry in borrows.values():
         if isinstance(entry, dict):
@@ -170,6 +199,8 @@ def adaptive_shrink_candidates(vols, learned, borrows=None, now=None, last_shrin
         if not key or v.get("eligible") is False or v.get("kind") in ("volatile", "webcache"):
             continue
         if short in ("browser", "shared", "volatile") or short.startswith("s_browser_"):
+            continue
+        if is_slice_key(key) or is_slice_key(short):
             continue
         if "__resize" in key or key in active_borrow_keys or short in active_borrow_keys:
             continue
@@ -224,8 +255,7 @@ def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
     now = time.time() if now is None else now
     borrows = borrows or {}
     last_shrink = last_shrink or {}
-    if float(swap_used_mib) >= SWAP_CRITICAL_MIB:
-        return []
+    # 同 adaptive_shrink_candidates：swap 高压不阻断缩容，仅由 unified_watermark 约束增长
     active_borrow_keys = set()
     for entry in borrows.values():
         if isinstance(entry, dict):
@@ -237,6 +267,8 @@ def shrink_candidates(vols, learned, borrows=None, now=None, last_shrink=None,
         key = str(v.get("key") or v.get("short") or "")
         short = str(v.get("short") or key)
         if not key or v.get("eligible") is False or v.get("kind") == "volatile":
+            continue
+        if is_slice_key(key) or is_slice_key(short):
             continue
         if "__resize" in key or key in active_borrow_keys or short in active_borrow_keys:
             continue
@@ -510,16 +542,22 @@ def run_once(apply=False, state_dir_override=None, now=None):
     # 浏览器内核缓存卷/共享卷（Chrome 脚本管理）不参与统一池换卷缩容；
     # 其余卷按历史学习水位 + 实际占用 + 句柄门控自适应收缩
     cand_vols = [v for v in vols if v.get("short") not in ("browser", "shared", "volatile")
-                 and not str(v.get("short") or "").startswith("s_browser_")]
+                 and not str(v.get("short") or "").startswith("s_browser_")
+                 and not is_slice_key(v.get("key")) and not is_slice_key(v.get("short"))]
     pre_plans = adaptive_shrink_candidates(
         cand_vols, learned, borrows=borrows, now=now,
         last_shrink=last_shrink, swap_used_mib=swap_used,
         last_busy=last_busy)
-    # 换卷前必须确认无进程持有该卷文件句柄；否则 umount 会 Resource busy 并反复产生 staging 卷
+    # 换卷/迁移前必须确认无进程持有该卷文件句柄；整轮只采集一次共享 lsof 快照
+    try:
+        _lf = load_lsof_module()
+        lsof_snap = _lf.snapshot(now=now)
+    except Exception:
+        lsof_snap = None
     busy_volumes = {}
     plans = []
     for p in pre_plans:
-        n = volume_open_files(p.get("mount"))
+        n = volume_open_files(p.get("mount"), snap=lsof_snap)
         if n == 0:
             plans.append(p)
         else:
@@ -540,29 +578,8 @@ def run_once(apply=False, state_dir_override=None, now=None):
     slice_actions = []
     slice_state = state.get("slice_state") if isinstance(state.get("slice_state"), dict) else {}
     if apply:
-        # 卡顿防护：不再运行中整卷复制+卸载换卷；扩缩容交给小卷池增量增减 slice。
-        try:
-            sp = _load_mod("wb_up_slice", ".ram_slice_pool.py")
-            idx = _read_json(os.path.join(base, "partition_index.json"), {}) or {}
-            if idx.get("volumes"):
-                srep = sp.reconcile(idx, learned=learned, apply=True, now=now,
-                                    state=slice_state)
-                slice_actions = srep.get("actions") or []
-                if srep.get("last_action"):
-                    slice_state.update(srep["last_action"])
-                if slice_actions:
-                    # 合并而非覆盖：slice 的冷却记录不能丢掉已有卷的 last_shrink（否则冷却门控被清空）
-                    _la = srep.get("last_action") or {}
-                    if isinstance(_la, dict):
-                        for _k, _v in _la.items():
-                            try:
-                                last_shrink[_k] = max(float(last_shrink.get(_k) or 0), float(_v))
-                            except (TypeError, ValueError):
-                                continue
-        except Exception as e:
-            executed.append({"ok": False, "error": "slice_pool: %r" % (e,)})
-        # 自学习缩容落地：仅对通过全部门控（静默/无打开句柄/低 swap/冷却）的卷执行一次
-        # RAM→RAM 在线换卷，不写 SSD、不卸载回退软链；高负载时整轮跳过避免卡顿。
+        # 卡顿防护：统一池不再做运行中整卷复制+卸载换卷（pm.resize_volume）；
+        # 唯一执行器是小卷池：增长=新增 slice，收缩=迁空 slice/拆分 base，按小步增量执行。
         try:
             load_avg = float(os.getloadavg()[0])
         except Exception:
@@ -573,34 +590,32 @@ def run_once(apply=False, state_dir_override=None, now=None):
                 str(max(4.0, int(os.cpu_count() or 4) * 1.5))))
         except ValueError:
             max_load = max(4.0, int(os.cpu_count() or 4) * 1.5)
-        if plans and load_avg < max_load:
+        if load_avg < max_load:
             try:
-                pm = _load_mod("wb_up_pm", ".ram_partitions.py")
-                for p in plans[:1]:
-                    key = str(p.get("short") or p.get("key") or "")
-                    if key.startswith("part:"):
-                        key = key[len("part:"):]
-                    if not key or "__resize" in key:
-                        continue
-                    cur = float(p.get("current_mib") or 0)
-                    tgt = int(p.get("target_mib") or 0)
-                    if tgt <= 0 or tgt >= cur:
-                        continue
-                    try:
-                        rr = pm.resize_volume(key, tgt)
-                    except Exception as e:
-                        rr = {"ok": False, "error": repr(e)}
-                    _ok = bool(rr.get("ok"))
-                    _err = "" if _ok else str(rr.get("error", ""))
-                    if _ok or "busy" not in _err:
-                        last_shrink[p["key"]] = now
-                    else:
-                        last_busy[p["key"]] = now
-                    executed.append({"key": key, "action": "shrink", "from": cur,
-                                     "to": tgt, "ok": _ok, "error": _err})
-                    break
+                sp = _load_mod("wb_up_slice", ".ram_slice_pool.py")
+                idx = _read_json(os.path.join(base, "partition_index.json"), {}) or {}
+                if idx.get("volumes"):
+                    srep = sp.reconcile(idx, learned=learned, apply=True, now=now,
+                                        state=slice_state, split=True)
+                    slice_actions = srep.get("actions") or []
+                    if srep.get("last_action"):
+                        slice_state.update(srep["last_action"])
+                    if slice_actions:
+                        # 合并而非覆盖：slice 冷却记录同时映射逻辑卷学习键（part:<lv>），
+                        # 避免 adaptive_shrink_candidates 的冷却门控因键名不一致被绕过
+                        _la = srep.get("last_action") or {}
+                        if isinstance(_la, dict):
+                            for _k, _v in _la.items():
+                                keys = [str(_k)]
+                                if not str(_k).startswith("part:") and not str(_k).startswith("social:"):
+                                    keys.append("part:" + str(_k))
+                                for _kk in keys:
+                                    try:
+                                        last_shrink[_kk] = max(float(last_shrink.get(_kk) or 0), float(_v))
+                                    except (TypeError, ValueError):
+                                        continue
             except Exception as e:
-                executed.append({"ok": False, "error": "shrink_apply: %r" % (e,)})
+                executed.append({"ok": False, "error": "slice_pool: %r" % (e,)})
 
     out = {"ts": now, "watermark": wm, "shrink_plans": plans,
            "busy_volumes": busy_volumes, "last_shrink": last_shrink, "last_busy": last_busy,
