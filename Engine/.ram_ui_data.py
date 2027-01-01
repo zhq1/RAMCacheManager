@@ -1121,6 +1121,8 @@ def io_summary():
         "io_source": "none",
         "backing_to_disk_mib": 0.0, "backing_from_disk_mib": 0.0,
         "backing_to_disk_rate_mibps": 0.0, "backing_from_disk_rate_mibps": 0.0,
+        "vram_backing_to_disk_mib": 0.0, "vram_backing_from_disk_mib": 0.0,
+        "vram_backing_to_disk_rate_mibps": 0.0, "vram_backing_from_disk_rate_mibps": 0.0,
         "phys_today_read_mib": 0.0, "phys_today_write_mib": 0.0,
         "phys_read_rate_mibps": 0.0, "phys_write_rate_mibps": 0.0,
         # 进程逻辑磁盘读写（rusage 级，与 CleanUp/活动监视器同源口径；当日累计）。
@@ -1177,6 +1179,19 @@ def io_summary():
         br = io.backing_rate() if hasattr(io, "backing_rate") else {}
         out["backing_to_disk_rate_mibps"] = float(br.get("to_disk_mibps", 0.0) or 0.0)
         out["backing_from_disk_rate_mibps"] = float(br.get("from_disk_mibps", 0.0) or 0.0)
+    except Exception:
+        pass
+    # 显存盘⇄真实磁盘搬运：放置层迁入/迁出、编译热文件灌注/回写、社交缓存迁入、冷日志归档/回读
+    try:
+        vbt = io.vram_backing_today() if hasattr(io, "vram_backing_today") else {}
+        out["vram_backing_to_disk_mib"] = float(vbt.get("to_disk_mib", 0.0) or 0.0)
+        out["vram_backing_from_disk_mib"] = float(vbt.get("from_disk_mib", 0.0) or 0.0)
+    except Exception:
+        pass
+    try:
+        vbr = io.vram_backing_rate() if hasattr(io, "vram_backing_rate") else {}
+        out["vram_backing_to_disk_rate_mibps"] = float(vbr.get("to_disk_mibps", 0.0) or 0.0)
+        out["vram_backing_from_disk_rate_mibps"] = float(vbr.get("from_disk_mibps", 0.0) or 0.0)
     except Exception:
         pass
     # 进程逻辑口径：从同一次 proc_io.summary() 取当日总量，不额外起子进程。
@@ -3218,7 +3233,21 @@ def main():
     p.add_argument("--self-heal", action="store_true")
     p.add_argument("--flush-shutdown", action="store_true")
     p.add_argument("--proc-live", action="store_true")
+    p.add_argument("--record-vram-backing", nargs=2, type=int, default=None,
+                   metavar=("TO_DISK_BYTES", "FROM_DISK_BYTES"),
+                   help="记录显存盘↔真实磁盘搬运字节（显存→盘, 盘→显存），转发 .ram_io")
     a = p.parse_args()
+    if a.record_vram_backing is not None:
+        io = _io()
+        if io is None or not hasattr(io, "record_vram_backing"):
+            print(json.dumps({"ok": False, "error": "ram_io unavailable"}, ensure_ascii=False))
+            return 2
+        ok = io.record_vram_backing(vram_to_disk=a.record_vram_backing[0],
+                                    disk_to_vram=a.record_vram_backing[1],
+                                    source="vramlogtier")
+        print(json.dumps({"ok": bool(ok),
+                          "vram_backing_today": io.vram_backing_today()}, ensure_ascii=False))
+        return 0
     if a.proc_live:
         P = _load("wb_ui_proc_io", ".ram_proc_io.py")
         print(json.dumps(P.live() if P else {"ok": False, "by_app": {}}, ensure_ascii=False))

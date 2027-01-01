@@ -174,6 +174,10 @@ struct Metrics {
     var backingFromDiskMiB: Double = 0
     var backingToDiskRateMiBps: Double = 0
     var backingFromDiskRateMiBps: Double = 0
+    var vramBackingToDiskMiB: Double = 0
+    var vramBackingFromDiskMiB: Double = 0
+    var vramBackingToDiskRateMiBps: Double = 0
+    var vramBackingFromDiskRateMiBps: Double = 0
     var diskOK: Bool = false
     var physMiB: Double = 0
     var physUsedMiB: Double = 0
@@ -797,6 +801,10 @@ final class MonitorModel: ObservableObject {
             let bkFrom = (obj["backing_from_disk_mib"] as? NSNumber)?.doubleValue ?? 0
             let bkToR = (obj["backing_to_disk_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
             let bkFromR = (obj["backing_from_disk_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
+            let vbTo = (obj["vram_backing_to_disk_mib"] as? NSNumber)?.doubleValue ?? 0
+            let vbFrom = (obj["vram_backing_from_disk_mib"] as? NSNumber)?.doubleValue ?? 0
+            let vbToR = (obj["vram_backing_to_disk_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
+            let vbFromR = (obj["vram_backing_from_disk_rate_mibps"] as? NSNumber)?.doubleValue ?? 0
             let logicR = (obj["logic_today_read_mib"] as? NSNumber)?.doubleValue
             let logicW = (obj["logic_today_write_mib"] as? NSNumber)?.doubleValue
             let logicOk = logicR != nil && logicW != nil
@@ -813,11 +821,17 @@ final class MonitorModel: ObservableObject {
                 m.backingFromDiskMiB = bkFrom
                 m.backingToDiskRateMiBps = bkToR
                 m.backingFromDiskRateMiBps = bkFromR
+                m.vramBackingToDiskMiB = vbTo
+                m.vramBackingFromDiskMiB = vbFrom
+                m.vramBackingToDiskRateMiBps = vbToR
+                m.vramBackingFromDiskRateMiBps = vbFromR
                 let old = self.metrics
                 if old.todayReadMiB != rd || old.todayWriteMiB != wr
                     || old.ramReadRateMiBps != rr || old.ramWriteRateMiBps != rw
                     || old.backingToDiskMiB != bkTo || old.backingFromDiskMiB != bkFrom
                     || old.backingToDiskRateMiBps != bkToR || old.backingFromDiskRateMiBps != bkFromR
+                    || old.vramBackingToDiskMiB != vbTo || old.vramBackingFromDiskMiB != vbFrom
+                    || old.vramBackingToDiskRateMiBps != vbToR || old.vramBackingFromDiskRateMiBps != vbFromR
                     || old.logicReadTodayMiB != m.logicReadTodayMiB || old.logicWriteTodayMiB != m.logicWriteTodayMiB
                     || old.logicOK != logicOk {
                     self.metrics = m
@@ -3698,6 +3712,22 @@ Text("显存盘数据来源：" + vramSrcText)
             writeRate: fmtRate(m.backingToDiskRateMiBps), labelTint: cAmber)
     }
 
+    private func ioVramBackingRow(_ m: Metrics) -> some View {
+        let readHint = "显存盘从真实磁盘读入（↑ 显存青蓝）：显存优先放置层迁入（_tier/auto_*）、社交缓存迁入 _social（含直放缓存）、编译热文件灌注 _build_hot、显存冷日志归档等从真实磁盘复制进显存卷的字节数；大字为今日累计（首要），下方为最近 15 秒实时速度（盘→显存，次要）；内存盘中转（RAM→显存内存拷贝）不计入，避免与「内存盘⇄盘」重复统计。"
+        let writeHint = "显存盘往真实磁盘写回（↓ 显存青蓝）：显存易失数据的回写与恢复——放置层迁出/降层恢复物理目录、编译热文件差异回写物理基线（flush）、显存重建后从物理 backing 补齐等复制出显存卷的字节数；大字为今日累计（首要），下方为最近 15 秒实时速度（显存→盘，次要）；显存卷内删除/驱逐不产生盘写入，不计入。"
+        return ReadWriteRow(
+            label: "显存盘⇄盘",
+            read: "今日 " + fmtMiB(m.vramBackingFromDiskMiB),
+            readSub: "实时 " + fmtRate(m.vramBackingFromDiskRateMiBps) + " · 盘→显存",
+            readTint: cVram, readHint: readHint,
+            write: "今日 " + fmtMiB(m.vramBackingToDiskMiB),
+            writeSub: "实时 " + fmtRate(m.vramBackingToDiskRateMiBps) + " · 显存→盘",
+            writeTint: cVram, writeHint: writeHint,
+            icon: "arrow.triangle.2.circlepath",
+            readRate: fmtRate(m.vramBackingFromDiskRateMiBps),
+            writeRate: fmtRate(m.vramBackingToDiskRateMiBps), labelTint: cVram)
+    }
+
     private func ioProcLiveSection(_ m: Metrics) -> some View {
         Group {
         let live = Array(cache.procLiveRows.prefix(5))
@@ -3802,11 +3832,15 @@ Text("显存盘数据来源：" + vramSrcText)
                 ioVramRow(mounted: vramMounted, totalR: vramTotalR, totalW: vramTotalW,
                           avgR: vramAvgR, avgW: vramAvgW, stateText: vramStateText)
                 Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
-                ioBackingRow(m)
+                Group {
+                    // ViewBuilder 单块上限 10 个 view：内存盘⇄盘 与 显存盘⇄盘 两行打包为一组
+                    ioBackingRow(m)
+                    ioVramBackingRow(m)
+                }
                 ioProcLiveSection(m)
             }
         }
-                .help("读写四类口径分开统计：大字为今日读写量（累计，首要），其下小字为实时速度（自适应 B/s·KB/s·MB/s/GB/s，次要），最末为内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数，平均 IO）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务当日累计/实时读写（数据来自显存优先放置层自动发现·手动纳入的源目录软链到卷内 _tier/auto_*；易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff（与显存卷卡片、显存优先放置层一致）。")
+                .help("读写五类口径分开统计：大字为今日读写量（累计，首要），其下小字为实时速度（自适应 B/s·KB/s·MB/s/GB/s，次要），最末为内存盘/显存盘今日均速（今日累计 ÷ 今日已过秒数，平均 IO）。控件每 2 秒拉取内核级计数刷新：① 总真实磁盘读写 = 内核 ioreg 物理 SSD 全系统读写；② 此内存盘读写 = 内核 ioreg ram:// 块设备读写（全部内存卷：共享卷 + 微信/QQ 容器卷，runtime 写内存盘零 SSD 写入）；③ 显存盘读写 = 显存卷 NFS 服务当日累计/实时读写（数据来自显存优先放置层自动发现·手动纳入的源目录软链到卷内 _tier/auto_*；易失冷缓存，不落真实磁盘）；④ 此内存盘 ⇄ 真实磁盘读写 = 本系统 backing 双向搬运（RAM→盘 回写/下沉；盘→RAM 恢复/回灌）；⑤ 显存盘 ⇄ 真实磁盘读写 = 显存卷与真实磁盘的双向搬运（盘→显存：放置层迁入/社交缓存迁入/编译热文件灌注/冷日志归档；显存→盘：迁出恢复/热文件回写基线/backing 补齐；内存盘中转不计入）。箭头统一：读 ↑ 绿色=从真实磁盘、↑ 淡蓝=从内存盘；写 ↓ 紫色=往真实磁盘、↓ 橙色=往内存盘；显存盘 ↑ 读 / ↓ 写统一为显存青蓝 #8fdfff（与显存卷卡片、显存优先放置层一致）。")
     }
 
     private func volumesCard(_ m: Metrics) -> some View {

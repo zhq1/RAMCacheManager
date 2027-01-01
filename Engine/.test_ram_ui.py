@@ -7414,6 +7414,47 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
                        "private var mirrorFlushScheduled = false"):
             self.assertIn(needle, vp, needle)
 
+    def test_u196_vram_backing_row_end_to_end(self):
+        """U196：读写卡第 6 行「显存盘⇄盘」端到端接线：Engine record/today/rate → io_summary 字段 → Metrics → loadIO → 行渲染。"""
+        io = read(os.path.join(ROOT, "Engine", ".ram_io.py"))
+        ui = read(HELPER)
+        core = read(SRC)
+        # Engine 数据层：按天聚合 + CLI
+        for needle in ("def record_vram_backing(", "def vram_backing_today(", "def vram_backing_rate(",
+                       '"ram_vram_backing_io.json"', "--record-vram-backing",
+                       "def _vram_backing_path():"):
+            self.assertIn(needle, io, needle)
+        # Engine → 控件字段（io_summary 四字段，默认 0 不回退）
+        for needle in ('"vram_backing_to_disk_mib": 0.0, "vram_backing_from_disk_mib": 0.0,',
+                       'out["vram_backing_to_disk_mib"] = float(vbt.get("to_disk_mib", 0.0) or 0.0)',
+                       'out["vram_backing_from_disk_mib"] = float(vbt.get("from_disk_mib", 0.0) or 0.0)',
+                       'out["vram_backing_to_disk_rate_mibps"] = float(vbr.get("to_disk_mibps", 0.0) or 0.0)',
+                       'out["vram_backing_from_disk_rate_mibps"] = float(vbr.get("from_disk_mibps", 0.0) or 0.0)',
+                       "--record-vram-backing"):
+            self.assertIn(needle, ui, needle)
+        # Swift Metrics 字段 + loadIO 解析与变更检测
+        for needle in ("var vramBackingToDiskMiB: Double = 0", "var vramBackingFromDiskMiB: Double = 0",
+                       "var vramBackingToDiskRateMiBps: Double = 0", "var vramBackingFromDiskRateMiBps: Double = 0",
+                       'let vbTo = (obj["vram_backing_to_disk_mib"] as? NSNumber)?.doubleValue ?? 0',
+                       'let vbFrom = (obj["vram_backing_from_disk_mib"] as? NSNumber)?.doubleValue ?? 0',
+                       "m.vramBackingToDiskMiB = vbTo", "m.vramBackingFromDiskMiB = vbFrom",
+                       "old.vramBackingToDiskMiB != vbTo", "old.vramBackingFromDiskMiB != vbFrom"):
+            self.assertIn(needle, core, needle)
+        # 行渲染：显存青蓝、盘→显存/显存→盘子文案
+        row_seg = core[core.index("private func ioVramBackingRow"):core.index("private func ioProcLiveSection")]
+        for needle in ('label: "显存盘⇄盘"',
+                       '"实时 " + fmtRate(m.vramBackingFromDiskRateMiBps) + " · 盘→显存"',
+                       '"实时 " + fmtRate(m.vramBackingToDiskRateMiBps) + " · 显存→盘"',
+                       "readTint: cVram", "writeTint: cVram", "labelTint: cVram",
+                       "内存盘中转（RAM→显存内存拷贝）不计入"):
+            self.assertIn(needle, row_seg, needle)
+        # ioCard 调用点：ioBackingRow 之后紧跟显存⇄盘行（ViewBuilder 10 view 上限，两行打包 Group）
+        self.assertIn("ioBackingRow(m)\n                    ioVramBackingRow(m)\n                }\n                ioProcLiveSection(m)", core)
+        self.assertIn("ioVramBackingRow(m)", core)
+        # help 文案：五类口径 + ⑤ 显存盘⇄盘说明
+        self.assertIn("读写五类口径分开统计", core)
+        self.assertIn("⑤ 显存盘 ⇄ 真实磁盘读写", core)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -136,6 +136,70 @@ def vram_root():
     return os.path.join(vram_mnt(), HOT_DIR)
 
 
+_VB_IO_MOD = None
+
+
+def _vram_io_mod():
+    """动态加载 .ram_io（显存⇄盘搬运按天聚合）；失败返回 None，统计绝不阻塞搬运。"""
+    global _VB_IO_MOD
+    if _VB_IO_MOD is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_io.py")
+        try:
+            spec = importlib.util.spec_from_file_location("wb_hot_vb_io", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _VB_IO_MOD = mod
+        except Exception:
+            _VB_IO_MOD = False
+    return _VB_IO_MOD or None
+
+
+def _under_vram(p):
+    """路径是否落在显存卷热层（_build_hot）之下。"""
+    try:
+        rp = os.path.realpath(p)
+        vm = os.path.realpath(vram_mnt())
+        return rp == vm or rp.startswith(vm + os.sep)
+    except OSError:
+        return False
+
+
+def _record_vb_paths(src, dst, nbytes, source):
+    """按源/目标卷类型记录显存⇄盘搬运字节；只统计物理盘参与的方向，失败静默。"""
+    try:
+        n = int(nbytes or 0)
+        if n <= 0 or not src or not dst:
+            return
+        src_v = _under_vram(src)
+        dst_v = _under_vram(dst)
+        if not src_v and not dst_v:
+            return
+        home = os.environ.get("WB_RAM_HOME") or os.path.expanduser(
+            "~/Library/Application Support/RAMCacheManager")
+        try:
+            home = os.path.realpath(home)
+        except OSError:
+            pass
+
+        def kind(p):
+            rp = os.path.realpath(p)
+            if _under_vram(rp):
+                return "vram"
+            if (rp.startswith("/Volumes/RAMcache" + os.sep) or rp == "/Volumes/RAMcache"
+                    or rp.startswith(home + os.sep + "Partitions" + os.sep)
+                    or "/.wx_ramdisk" in rp):
+                return "ram"
+            return "disk"
+
+        a, b = kind(src), kind(dst)
+        if a == "vram" and b == "disk":
+            _vram_io_mod().record_vram_backing(vram_to_disk=n, disk_to_vram=0, source=source)
+        elif a == "disk" and b == "vram":
+            _vram_io_mod().record_vram_backing(vram_to_disk=0, disk_to_vram=n, source=source)
+    except Exception:
+        pass
+
+
 def vram_posix_ok(now=None, refresh=False):
     """显存卷是否支持编译缓存所需的文件锁与硬链接（需 locallocks 挂载 + LINK 支持）。
 
@@ -822,6 +886,12 @@ def embed(path, rec, vroot=None, dry_run=False, layer=None):
     if layer:
         rec["layer"] = layer
     rec["embedded_at"] = time.time()
+    try:
+        # baseline 是被 rename 保留下来的原物理文件（物理盘）；path 此刻已改为软链指向
+        # 显存 target，realpath 会误判方向，必须用 baseline 判源卷
+        _record_vb_paths(baseline, target, os.path.getsize(target), "build_hot:embed")
+    except Exception:
+        pass
     return True, "ok"
 
 
@@ -860,6 +930,10 @@ def flush(path, rec, dry_run=False, restore=False):
                 os.unlink(path)
             os.rename(baseline, path)
             os.unlink(target)
+        try:
+            _record_vb_paths(target, baseline, os.path.getsize(baseline), "build_hot:flush")
+        except Exception:
+            pass
     except OSError as e:
         if os.path.lexists(tmp):
             try:

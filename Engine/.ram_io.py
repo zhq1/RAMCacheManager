@@ -904,6 +904,108 @@ def backing_history(days=7, now=None, path=None):
     return out
 
 
+# ---------- 显存盘 <-> 真实磁盘搬运（显存⇄盘，与内存盘⇄盘同构的按天聚合） ----------
+
+def _vram_backing_path():
+    """显存盘 <-> 真实磁盘搬运按天聚合文件路径（与 ram_backing_io.json 同目录）。"""
+    p = os.environ.get("WB_RAM_VRAM_BACKING_IO_STATE")
+    if p:
+        return p
+    return os.path.join(os.path.dirname(STATE), "ram_vram_backing_io.json")
+
+
+def record_vram_backing(vram_to_disk=0, disk_to_vram=0, now=None, path=None, source=""):
+    """记录显存盘↔真实磁盘搬运字节（显存→盘：回写/下沉/恢复；盘→显存：迁入/灌注/归档）。
+
+    与 record_backing 同构：短锁 + 读改写 + 原子替换，多守护进程并发调用安全；
+    仅在有流量时写盘。source 标记来源（tier:migrate / tier:restore / tier:social_merge /
+    social:direct_in / social:in / build_hot:embed / build_hot:flush / vramlogtier:*）。
+    只统计与真实物理盘之间的搬运：内存盘(RAM)参与的中转（RAM→显存 / 显存→RAM）不计入。
+    """
+    to_disk = int(vram_to_disk or 0)
+    to_vram = int(disk_to_vram or 0)
+    if to_disk <= 0 and to_vram <= 0:
+        return False
+    now = now if now is not None else time.time()
+    day = time.strftime("%F", time.localtime(now))
+    fp = path or _vram_backing_path()
+    lock_path = fp + ".lock"
+    try:
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        lf = open(lock_path, "a+")
+    except OSError:
+        return False
+    try:
+        if fcntl:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        state = _backing_meta(fp)
+        days = state.setdefault("days", {})
+        cutoff = (date.fromisoformat(day) - timedelta(days=DAYS_KEEP)).isoformat()
+        for k in list(days.keys()):
+            if not isinstance(k, str) or k < cutoff:
+                del days[k]
+        rec = days.setdefault(day, {"to_disk": 0, "from_disk": 0})
+        rec["to_disk"] = int(rec.get("to_disk", 0) or 0) + to_disk
+        rec["from_disk"] = int(rec.get("from_disk", 0) or 0) + to_vram
+        events = state.get("events") if isinstance(state.get("events"), list) else []
+        src = str(source or "")[:64]
+        events.append([float(now), to_disk, to_vram, src])
+        cut = float(now) - BACKING_EVENT_KEEP
+        state["events"] = [e for e in events if isinstance(e, list) and len(e) >= 3
+                           and float(e[0]) >= cut and float(e[0]) <= float(now) + 5]
+        state["updated"] = time.strftime("%F %T", time.localtime(now))
+        ok = _dump(fp, state)
+        if fcntl:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return ok
+    except Exception:
+        return False
+    finally:
+        try:
+            lf.close()
+        except OSError:
+            pass
+
+
+def vram_backing_today(now=None, path=None):
+    """今日显存盘↔真实磁盘搬运：(显存→盘 MiB, 盘→显存 MiB)。"""
+    now = now if now is not None else time.time()
+    day = time.strftime("%F", time.localtime(now))
+    fp = path or _vram_backing_path()
+    state = _backing_meta(fp)
+    rec = (state.get("days") or {}).get(day) or {}
+    return {
+        "to_disk_mib": round(int(rec.get("to_disk", 0) or 0) / 1048576.0, 2),
+        "from_disk_mib": round(int(rec.get("from_disk", 0) or 0) / 1048576.0, 2),
+    }
+
+
+def vram_backing_rate(now=None, window=None, path=None):
+    """显存盘↔真实磁盘实时速度（最近 window 秒滑动事件窗口，MiB/s）。"""
+    now = now if now is not None else time.time()
+    win = float(window if window is not None else BACKING_RATE_WINDOW)
+    if win <= 0:
+        win = BACKING_RATE_WINDOW
+    fp = path or _vram_backing_path()
+    state = _backing_meta(fp)
+    to_disk = 0
+    from_disk = 0
+    for e in (state.get("events") or []):
+        try:
+            t = float(e[0])
+            td = int(e[1])
+            fr = int(e[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if 0 <= now - t <= win:
+            to_disk += td
+            from_disk += fr
+    return {
+        "to_disk_mibps": round(to_disk / win / 1048576.0, 3),
+        "from_disk_mibps": round(from_disk / win / 1048576.0, 3),
+    }
+
+
 def _projects():
     p = os.path.join(HERE, ".ram_projects.py")
     if not os.path.isfile(p):
@@ -1159,6 +1261,9 @@ def main():
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--record-backing", nargs=2, type=int, default=None,
                     metavar=("TO_DISK_BYTES", "FROM_DISK_BYTES"))
+    ap.add_argument("--record-vram-backing", nargs=2, type=int, default=None,
+                    metavar=("TO_DISK_BYTES", "FROM_DISK_BYTES"),
+                    help="记录显存盘↔真实磁盘搬运字节（显存→盘, 盘→显存）")
     ap.add_argument("--kernel-tick", action="store_true")
     ap.add_argument("--backing-sources", nargs="?", const=300.0, type=float, default=None,
                     metavar="WINDOW_SEC")
@@ -1176,10 +1281,20 @@ def main():
         print(json.dumps({"ok": bool(ok),
                           "backing_today": backing_today()}, ensure_ascii=False))
         return 0
+    if a.record_vram_backing is not None:
+        ok = record_vram_backing(vram_to_disk=a.record_vram_backing[0],
+                                 disk_to_vram=a.record_vram_backing[1])
+        print(json.dumps({"ok": bool(ok),
+                          "vram_backing_today": vram_backing_today()}, ensure_ascii=False))
+        return 0
     if a.reset:
         reset()
         try:
             os.unlink(_backing_path())
+        except OSError:
+            pass
+        try:
+            os.unlink(_vram_backing_path())
         except OSError:
             pass
         print("RESET io stats")
@@ -1195,10 +1310,13 @@ def main():
                           "backing_today": backing_today(),
                           "backing_rate": backing_rate(),
                           "backing_sources": backing_sources(),
-                          "backing_history": backing_history(a.days)},
+                          "backing_history": backing_history(a.days),
+                          "vram_backing_today": vram_backing_today(),
+                          "vram_backing_rate": vram_backing_rate()},
                          ensure_ascii=False, indent=2))
         return 0
-    print(json.dumps({"today": today_all(), "backing_today": backing_today()},
+    print(json.dumps({"today": today_all(), "backing_today": backing_today(),
+                      "vram_backing_today": vram_backing_today()},
                      ensure_ascii=False, indent=2))
     return 0
 

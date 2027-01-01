@@ -194,6 +194,67 @@ def vram_mnt():
     return os.environ.get("WB_VRAM_MNT") or os.environ.get("WB_VRAM_TIER_VRAM_MNT") or DEFAULT_VRAM_MNT
 
 
+_VB_IO_MOD = None
+
+
+def _vram_io_mod():
+    """动态加载 .ram_io（显存⇄盘搬运按天聚合）；失败返回 None，统计绝不阻塞搬运。"""
+    global _VB_IO_MOD
+    if _VB_IO_MOD is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_io.py")
+        try:
+            spec = importlib.util.spec_from_file_location("wb_tier_vb_io", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _VB_IO_MOD = mod
+        except Exception:
+            _VB_IO_MOD = False
+    return _VB_IO_MOD or None
+
+
+def _path_volume_kind(p):
+    """路径归属卷类型：'vram' 显存卷 / 'ram' 内存盘 / 'disk' 物理盘。"""
+    try:
+        rp = os.path.realpath(p)
+    except OSError:
+        rp = p or ""
+    try:
+        vm = os.path.realpath(vram_mnt())
+    except OSError:
+        vm = vram_mnt()
+    try:
+        home = os.path.realpath(ram_home())
+    except OSError:
+        home = ram_home()
+    if rp == vm or rp.startswith(vm + os.sep):
+        return "vram"
+    if (rp == "/Volumes/RAMcache" or rp.startswith("/Volumes/RAMcache" + os.sep)
+            or rp.startswith(home + os.sep + "Partitions" + os.sep)
+            or "/.wx_ramdisk" in rp):
+        return "ram"
+    return "disk"
+
+
+def _record_vb_paths(src, dst, nbytes, source):
+    """按源/目标卷类型记录显存⇄盘搬运字节；任何失败静默（统计不阻塞搬运）。
+
+    只统计物理盘参与的方向：盘→显存（迁入/灌注/归档）与显存→盘（回写/恢复）；
+    内存盘(RAM)参与的中转（RAM→显存 / 显存→RAM 内存拷贝）不计入，避免与内存盘⇄盘口径重复。
+    """
+    try:
+        n = int(nbytes or 0)
+        if n <= 0 or not src or not dst:
+            return
+        a = _path_volume_kind(src)
+        b = _path_volume_kind(dst)
+        if a == "vram" and b == "disk":
+            _vram_io_mod().record_vram_backing(vram_to_disk=n, disk_to_vram=0, source=source)
+        elif a == "disk" and b == "vram":
+            _vram_io_mod().record_vram_backing(vram_to_disk=0, disk_to_vram=n, source=source)
+    except Exception:
+        pass
+
+
 def ram_mnt():
     return os.environ.get("WB_RAM_MNT") or os.environ.get("WB_VRAM_TIER_RAM_MNT") or DEFAULT_RAM_MNT
 
@@ -1969,6 +2030,8 @@ def _migrate_real_to(src, tier, key, size_mib=0.0):
             _remove_tree(tmp)
             return False, ("目标落位失败 %s" % why).strip()
         _remove_tree(tmp)
+    # 改链前记录：src 此刻仍是物理目录，改链后 realpath 会指向显存目标导致方向误判
+    _record_vb_paths(src, target, _dir_size(target), "tier:migrate")
     ok = _repoint(src, target)
     if not ok:
         # 未能改链：删除已复制目标，保留物理源
@@ -2047,6 +2110,7 @@ def _restore_to_physical(src, key, from_tier):
     except OSError:
         _remove_tree(tmp)
         return False
+    moved_bytes = _dir_size(tmp) if os.path.isdir(tmp) else 0
     try:
         os.rename(tmp, src)
     except OSError:
@@ -2054,6 +2118,7 @@ def _restore_to_physical(src, key, from_tier):
             _remove_tree(tmp)
             return False
         _remove_tree(tmp)
+    _record_vb_paths(src_data or target, src, moved_bytes, "tier:restore")
     if os.path.isdir(src_data):
         _remove_tree(src_data, rounds=25)  # 彻底清旧显存目标，避免大目录残留泄漏显存
     return True
@@ -3090,6 +3155,7 @@ def _merge_missing_from_backup(back, target, limit=5001):
     返回 (ok, copied)。
     """
     copied = 0
+    copied_bytes = 0
     try:
         os.makedirs(target, exist_ok=True)
         for dp, dns, fns in os.walk(back, followlinks=False):
@@ -3098,6 +3164,7 @@ def _merge_missing_from_backup(back, target, limit=5001):
             os.makedirs(outp, exist_ok=True)
             for fn in fns:
                 if copied >= limit:
+                    _record_vb_paths(back, target, copied_bytes, "tier:social_merge")
                     return True, copied
                 if fn in (".TemporaryItems", ".Trashes"):
                     continue
@@ -3111,8 +3178,13 @@ def _merge_missing_from_backup(back, target, limit=5001):
                     else:
                         shutil.copy2(s, d)
                     copied += 1
+                    try:
+                        copied_bytes += os.lstat(s).st_size
+                    except OSError:
+                        pass
                 except OSError:
                     continue
+        _record_vb_paths(back, target, copied_bytes, "tier:social_merge")
         return True, copied
     except OSError as e:
         log_line("merge missing %s -> %s failed: %r" % (back, target, e))
@@ -3707,6 +3779,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
             if not _social_copy_to(target, src, reuse=True):
                 errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
                 continue
+            _record_vb_paths(src, target, _dir_size(target), "social:direct_in")
             bak = _fresh_backup(src + ".wb_direct_bak")
             if not bak:
                 errors.append((key, "改链失败: 备份位不可用"))
@@ -3866,6 +3939,7 @@ def social_enforce(now=None, dry_run=False, active=None, actions=None,
         if not _social_copy_to(target, cur):
             errors.append((key, "复制到显存失败 %s" % _last_copy_error()))
             continue
+        _record_vb_paths(cur, target, _dir_size(target), "social:in")
         # 复制期间应用可能新写入/打开媒体：再次检查，失败回滚新目标（保留原目录）
         if running_media:
             refs_now = _lsof_open_paths()
