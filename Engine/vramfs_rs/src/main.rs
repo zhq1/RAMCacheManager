@@ -229,7 +229,7 @@ fn build_stats(
 ) -> (String, Daily) {
     let now = epoch_now();
     let (reads, writes, rb, wb, files, data_bytes) = {
-        let v = vfs.lock();
+        let v = vfs.read();
         let c = &v.counters;
         let files = v.nodes.len();
         let mut data_bytes: u64 = 0;
@@ -238,7 +238,14 @@ fn build_stats(
                 data_bytes += n.size;
             }
         }
-        (c.reads, c.writes, c.read_bytes, c.write_bytes, files, data_bytes)
+        (
+            c.reads.load(Ordering::Relaxed),
+            c.writes.load(Ordering::Relaxed),
+            c.read_bytes.load(Ordering::Relaxed),
+            c.write_bytes.load(Ordering::Relaxed),
+            files,
+            data_bytes,
+        )
     };
     let dt = (now - state.prev_ts).max(1e-6);
     let read_bps = if rb >= state.prev_rb { (rb - state.prev_rb) as f64 / dt } else { 0.0 };

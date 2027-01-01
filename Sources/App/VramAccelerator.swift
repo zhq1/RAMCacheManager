@@ -480,6 +480,20 @@ final class VramAccelerator: ObservableObject {
     private var pendingLimitBytes: Int = 0
     private var pendingStatsReset = false
     private var statsFlushScheduled = false
+    /// 镜像发布聚合：mirrorJSON 可能在后台 helper 队列调用（wb.ram.ui.helper），
+    /// 绝不能在该线程直接写 @Published 触发 ObservableObjectPublisher.send()——
+    /// 会与主线程 SwiftUI AsyncRendering 的 _MovableLock 竞争并引发野指针崩溃（2027-01-01 19:41 SIGSEGV）。
+    private struct MirrorPublish {
+        var successCount: Int = 0
+        var successBytes: Int = 0
+        var lastKey: String = ""
+        var lastBytes: Int = 0
+        var failureKey: String = ""
+        var failureBytes: Int = 0
+        var failureSerialize: Bool = false
+    }
+    private var pendingMirror: MirrorPublish?
+    private var mirrorFlushScheduled = false
     /// 仅启动自检实例置 true（NSApplication.run 前、无 SwiftUI 订阅者）：同步合并统计发布
     var syncStatsForSelfTest = false
 
@@ -976,30 +990,73 @@ final class VramAccelerator: ObservableObject {
     }
 
     /// 将真实内部热数据（JSON 可序列化对象）镜像进显存热缓存。未开启时零开销直接返回。
+    /// 线程安全：可在后台 helper 队列调用；本函数绝不直接写 @Published，
+    /// 成功/失败结果聚合后统一投递主线程 flushMirrorOnMain() 发布。
     @discardableResult
     func mirrorJSON(key: String, object: Any) -> Bool {
         guard enabled, let c = cache else { return false }
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: []) else {
-            lastMessage = "显存镜像失败：无法序列化 \(key)"
+            enqueueMirrorPublish(ok: false, key: key, bytes: 0, serializeFailed: true)
             return false
         }
         let ok = c.put(key: key, data: data, protected: true, evict: true)
         refreshStats()
+        enqueueMirrorPublish(ok: ok, key: key, bytes: data.count, serializeFailed: false)
+        return ok
+    }
+
+    /// 镜像结果聚合入队：同一发布窗口内多次成功合并计数，避免后台直接触碰 SwiftUI 状态。
+    private func enqueueMirrorPublish(ok: Bool, key: String, bytes: Int, serializeFailed: Bool) {
+        statsPublishLock.lock()
+        var p = pendingMirror ?? MirrorPublish()
         if ok {
-            mirrorWrites += 1
-            mirrorBytes += data.count
-            lastMirrorKey = key
-            lastMirrorBytes = data.count
-            totalMirrorWrites += 1
-            totalMirrorBytes += data.count
+            p.successCount += 1
+            p.successBytes += bytes
+            p.lastKey = key
+            p.lastBytes = bytes
+        } else {
+            p.failureKey = key
+            p.failureBytes = bytes
+            p.failureSerialize = serializeFailed
+        }
+        pendingMirror = p
+        let shouldSchedule = !mirrorFlushScheduled
+        mirrorFlushScheduled = true
+        let onMain = Thread.isMainThread
+        statsPublishLock.unlock()
+        if onMain {
+            flushMirrorOnMain()
+        } else if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in self?.flushMirrorOnMain() }
+        }
+    }
+
+    /// 主线程发布镜像聚合结果：所有 @Published 写入只在此处发生。
+    private func flushMirrorOnMain() {
+        statsPublishLock.lock()
+        let p = pendingMirror
+        pendingMirror = nil
+        mirrorFlushScheduled = false
+        statsPublishLock.unlock()
+        guard let p = p, enabled else { return }
+        if p.successCount > 0 {
+            mirrorWrites += p.successCount
+            mirrorBytes += p.successBytes
+            lastMirrorKey = p.lastKey
+            lastMirrorBytes = p.lastBytes
+            totalMirrorWrites += p.successCount
+            totalMirrorBytes += p.successBytes
             totalsDirty = true
             scheduleTotalsPersist()
         }
-        if !ok {
-            lastMessage = "显存镜像未写入：\(key)（\(data.count) 字节，超出单条上限 \(activeMaxEntryBytes) 或总上限 \(limitBytes)）"
+        if !p.failureKey.isEmpty {
+            if p.failureSerialize {
+                lastMessage = "显存镜像失败：无法序列化 \(p.failureKey)"
+            } else {
+                lastMessage = "显存镜像未写入：\(p.failureKey)（\(p.failureBytes) 字节，超出单条上限 \(activeMaxEntryBytes) 或总上限 \(limitBytes)）"
+            }
         }
-        return ok
     }
 
     /// 从显存热缓存读回 JSON 可序列化热数据；用于 helper 短暂不可用时的零磁盘读回兜底。

@@ -1,7 +1,8 @@
 //! 内存目录树（inode/目录/文件块映射），数据块全部落在 Store（显存或主机内存）。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::store::{ReadPiece, Store, WritePiece};
@@ -12,6 +13,14 @@ pub type FTime = (u32, u32);
 pub fn now_time() -> FTime {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     (d.as_secs() as u32, d.subsec_nanos())
+}
+
+fn pack_time(t: FTime) -> u64 {
+    ((t.0 as u64) << 32) | (t.1 as u64)
+}
+
+fn unpack_time(v: u64) -> FTime {
+    ((v >> 32) as u32, (v & 0xffff_ffff) as u32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,13 +46,15 @@ pub struct Node {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    pub atime: FTime,
+    /// 最近访问时间（打包 sec<<32|nsec）：读路径在共享读锁下用原子更新，避免为 atime 升级写锁
+    pub atime: AtomicU64,
     pub mtime: FTime,
     pub ctime: FTime,
     pub parent: u64,
     pub children: HashMap<Vec<u8>, u64>,
-    /// READDIR 排序名缓存（目录项变更时置 None 失效）
-    pub sorted_names: Option<Vec<Vec<u8>>>,
+    /// READDIR 排序名缓存（目录项变更时 invalidate_sorted 失效）；
+    /// 读锁下用内部可变锁按需构建，多个 READDIR/READDIRPLUS 可并发共享
+    pub sorted_names: Mutex<Option<Vec<Vec<u8>>>>,
     pub chunks: Vec<Option<u64>>,
     pub size: u64,
     pub target: Vec<u8>,
@@ -57,14 +68,18 @@ impl Node {
         self.mtime = t;
         self.ctime = t;
     }
+
+    pub fn invalidate_sorted(&self) {
+        *self.sorted_names.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[derive(Default)]
 pub struct Counters {
-    pub reads: u64,
-    pub read_bytes: u64,
-    pub writes: u64,
-    pub write_bytes: u64,
+    pub reads: AtomicU64,
+    pub read_bytes: AtomicU64,
+    pub writes: AtomicU64,
+    pub write_bytes: AtomicU64,
 }
 
 pub struct VfsInner {
@@ -75,7 +90,7 @@ pub struct VfsInner {
 
 pub struct Vfs {
     pub store: Arc<Store>,
-    pub inner: Mutex<VfsInner>,
+    pub inner: RwLock<VfsInner>,
 }
 
 pub struct Sattr {
@@ -106,12 +121,12 @@ impl Vfs {
             mode: 0o777,
             uid: 0,
             gid: 0,
-            atime: t,
+            atime: AtomicU64::new(pack_time(t)),
             mtime: t,
             ctime: t,
             parent: 1,
             children: HashMap::new(),
-            sorted_names: None,
+            sorted_names: Mutex::new(None),
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
@@ -121,12 +136,19 @@ impl Vfs {
         nodes.insert(1, root);
         Arc::new(Vfs {
             store,
-            inner: Mutex::new(VfsInner { nodes, next_ino: 2, counters: Counters::default() }),
+            inner: RwLock::new(VfsInner { nodes, next_ino: 2, counters: Counters::default() }),
         })
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, VfsInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    /// 只读元数据 RPC 共享读锁：GETATTR/LOOKUP/ACCESS/READLINK/READDIR/READDIRPLUS/FSSTAT/FSINFO/PATHCONF
+    /// 以及 READ/COMMIT 的属性规划阶段，多个连接可并发进入。
+    pub fn read(&self) -> RwLockReadGuard<'_, VfsInner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 修改类 RPC 独占写锁：CREATE/MKDIR/SYMLINK/LINK/REMOVE/RMDIR/RENAME/SETATTR/WRITE 规划。
+    pub fn write(&self) -> RwLockWriteGuard<'_, VfsInner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -162,8 +184,9 @@ impl VfsInner {
         put_u32(out, 0); // rdev minor
         put_u64(out, 1); // fsid
         put_u64(out, n.ino);
-        put_u32(out, n.atime.0);
-        put_u32(out, n.atime.1);
+        let at = unpack_time(n.atime.load(Ordering::Relaxed));
+        put_u32(out, at.0);
+        put_u32(out, at.1);
         put_u32(out, n.mtime.0);
         put_u32(out, n.mtime.1);
         put_u32(out, n.ctime.0);
@@ -249,12 +272,12 @@ impl VfsInner {
             mode: mode_final,
             uid,
             gid,
-            atime: t,
+            atime: AtomicU64::new(pack_time(t)),
             mtime: t,
             ctime: t,
             parent,
             children: HashMap::new(),
-            sorted_names: None,
+            sorted_names: Mutex::new(None),
             chunks: Vec::new(),
             size: 0,
             target: Vec::new(),
@@ -266,7 +289,7 @@ impl VfsInner {
             if kind == Kind::Dir {
                 d.nlink = d.nlink.saturating_add(1);
             }
-            d.sorted_names = None;
+            d.invalidate_sorted();
             d.touch();
         }
         Ok(ino)
@@ -299,7 +322,7 @@ impl VfsInner {
             };
             if let Some(d) = self.nodes.get_mut(&dir) {
                 d.children.remove(name);
-                d.sorted_names = None;
+                d.invalidate_sorted();
                 d.touch();
             }
             if remaining > 0 {
@@ -322,7 +345,7 @@ impl VfsInner {
             if kind == Kind::Dir {
                 d.nlink = d.nlink.saturating_sub(1);
             }
-            d.sorted_names = None;
+            d.invalidate_sorted();
             d.touch();
         }
         for c in chunks {
@@ -359,7 +382,7 @@ impl VfsInner {
         }
         if let Some(d) = self.nodes.get_mut(&dir) {
             d.children.insert(name.to_vec(), src_ino);
-            d.sorted_names = None;
+            d.invalidate_sorted();
             d.touch();
         }
         Ok(())
@@ -385,7 +408,7 @@ impl VfsInner {
                 n.gid = g;
             }
             if let Some(a) = attrs.atime {
-                n.atime = a;
+                n.atime.store(pack_time(a), Ordering::Relaxed);
             }
             if let Some(m) = attrs.mtime {
                 n.mtime = m;
@@ -446,9 +469,9 @@ impl VfsInner {
         }
     }
 
-    /// 锁内规划读：pin 槽并快照属性；返回 (plan, total, attr_bytes, size)
+    /// 共享读锁下规划读：pin 槽并快照属性；返回 (plan, total, attr_bytes, size)
     pub fn begin_io_read(
-        &mut self,
+        &self,
         store: &Arc<Store>,
         ino: u64,
         off: u64,
@@ -459,7 +482,7 @@ impl VfsInner {
         let mut total: u64 = 0;
         let size: u64;
         {
-            let n = match self.nodes.get_mut(&ino) {
+            let n = match self.nodes.get(&ino) {
                 Some(n) => n,
                 None => return (plan, 0, Vec::new(), 0),
             };
@@ -487,7 +510,7 @@ impl VfsInner {
                     left -= take as u64;
                     dst += take;
                 }
-                n.atime = now_time();
+                n.atime.store(pack_time(now_time()), Ordering::Relaxed);
             }
         }
         let attr = {
@@ -496,8 +519,8 @@ impl VfsInner {
             v
         };
         if off < size {
-            self.counters.reads += 1;
-            self.counters.read_bytes += total;
+            self.counters.reads.fetch_add(1, Ordering::Relaxed);
+            self.counters.read_bytes.fetch_add(total, Ordering::Relaxed);
         }
         (plan, total, attr, size)
     }
@@ -580,8 +603,8 @@ impl VfsInner {
             }
             return Err(e);
         }
-        self.counters.writes += 1;
-        self.counters.write_bytes += len as u64;
+        self.counters.writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.write_bytes.fetch_add(len as u64, Ordering::Relaxed);
         let mut wcc = Vec::with_capacity(92);
         self.wcc(store, Some(ino), None, &mut wcc);
         Ok((plan, wcc))

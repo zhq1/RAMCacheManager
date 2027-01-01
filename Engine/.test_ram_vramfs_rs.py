@@ -1087,6 +1087,129 @@ class ConcurrencyAndFailureTests(BaseCase):
             c.close()
 
 
+    def test_c04_mixed_metadata_reads_and_writes_concurrent(self):
+        """c04：只读元数据/数据（GETATTR/LOOKUP/READDIRPLUS/READ）多连接并发与 CREATE/WRITE/REMOVE 混合并发正确。"""
+        d = self.mkdir(b"c04dir")
+        f = self.create(b"c04f", parent=d)
+        payload = bytes([0x5A]) * 8192
+        st, n = self.write(f, 0, payload)
+        self.assertEqual(st, 0)
+        self.assertEqual(n, len(payload))
+        errors = []
+        counts = {"reads": 0, "writes": 0}
+        lock = threading.Lock()
+
+        def reader(wid):
+            try:
+                c = Rpc(self.srv.ports["nfs"])
+                try:
+                    for _it in range(25):
+                        st, _attr = self.getattr(self.root, client=c)
+                        if st != 0:
+                            raise AssertionError("getattr root st=%d" % st)
+                        st, fh = self.lookup(self.root, b"c04dir", client=c)
+                        if st != 0 or fh is None:
+                            raise AssertionError("lookup dir st=%d" % st)
+                        st, fh2 = self.lookup(fh, b"c04f", client=c)
+                        if st != 0 or fh2 is None:
+                            raise AssertionError("lookup file st=%d" % st)
+                        b = self.nfs_call(17, V.pop_(fh) + V.p64(0) + b"\x00" * 8
+                                          + V.p32(8192) + V.p32(8192), client=c)
+                        if struct.unpack_from(">I", b, 0)[0] != 0:
+                            raise AssertionError("readdirplus st=%d" % struct.unpack_from(">I", b, 0)[0])
+                        st, data, _eof = self.read(fh2, 0, len(payload), client=c)
+                        if st != 0 or data != payload:
+                            raise AssertionError("read st=%d len=%d" % (st, len(data)))
+                    with lock:
+                        counts["reads"] += 1
+                finally:
+                    c.close()
+            except Exception as e:
+                errors.append(("reader", wid, repr(e)))
+
+        def writer(wid):
+            try:
+                c = Rpc(self.srv.ports["nfs"])
+                try:
+                    for it in range(10):
+                        name = ("c04w_%d_%d" % (wid, it)).encode()
+                        fh = self.create(name, parent=d, client=c)
+                        body = bytes([0x30 + wid]) * 4096
+                        st, n = self.write(fh, 0, body, client=c)
+                        if st != 0 or n != len(body):
+                            raise AssertionError("write st=%d n=%d" % (st, n))
+                        st, data, _eof = self.read(fh, 0, len(body), client=c)
+                        if st != 0 or data != body:
+                            raise AssertionError("readback st=%d len=%d" % (st, len(data)))
+                        if self.remove(d, name, client=c) != 0:
+                            raise AssertionError("remove failed")
+                    with lock:
+                        counts["writes"] += 1
+                finally:
+                    c.close()
+            except Exception as e:
+                errors.append(("writer", wid, repr(e)))
+
+        threads = [threading.Thread(target=reader, args=(i,)) for i in range(6)]
+        threads += [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(counts, {"reads": 6, "writes": 4})
+        b = self.nfs_call(17, V.pop_(d) + V.p64(0) + b"\x00" * 8 + V.p32(8192) + V.p32(8192))
+        self.assertEqual(struct.unpack_from(">I", b, 0)[0], 0)
+        self.assertIn(b"c04f", b)
+        self.assertNotIn(b"c04w_", b)
+        st, data, _ = self.read(f, 0, len(payload))
+        self.assertEqual((st, data), (0, payload))
+        self.assertEqual(self.remove(d, b"c04f"), 0)
+        self.assertEqual(self.remove(self.root, b"c04dir", proc=13), 0)
+
+    def test_c05_vfs_rwlock_read_concurrency_contract(self):
+        """c05：Vfs 全局 Mutex → RwLock；只读元数据走共享读锁，修改类走独占写锁，读过程无 get_mut。"""
+        here = os.path.dirname(os.path.abspath(__file__))
+        rs = os.path.join(here, "vramfs_rs", "src")
+        vfs = open(os.path.join(rs, "vfs.rs"), encoding="utf-8").read()
+        nfs = open(os.path.join(rs, "nfs.rs"), encoding="utf-8").read()
+        main = open(os.path.join(rs, "main.rs"), encoding="utf-8").read()
+        for needle in ("pub inner: RwLock<VfsInner>",
+                       "pub fn read(&self) -> RwLockReadGuard<'_, VfsInner>",
+                       "pub fn write(&self) -> RwLockWriteGuard<'_, VfsInner>",
+                       "pub atime: AtomicU64",
+                       "pub sorted_names: Mutex<Option<Vec<Vec<u8>>>>",
+                       "pub fn invalidate_sorted(&self)",
+                       "pub reads: AtomicU64",
+                       "pub fn begin_io_read(\n        &self,",
+                       "self.counters.reads.fetch_add(1, Ordering::Relaxed)",
+                       "self.counters.write_bytes.fetch_add(len as u64, Ordering::Relaxed)"):
+            self.assertIn(needle, vfs, needle)
+        self.assertNotIn("Mutex<VfsInner>", vfs)
+        self.assertNotIn("MutexGuard", vfs)
+        for needle in ("fn nfs_read_only(",
+                       "fn nfs_write(",
+                       "1 | 3 | 4 | 5 | 16 | 17 | 18 | 19 | 20 => {",
+                       "let v = self.vfs.read();",
+                       "let mut v = self.vfs.write();",
+                       "self.nfs_read_only(proc, store, &mut r, &v, out)",
+                       "self.nfs_write(proc, store, &mut r, cred, &mut v, out)",
+                       "fn readdir(\n    v: &VfsInner,",
+                       "readdir(v, store, d, cookie, count, plus, out);",
+                       "let sorted_guard = match v.nodes.get(&d_ino)"):
+            self.assertIn(needle, nfs, needle)
+        self.assertNotIn("self.vfs.lock()", nfs)
+        self.assertNotIn("vfs.lock()", main)
+        self.assertIn("let v = vfs.read();", main)
+        ro = nfs.split("fn nfs_read_only(")[1].split("fn nfs_write(")[0]
+        self.assertNotIn("get_mut(", ro)
+        self.assertNotIn("self.vfs.write()", ro)
+        self.assertNotIn("begin_io_write", ro)
+        rw = nfs.split("fn nfs_write(")[1].split("fn read_data(")[0]
+        for needle in ("v.create(", "v.apply_sattr(", "v.unlink(", "v.link(", "v.truncate("):
+            self.assertIn(needle, rw, needle)
+
+
 class FsInfoConfigTests(unittest.TestCase):
     """FSINFO 最大传输尺寸可通过环境变量配置并夹取范围。"""
 

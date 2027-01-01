@@ -247,7 +247,29 @@ impl Handler {
         }
         let store = &self.vfs.store;
         let mut r = Reader::new(args);
-        let mut v = self.vfs.lock();
+        match proc {
+            1 | 3 | 4 | 5 | 16 | 17 | 18 | 19 | 20 => {
+                // 只读元数据：共享读锁，多连接可并发（读锁内不修改节点/目录结构）
+                let v = self.vfs.read();
+                self.nfs_read_only(proc, store, &mut r, &v, out)
+            }
+            _ => {
+                // 修改类 RPC 与 COMMIT：独占写锁，保证元数据一致性
+                let mut v = self.vfs.write();
+                self.nfs_write(proc, store, &mut r, cred, &mut v, out)
+            }
+        }
+    }
+
+    /// 只读 NFSv3 过程（共享读锁）：GETATTR/LOOKUP/ACCESS/READLINK/READDIR/READDIRPLUS/FSSTAT/FSINFO/PATHCONF。
+    fn nfs_read_only(
+        &self,
+        proc: u32,
+        store: &Arc<Store>,
+        mut r: &mut Reader,
+        v: &VfsInner,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
         match proc {
             1 => {
                 // GETATTR
@@ -259,27 +281,6 @@ impl Handler {
                 } else {
                     put_u32(out, NFSERR_NOENT);
                 }
-            }
-            2 => {
-                // SETATTR
-                let fh = r.opaque()?;
-                let ino = match fh_ino(fh) {
-                    Some(i) if v.nodes.contains_key(&i) => i,
-                    _ => {
-                        put_u32(out, NFSERR_NOENT);
-                        v.wcc(store, None, None, out);
-                        return Ok(());
-                    }
-                };
-                let attrs = sattr3_parse(&mut r)?;
-                let guard = r.u32()?;
-                if guard != 0 {
-                    let _ = r.u32()?;
-                    let _ = r.u32()?;
-                }
-                let st = v.apply_sattr(store, ino, &attrs);
-                put_u32(out, st);
-                v.wcc(store, Some(ino), None, out);
             }
             3 => {
                 // LOOKUP
@@ -355,6 +356,141 @@ impl Handler {
                         }
                     }
                 }
+            }
+            16 | 17 => {
+                // READDIR / READDIRPLUS
+                let fh = r.opaque()?;
+                let cookie = r.u64()?;
+                r.skip(8)?; // cookieverf
+                let plus = proc == 17;
+                let dmax = if plus { Some(r.u32()?) } else { None };
+                let _ = dmax;
+                let count = r.u32()?;
+                let ino = fh_ino(fh);
+                let d_ino = ino.filter(|i| v.nodes.get(i).map(|n| n.kind == Kind::Dir).unwrap_or(false));
+                match d_ino {
+                    None => {
+                        put_u32(out, NFSERR_NOTDIR);
+                        v.post_attr(store, ino.filter(|i| v.nodes.contains_key(i)), out);
+                    }
+                    Some(d) => {
+                        readdir(v, store, d, cookie, count, plus, out);
+                    }
+                }
+            }
+            18 => {
+                // FSSTAT
+                let fh = r.opaque()?;
+                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
+                match ino {
+                    None => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.post_attr(store, None, out);
+                    }
+                    Some(i) => {
+                        let used = store.used_bytes() as u64;
+                        let total = (store.max_bytes() as u64).max(used);
+                        let files = v.nodes.len() as u64;
+                        put_u32(out, NFS_OK);
+                        v.post_attr(store, Some(i), out);
+                        put_u64(out, total);
+                        put_u64(out, total - used);
+                        put_u64(out, total - used);
+                        put_u64(out, 65536);
+                        put_u64(out, 65536u64.saturating_sub(files));
+                        put_u64(out, 65536u64.saturating_sub(files));
+                        put_u32(out, 0);
+                    }
+                }
+            }
+            19 => {
+                // FSINFO
+                let fh = r.opaque()?;
+                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
+                match ino {
+                    None => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.post_attr(store, None, out);
+                    }
+                    Some(i) => {
+                        // 声明 256KiB（可配）最大传输：顺序吞吐接近 DMA 上限，且避免
+                        // 大 rsize 页预取放大 4K 随机读/小文件开销（旧 64KiB 上限 RPC 多 4 倍）。
+                        let max_io = store.max_io_bytes() as u32;
+                        put_u32(out, NFS_OK);
+                        v.post_attr(store, Some(i), out);
+                        put_u32(out, max_io); // rtmax
+                        put_u32(out, max_io); // rtpref
+                        put_u32(out, 4096);   // rtmult
+                        put_u32(out, max_io); // wtmax
+                        put_u32(out, max_io); // wtpref
+                        put_u32(out, 4096);   // wtmult
+                        put_u32(out, 16384);  // dtpref
+                        put_u64(out, store.max_bytes() as u64);
+                        put_u32(out, 0);
+                        put_u32(out, 1000000);
+                        put_u32(out, 0x1A);
+                    }
+                }
+            }
+            20 => {
+                // PATHCONF
+                let fh = r.opaque()?;
+                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
+                match ino {
+                    None => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.post_attr(store, None, out);
+                    }
+                    Some(i) => {
+                        put_u32(out, NFS_OK);
+                        v.post_attr(store, Some(i), out);
+                        put_u32(out, 1);
+                        put_u32(out, 255);
+                        put_u32(out, 0);
+                        put_u32(out, 0);
+                        put_u32(out, 0);
+                        put_u32(out, 1);
+                    }
+                }
+            }
+            _ => {
+                put_u32(out, NFSERR_NOTSUPP);
+            }
+        }
+        Ok(())
+    }
+
+    /// 修改类 NFSv3 过程（独占写锁）：SETATTR/CREATE/MKDIR/SYMLINK/MKNOD/LINK/REMOVE/RMDIR/RENAME/COMMIT。
+    fn nfs_write(
+        &self,
+        proc: u32,
+        store: &Arc<Store>,
+        mut r: &mut Reader,
+        cred: Cred,
+        v: &mut VfsInner,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
+        match proc {
+            2 => {
+                // SETATTR
+                let fh = r.opaque()?;
+                let ino = match fh_ino(fh) {
+                    Some(i) if v.nodes.contains_key(&i) => i,
+                    _ => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.wcc(store, None, None, out);
+                        return Ok(());
+                    }
+                };
+                let attrs = sattr3_parse(&mut r)?;
+                let guard = r.u32()?;
+                if guard != 0 {
+                    let _ = r.u32()?;
+                    let _ = r.u32()?;
+                }
+                let st = v.apply_sattr(store, ino, &attrs);
+                put_u32(out, st);
+                v.wcc(store, Some(ino), None, out);
             }
             8 => {
                 // CREATE
@@ -520,52 +656,6 @@ impl Handler {
                 put_u32(out, NFSERR_NOTSUPP);
                 v.wcc(store, ino, None, out);
             }
-            15 => {
-                // LINK：file fh / dir fh / name → 同一 inode 新增目录项（硬链接）
-                let ffh = r.opaque()?;
-                let dfh = r.opaque()?;
-                let name = r.opaque()?;
-                let fraw = fh_ino(ffh);
-                let draw = fh_ino(dfh);
-                let f_ino = fraw.filter(|i| v.nodes.contains_key(i));
-                let d_ino = draw.filter(|i| v.nodes.get(i).map(|n| n.kind == Kind::Dir).unwrap_or(false));
-                let (f_ino, d_ino) = match (f_ino, d_ino) {
-                    (Some(a), Some(b)) => (a, b),
-                    (None, _) => {
-                        put_u32(out, NFSERR_NOENT);
-                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
-                        return Ok(());
-                    }
-                    (_, None) => {
-                        put_u32(out, NFSERR_NOTDIR);
-                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
-                        return Ok(());
-                    }
-                };
-                match v.link(f_ino, d_ino, name) {
-                    Ok(()) => {
-                        put_u32(out, NFS_OK);
-                        v.post_attr(store, Some(f_ino), out);
-                        v.wcc(store, Some(d_ino), None, out);
-                    }
-                    Err("exist") => {
-                        put_u32(out, NFSERR_EXIST);
-                        v.wcc(store, Some(d_ino), None, out);
-                    }
-                    Err("isdir") => {
-                        put_u32(out, NFSERR_ISDIR);
-                        v.wcc(store, Some(d_ino), None, out);
-                    }
-                    Err("notdir") => {
-                        put_u32(out, NFSERR_NOTDIR);
-                        v.wcc(store, Some(d_ino), None, out);
-                    }
-                    Err(_) => {
-                        put_u32(out, NFSERR_INVAL);
-                        v.wcc(store, Some(d_ino), None, out);
-                    }
-                }
-            }
             12 | 13 => {
                 // REMOVE / RMDIR
                 let fh = r.opaque()?;
@@ -659,7 +749,7 @@ impl Handler {
                     if moved_is_dir {
                         fd.nlink = fd.nlink.saturating_sub(1);
                     }
-                    fd.sorted_names = None;
+                    fd.invalidate_sorted();
                     fd.touch();
                 }
                 if let Some(td) = v.nodes.get_mut(&td_ino) {
@@ -667,7 +757,7 @@ impl Handler {
                     if moved_is_dir {
                         td.nlink = td.nlink.saturating_add(1);
                     }
-                    td.sorted_names = None;
+                    td.invalidate_sorted();
                     td.touch();
                 }
                 if let Some(n) = v.nodes.get_mut(&n_ino) {
@@ -677,99 +767,49 @@ impl Handler {
                 v.wcc(store, Some(fd_ino), None, out);
                 v.wcc(store, Some(td_ino), None, out);
             }
-            16 | 17 => {
-                // READDIR / READDIRPLUS
-                let fh = r.opaque()?;
-                let cookie = r.u64()?;
-                r.skip(8)?; // cookieverf
-                let plus = proc == 17;
-                let dmax = if plus { Some(r.u32()?) } else { None };
-                let _ = dmax;
-                let count = r.u32()?;
-                let ino = fh_ino(fh);
-                let d_ino = ino.filter(|i| v.nodes.get(i).map(|n| n.kind == Kind::Dir).unwrap_or(false));
-                match d_ino {
-                    None => {
+            15 => {
+                // LINK：file fh / dir fh / name → 同一 inode 新增目录项（硬链接）
+                let ffh = r.opaque()?;
+                let dfh = r.opaque()?;
+                let name = r.opaque()?;
+                let fraw = fh_ino(ffh);
+                let draw = fh_ino(dfh);
+                let f_ino = fraw.filter(|i| v.nodes.contains_key(i));
+                let d_ino = draw.filter(|i| v.nodes.get(i).map(|n| n.kind == Kind::Dir).unwrap_or(false));
+                let (f_ino, d_ino) = match (f_ino, d_ino) {
+                    (Some(a), Some(b)) => (a, b),
+                    (None, _) => {
+                        put_u32(out, NFSERR_NOENT);
+                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
+                        return Ok(());
+                    }
+                    (_, None) => {
                         put_u32(out, NFSERR_NOTDIR);
-                        v.post_attr(store, ino.filter(|i| v.nodes.contains_key(i)), out);
+                        v.wcc(store, draw.filter(|i| v.nodes.contains_key(i)), None, out);
+                        return Ok(());
                     }
-                    Some(d) => {
-                        readdir(&mut v, store, d, cookie, count, plus, out);
-                    }
-                }
-            }
-            18 => {
-                // FSSTAT
-                let fh = r.opaque()?;
-                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
-                match ino {
-                    None => {
-                        put_u32(out, NFSERR_NOENT);
-                        v.post_attr(store, None, out);
-                    }
-                    Some(i) => {
-                        let used = store.used_bytes() as u64;
-                        let total = (store.max_bytes() as u64).max(used);
-                        let files = v.nodes.len() as u64;
+                };
+                match v.link(f_ino, d_ino, name) {
+                    Ok(()) => {
                         put_u32(out, NFS_OK);
-                        v.post_attr(store, Some(i), out);
-                        put_u64(out, total);
-                        put_u64(out, total - used);
-                        put_u64(out, total - used);
-                        put_u64(out, 65536);
-                        put_u64(out, 65536u64.saturating_sub(files));
-                        put_u64(out, 65536u64.saturating_sub(files));
-                        put_u32(out, 0);
+                        v.post_attr(store, Some(f_ino), out);
+                        v.wcc(store, Some(d_ino), None, out);
                     }
-                }
-            }
-            19 => {
-                // FSINFO
-                let fh = r.opaque()?;
-                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
-                match ino {
-                    None => {
-                        put_u32(out, NFSERR_NOENT);
-                        v.post_attr(store, None, out);
+                    Err("exist") => {
+                        put_u32(out, NFSERR_EXIST);
+                        v.wcc(store, Some(d_ino), None, out);
                     }
-                    Some(i) => {
-                        // 声明 256KiB（可配）最大传输：顺序吞吐接近 DMA 上限，且避免
-                        // 大 rsize 页预取放大 4K 随机读/小文件开销（旧 64KiB 上限 RPC 多 4 倍）。
-                        let max_io = store.max_io_bytes() as u32;
-                        put_u32(out, NFS_OK);
-                        v.post_attr(store, Some(i), out);
-                        put_u32(out, max_io); // rtmax
-                        put_u32(out, max_io); // rtpref
-                        put_u32(out, 4096);   // rtmult
-                        put_u32(out, max_io); // wtmax
-                        put_u32(out, max_io); // wtpref
-                        put_u32(out, 4096);   // wtmult
-                        put_u32(out, 16384);  // dtpref
-                        put_u64(out, store.max_bytes() as u64);
-                        put_u32(out, 0);
-                        put_u32(out, 1000000);
-                        put_u32(out, 0x1A);
+                    Err("isdir") => {
+                        put_u32(out, NFSERR_ISDIR);
+                        v.wcc(store, Some(d_ino), None, out);
                     }
-                }
-            }
-            20 => {
-                // PATHCONF
-                let fh = r.opaque()?;
-                let ino = fh_ino(fh).filter(|i| v.nodes.contains_key(i));
-                match ino {
-                    None => {
-                        put_u32(out, NFSERR_NOENT);
-                        v.post_attr(store, None, out);
+                    Err("notdir") => {
+                        put_u32(out, NFSERR_NOTDIR);
+                        v.wcc(store, Some(d_ino), None, out);
                     }
-                    Some(i) => {
-                        put_u32(out, NFS_OK);
-                        v.post_attr(store, Some(i), out);
-                        put_u32(out, 1);
-                        put_u32(out, 255);
-                        put_u32(out, 0);
-                        put_u32(out, 0);
-                        put_u32(out, 0);
-                        put_u32(out, 1);
+                    Err(_) => {
+                        put_u32(out, NFSERR_INVAL);
+                        v.wcc(store, Some(d_ino), None, out);
                     }
                 }
             }
@@ -818,7 +858,7 @@ impl Handler {
         let count = r.u32().map_err(|_| ())? as u64;
         let ino_opt = fh_ino(fh);
         let (plan, total, attr, size) = {
-            let mut v = self.vfs.lock();
+            let v = self.vfs.read();
             let ino = match ino_opt.filter(|i| v.nodes.contains_key(i)) {
                 Some(i) => i,
                 None => {
@@ -882,7 +922,7 @@ impl Handler {
             let _off = r.u64()?;
             let _cnt = r.u32()?;
             let ino = fh_ino(fh);
-            let mut v = self.vfs.lock();
+            let v = self.vfs.read();
             match ino.filter(|i| v.nodes.contains_key(i)) {
                 Some(i) => Ok((i, true)),
                 None => Ok((0, false)),
@@ -897,14 +937,14 @@ impl Handler {
             }
         };
         if !exists {
-            let v = self.vfs.lock();
+            let v = self.vfs.read();
             put_u32(out, NFSERR_NOENT);
             v.wcc(store, None, None, out);
             return;
         }
         // 等待写回 DMA 完成后回复 COMMIT（原子性/顺序保证；不持有 vfs 锁，避免阻塞元数据操作）
         store.commit_flush();
-        let v = self.vfs.lock();
+        let v = self.vfs.read();
         put_u32(out, NFS_OK);
         v.wcc(store, Some(ino), None, out);
         out.extend_from_slice(&[0u8; 8]);
@@ -922,7 +962,7 @@ impl Handler {
                 };
                 put_u32(out, code);
                 let store = &self.vfs.store;
-                let v = self.vfs.lock();
+                let v = self.vfs.read();
                 v.wcc(store, None, None, out);
             }
         }
@@ -939,7 +979,7 @@ impl Handler {
         let data = &opaque[..count.min(opaque.len())];
         let ino_raw = fh_ino(fh);
         let (plan, wcc) = {
-            let mut v = self.vfs.lock();
+            let mut v = self.vfs.write();
             let ino = match ino_raw.filter(|i| v.nodes.contains_key(i)) {
                 Some(i) => i,
                 None => {
@@ -973,7 +1013,7 @@ impl Handler {
 }
 
 fn readdir(
-    v: &mut VfsInner,
+    v: &VfsInner,
     store: &Store,
     d_ino: u64,
     cookie: u64,
@@ -982,18 +1022,23 @@ fn readdir(
     out: &mut Vec<u8>,
 ) {
     // 按名排序目录项缓存：目录项多时（编译 target/依赖目录上千项）避免每次
-    // READDIR 都克隆全部名字 + 排序，目录项变更时在各修改点置 None 失效。
-    if let Some(d) = v.nodes.get_mut(&d_ino) {
-        if d.sorted_names.is_none() {
-            let mut ns: Vec<Vec<u8>> = d.children.keys().cloned().collect();
-            ns.sort();
-            d.sorted_names = Some(ns);
+    // READDIR 都克隆全部名字 + 排序，目录项变更时在各修改点 invalidate_sorted 失效。
+    // 读锁下用 Node 内部 Mutex 按需构建，多个 READDIR/READDIRPLUS 可并发。
+    let sorted_guard = match v.nodes.get(&d_ino) {
+        Some(d) => {
+            let mut g = d.sorted_names.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                let mut ns: Vec<Vec<u8>> = d.children.keys().cloned().collect();
+                ns.sort();
+                *g = Some(ns);
+            }
+            Some(g)
         }
-    }
-    let entries_len = v
-        .nodes
-        .get(&d_ino)
-        .and_then(|d| d.sorted_names.as_ref())
+        None => None,
+    };
+    let entries_len = sorted_guard
+        .as_ref()
+        .and_then(|g| g.as_ref())
         .map(|n| n.len())
         .unwrap_or(0);
     let start = cookie as usize;
@@ -1006,7 +1051,7 @@ fn readdir(
     let mut used: i64 = 0;
     let mut chosen: Vec<(usize, &Vec<u8>, u64)> = Vec::new();
     if let Some(dnode) = v.nodes.get(&d_ino) {
-        if let Some(names) = dnode.sorted_names.as_ref() {
+        if let Some(names) = sorted_guard.as_ref().and_then(|g| g.as_ref()) {
             for idx in start..names.len() {
                 let name = &names[idx];
                 let ino = match dnode.children.get(name.as_slice()).copied() {

@@ -5615,8 +5615,8 @@ class TestVramAcceleration(RamUiTestBase):
                        "var diskSummary: String {\n        \"真实硬盘读写：读 \\(Self.byteText(realDiskReadBytes))（\\(realDiskReadOps) 次） · 写 \\(Self.byteText(realDiskWriteBytes))（\\(realDiskWriteOps) 次） · 热数据不落盘、不回写 SSD\"",
                        "var ramDiskSummary: String {\n        \"与内存盘交互：无（独立缓存；不占用内存盘容量，不承载内存盘文件，不作为内存盘回写/后端）\"",
                        "var mirrorSummary: String {",
-                       "mirrorWrites += 1", "mirrorBytes += data.count",
-                       "lastMirrorKey = key", "lastMirrorBytes = data.count",
+                       "mirrorWrites += p.successCount", "mirrorBytes += p.successBytes",
+                       "lastMirrorKey = p.lastKey", "lastMirrorBytes = p.lastBytes",
                        "mirrorWrites = 0\n        mirrorBytes = 0"):
             self.assertIn(needle, vp, needle)
         # 真实硬盘与内存盘交互：模块内不读写任何真实盘/内存盘路径，镜像仅序列化内存对象
@@ -7379,6 +7379,40 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         src = read(os.path.join(SOURCES, "App", "VramVolume.swift"))
         self.assertIn('outText.contains("Brokered program policy check")', src)
         self.assertIn("sudo launchctl kickstart -k system/local.wb.ram-vramfs", src)
+
+    def test_u195_mirror_json_never_writes_published_off_main_thread(self):
+        """U195：mirrorJSON 可在后台 helper 队列调用，绝不可直接写 @Published；
+        必须聚合后经主线程 flushMirrorOnMain 发布（2027-01-01 19:41 SIGSEGV 回归）。"""
+        vp = read(os.path.join(SOURCES, "App", "VramAccelerator.swift"))
+        start = vp.index("func mirrorJSON(key: String, object: Any) -> Bool {")
+        end = vp.index("/// 镜像结果聚合入队", start)
+        body = vp[start:end]
+        for forbidden in ("mirrorWrites +=", "mirrorBytes +=", "lastMirrorKey =",
+                          "lastMirrorBytes =", "totalMirrorWrites +=", "totalMirrorBytes +=",
+                          "lastMessage =", "totalsDirty =", "scheduleTotalsPersist()"):
+            self.assertNotIn(forbidden, body, forbidden)
+        for needle in ("enqueueMirrorPublish(ok: false, key: key, bytes: 0, serializeFailed: true)",
+                       "enqueueMirrorPublish(ok: ok, key: key, bytes: data.count, serializeFailed: false)",
+                       "refreshStats()"):
+            self.assertIn(needle, body, needle)
+        # 聚合与主线程发布
+        agg = vp.split("private func enqueueMirrorPublish(")[1].split("/// 主线程发布镜像聚合结果")[0]
+        for needle in ("p.successCount += 1", "p.successBytes += bytes",
+                       "pendingMirror = p", "DispatchQueue.main.async { [weak self] in self?.flushMirrorOnMain() }",
+                       "if onMain {"):
+            self.assertIn(needle, agg, needle)
+        flush = vp.split("private func flushMirrorOnMain() {")[1].split("/// 从显存热缓存读回")[0]
+        for needle in ("mirrorWrites += p.successCount", "mirrorBytes += p.successBytes",
+                       "lastMirrorKey = p.lastKey", "lastMirrorBytes = p.lastBytes",
+                       "totalMirrorWrites += p.successCount", "totalMirrorBytes += p.successBytes",
+                       "totalsDirty = true", "scheduleTotalsPersist()",
+                       "lastMessage = \"显存镜像失败：无法序列化 \\(p.failureKey)\"",
+                       "guard let p = p, enabled else { return }"):
+            self.assertIn(needle, flush, needle)
+        # 声明聚合结构与去重调度标志
+        for needle in ("private struct MirrorPublish {", "var pendingMirror: MirrorPublish?",
+                       "private var mirrorFlushScheduled = false"):
+            self.assertIn(needle, vp, needle)
 
 
 if __name__ == "__main__":
