@@ -53,6 +53,9 @@ KERNEL_RUNTIME = os.environ.get(
 KERNEL_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_INTERVAL", "2"))
 KERNEL_RUNTIME_MAX_AGE = float(os.environ.get("WB_RAM_IO_KERNEL_MAX_AGE", "8"))
 KERNEL_PERSIST_INTERVAL = float(os.environ.get("WB_RAM_IO_KERNEL_PERSIST_INTERVAL", "15"))
+# ioreg 疑似截断（设备表为空或骤减）连续多少轮后判定为真实卷清理并接受新基线；
+# 单轮/前 N-1 轮沿用旧基线避免"消失设备重现"全额重计。轮数内差分为 0 只少计不重计。
+TRUNCATED_ROUNDS = max(1, int(float(os.environ.get("WB_RAM_IO_TRUNCATED_ROUNDS", "3"))))
 _LAST_KERNEL_PERSIST = 0.0
 PHYS_KERNEL_RUNTIME = os.path.join(os.path.dirname(KERNEL_RUNTIME), "ram_io_phys_kernel.json")
 
@@ -352,12 +355,25 @@ def kernel_sample(now=None, raw=None, force_persist=False):
         day = time.strftime("%F", time.localtime(now))
         state = _state()
         ks = state.get("kernel") if isinstance(state.get("kernel"), dict) else None
-        # ioreg 偶发失败/空输出：本轮解析出空设备表。若照常写回空表，下一轮会把
-        # 全部内存盘设备当作"新设备"按累计值全额重计一次（单次虚高 ~9GiB，2027-01-01
-        # 生产实测 02:46:31 跳变 +9253MiB 即此根因）。防御：沿用上一轮设备基线，
-        # 本轮差分自然为 0；ioreg 恢复后从基线继续差分，不丢不重。
-        if not devices and isinstance((ks or {}).get("devices"), dict) and (ks or {}).get("devices"):
-            devices = dict(ks.get("devices"))
+        # ioreg 偶发失败/空输出或输出被截断：本轮解析出的设备表为空或数量骤减。
+        # 若照常写回，下一轮会把消失的设备当作"新设备"按累计值全额重计一次
+        # （空表全额重计 ~9GiB，2027-01-01 生产实测 02:46:31 跳变 +9253MiB 即此根因）。
+        # 防御：疑似截断轮次沿用上一轮设备基线，本轮差分自然为 0；连续
+        # TRUNCATED_ROUNDS 轮仍未恢复则判定为真实卷清理，接受新基线自愈
+        # （真实清理掉的设备不会重现，接受后差分正常、不重复计）。
+        # 计数持久化在 ks（跨守护/helper 进程共享），跨日归零时随新 ks 重置。
+        prev_baseline = (ks or {}).get("devices") if isinstance((ks or {}).get("devices"), dict) else {}
+        _trunc = int((ks or {}).get("truncated_rounds", 0) or 0)
+        if not devices and prev_baseline:
+            _trunc += 1
+            if _trunc < TRUNCATED_ROUNDS:
+                devices = dict(prev_baseline)
+        elif prev_baseline and len(devices) * 2 <= len(prev_baseline):
+            _trunc += 1
+            if _trunc < TRUNCATED_ROUNDS:
+                devices = dict(prev_baseline)
+        else:
+            _trunc = 0
         # 重启/并发恢复：内存盘 runtime（最新 2s 摘要）比节流落盘的 STATE 更新时，先接续 runtime，
         # 避免守护重启后把上次落盘以来的增量重复计入
         try:
@@ -432,6 +448,7 @@ def kernel_sample(now=None, raw=None, force_persist=False):
             ks["rate_w"] = float(rate_w)
         ks["today_mib_r"] = round(int(ks.get("today_r", 0) or 0) / 1048576.0, 2)
         ks["today_mib_w"] = round(int(ks.get("today_w", 0) or 0) / 1048576.0, 2)
+        ks["truncated_rounds"] = _trunc
         ks["updated"] = time.strftime("%F %T", time.localtime(now))
         ks["source"] = "ioreg-kernel"
         state["kernel"] = ks

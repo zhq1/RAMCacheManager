@@ -275,6 +275,84 @@ class DailyStatsTests(unittest.TestCase):
                 os.environ["WB_RAM_DAILY_WAL"] = old_fb
             shutil.rmtree(base, ignore_errors=True)
 
+    def test_s15_truncated_ioreg_output_defense(self):
+        """S15：ioreg 截断输出（设备表骤减）单轮沿用基线不重计，连续 TRUNCATED_ROUNDS 轮后自愈接受新基线。"""
+        base = tempfile.mkdtemp(prefix="wb-wal-s15-")
+        old_fb = os.environ.get("WB_RAM_DAILY_WAL")
+        try:
+            logs = os.path.join(base, "logs")
+            rt_dir = os.path.join(base, "runtime")
+            os.makedirs(logs)
+            os.makedirs(rt_dir)
+            spec = importlib.util.spec_from_file_location("wb_io_s15", os.path.join(HERE, ".ram_io.py"))
+            io = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(io)
+            io.STATE = os.path.join(logs, "ram_io_stats.json")
+            io.KERNEL_RUNTIME = os.path.join(rt_dir, "ram_io_kernel.json")
+            os.environ["WB_RAM_IO_RUNTIME_FALLBACK_DIR"] = rt_dir
+            os.environ["WB_RAM_DAILY_WAL"] = os.path.join(logs, "daily_stats.jsonl")
+
+            now0 = time.time()
+            day = time.strftime("%F", time.localtime(now0))
+            # 首轮：2 台内存盘设备各 100MiB 累计 → 无基线时今日从 0 起步（不计 boot 级累计），仅建立基线
+            # 构造与真实 ioreg 一致的可解析块（仅 IOMedia 计数，无干扰段）
+            raw_full = (
+                '+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1>\n'
+                '    +-o Apple 读/写 Media  <class IOMedia, id 0xA>\n'
+                '      {\n        "Bytes (Read)"=0,\n        "Bytes (Write)"=104857600\n      }\n'
+                '+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x2>\n'
+                '    +-o Apple 读/写 Media  <class IOMedia, id 0xB>\n'
+                '      {\n        "Bytes (Read)"=0,\n        "Bytes (Write)"=104857600\n      }\n')
+            io.kernel_sample(force_persist=True, now=now0, raw=raw_full)
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertEqual(len(st["kernel"]["devices"]), 2)
+            self.assertEqual(st["kernel"]["today_w"], 0)
+            # 第二轮：两设备各 +1MiB → 正常差分 +2MiB
+            raw_rec = raw_full.replace("104857600", "105906176")
+            io.kernel_sample(force_persist=True, now=now0 + 4, raw=raw_rec)
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertAlmostEqual(st["kernel"]["today_w"] / 1048576, 2.0, delta=0.1)
+
+            # 单次截断：只有 0xA 且计数 +8MiB（0xB 消失）→ 沿用基线，差分为 0
+            raw_trunc = raw_full.split('+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x2>')[0] \
+                .replace("104857600", "113246208")
+            io.kernel_sample(force_persist=True, now=now0 + 8, raw=raw_trunc)
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertEqual(st["kernel"]["truncated_rounds"], 1)
+            self.assertEqual(len(st["kernel"]["devices"]), 2, "截断轮应沿用 2 设备基线")
+            self.assertAlmostEqual(st["kernel"]["today_w"] / 1048576, 2.0, delta=0.1,
+                                   msg="截断轮差分应为 0")
+
+            # 恢复完整输出（两设备各 +1MiB）→ 正常差分，不全额重计 0xB
+            raw_rec2 = raw_full.replace("104857600", "106954752")
+            io.kernel_sample(force_persist=True, now=now0 + 12, raw=raw_rec2)
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertAlmostEqual(st["kernel"]["today_w"] / 1048576, 4.0, delta=0.1,
+                                   msg="恢复后只加真实增量 ~2MiB，不得重计 0xB 累计值")
+
+            # 连续 TRUNCATED_ROUNDS 轮截断 → 判定真实清理，接受新基线自愈
+            io.kernel_sample(force_persist=True, now=now0 + 16, raw=raw_trunc.replace("113246208", "114034688"))
+            io.kernel_sample(force_persist=True, now=now0 + 20, raw=raw_trunc.replace("113246208", "114823168"))
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertEqual(st["kernel"]["truncated_rounds"], io.TRUNCATED_ROUNDS - 1)
+            self.assertEqual(len(st["kernel"]["devices"]), 2, "未达轮数上限前仍沿用基线")
+            io.kernel_sample(force_persist=True, now=now0 + 24, raw=raw_trunc.replace("113246208", "115611648"))
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertEqual(st["kernel"]["truncated_rounds"], io.TRUNCATED_ROUNDS)
+            self.assertEqual(len(st["kernel"]["devices"]), 1,
+                             "连续 %d 轮截断后应接受新基线" % io.TRUNCATED_ROUNDS)
+            # 接受后差分正常：0xA 增量 0.75MiB 计入，today 继续
+            prev_w = st["kernel"]["today_w"]
+            io.kernel_sample(force_persist=True, now=now0 + 28, raw=raw_trunc.replace("113246208", "116400128"))
+            st = json.load(open(io.STATE, encoding="utf-8"))
+            self.assertGreater(st["kernel"]["today_w"], prev_w)
+        finally:
+            if old_fb is None:
+                os.environ.pop("WB_RAM_DAILY_WAL", None)
+            else:
+                os.environ["WB_RAM_DAILY_WAL"] = old_fb
+            shutil.rmtree(base, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
