@@ -4267,23 +4267,15 @@ final class WidgetPanel: NSPanel {
     }
 }
 
-/// 外部交互判据（纯函数，逐点自检）：点击点不在本软件主窗口/桌面控件/状态栏图标内即视为操作其它软件。
-/// 主窗口从浮动层回落普通层、桌面控件回落桌面层，避免挡住其它软件窗口。
-func shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint,
-                                          mainFrame: NSRect?,
-                                          panelFrame: NSRect?,
-                                          statusRect: NSRect?) -> Bool {
-    if let f = mainFrame, f.contains(clickPoint) { return false }
-    if let f = panelFrame, f.contains(clickPoint) { return false }
-    if let r = statusRect, r.insetBy(dx: -4, dy: -4).contains(clickPoint) { return false }
-    return true
-}
-
-/// 本软件窗口层级决策（纯函数）：仅本软件内容被点击/其它应用未激活时用浮动层，否则普通层。
-/// 其它应用激活、或点击落在本软件之外，一律回落普通层，不再永久置顶。
-func ownWindowLevelRaised(ownWindowHit: Bool, otherAppActivated: Bool) -> Bool {
+/// 主窗口置前策略（纯函数，逐组合自检；与点击坐标无关）：
+/// - 主窗口恒为普通层（`AppDelegate.mainWindowLevel == .normal`），任何点击都不升浮动层；
+/// - 只有事件确为本 App 自身（本地监视器 ownAppEvent）且非其它应用激活时，才把主窗口按正常
+///   窗口顺序置前（orderFront + 系统激活）；全局点击（其它 App/系统）一律不置前、不抬升。
+/// 旧实现按「点击坐标是否落在本窗口矩形内」判断自身点击：其它程序窗口盖在本软件窗口上方时，
+/// 点那个程序的窗口坐标同样落在本窗口矩形内 → 误判为点本软件 → 主窗口升浮动层蹿到最上层。
+func shouldBringMainWindowToFront(ownAppEvent: Bool, otherAppActivated: Bool) -> Bool {
     if otherAppActivated { return false }
-    return ownWindowHit
+    return ownAppEvent
 }
 
 /// 点击外部自动隐藏判据（纯函数，便于逐点自检）：面板内与状态栏图标内不隐藏
@@ -4334,30 +4326,16 @@ func runWidgetPanelSelfTest() -> Int32 {
         print("SELFTEST_FAIL_PANEL outside_hide")
         return 1
     }
-    // 外部交互判据逐点：主窗口内/面板内/状态栏内不置底；其余位置置底
-    let mainFrame = NSRect(x: 800, y: 100, width: 700, height: 800)
-    guard !shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint(x: 900, y: 200),
-                                                mainFrame: mainFrame, panelFrame: pf, statusRect: sr),
-          !shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint(x: 150, y: 150),
-                                                mainFrame: mainFrame, panelFrame: pf, statusRect: sr),
-          !shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint(x: 1212, y: 1062),
-                                                mainFrame: mainFrame, panelFrame: pf, statusRect: sr),
-          shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint(x: 600, y: 600),
-                                               mainFrame: mainFrame, panelFrame: pf, statusRect: sr),
-          shouldLowerOwnWindowsForOutsideClick(clickPoint: NSPoint(x: 1600, y: 600),
-                                               mainFrame: mainFrame, panelFrame: pf, statusRect: sr) else {
-        print("SELFTEST_FAIL_PANEL outside_lower")
-        return 1
-    }
-    // 层级决策逐组合：自身点击才升，其它应用激活一律回落，即便本软件窗口被点过
-    guard ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false),
-          !ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: false),
-          !ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: true),
-          !ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: true) else {
+    // 主窗口层级策略逐项：恒为普通层；仅本 App 自身事件才允许置前（2x2 组合全列）
+    guard AppDelegate.mainWindowLevel == NSWindow.Level.normal,
+          shouldBringMainWindowToFront(ownAppEvent: true, otherAppActivated: false),
+          !shouldBringMainWindowToFront(ownAppEvent: false, otherAppActivated: false),
+          !shouldBringMainWindowToFront(ownAppEvent: true, otherAppActivated: true),
+          !shouldBringMainWindowToFront(ownAppEvent: false, otherAppActivated: true) else {
         print("SELFTEST_FAIL_PANEL level_decision")
         return 1
     }
-    print("SELFTEST_OK_PANEL \(before.rawValue) -> \(raised.rawValue) -> \(lowered.rawValue) delay=\(Int(WidgetPanel.idleLowerDelay)) outside_hide=3 outside_lower=5 level_decision=4")
+    print("SELFTEST_OK_PANEL \(before.rawValue) -> \(raised.rawValue) -> \(lowered.rawValue) delay=\(Int(WidgetPanel.idleLowerDelay)) outside_hide=3 level_decision=4 mainwin_normal=1")
     return 0
 }
 

@@ -982,7 +982,7 @@ struct SettingsView: View {
                     AccentToggle(label: "显示桌面空间", isOn: $showDesktopWidget,
                                  color: NSColor(srgbRed: 0.20, green: 0.82, blue: 1.00, alpha: 1))
                     .accessibilityIdentifier("showDesktopWidget")
-                    .help("常驻桌面空间（设置页/菜单 D 控制、点外不隐藏）与状态栏悬浮（左键图标显示、点外自动隐藏）相互独立。面板可拖动/缩放；仅点击本软件窗口内容才临时置顶，其它软件窗口被激活/拖到前方时立即置底（主窗口回普通层、桌面控件回桌面层），不遮挡其它软件；点击卡片临时置顶，空闲约 8 秒回落桌面层")
+                    .help("常驻桌面空间（设置页/菜单 D 控制、点外不隐藏）与状态栏悬浮（左键图标显示、点外自动隐藏）相互独立。面板可拖动/缩放；主窗口恒为普通层：只有点按本软件主窗口才由系统激活带到前面；点按其它软件绝不把本软件顶到上层（其它软件窗口被激活/拖到前方时本软件保持回落，桌面控件回桌面层），不遮挡其它软件；点按桌面卡片临时置顶，空闲约 8 秒回落桌面层")
                     AccentToggle(label: "GPU 图像加速",
                                  isOn: Binding(get: { appearance.gpuAccel },
                                                set: { on in
@@ -1001,7 +1001,7 @@ struct SettingsView: View {
                                  color: NSColor(srgbRed: 0.72, green: 0.47, blue: 1.00, alpha: 1))
                     .accessibilityIdentifier("showInactiveApps")
                     .help("默认关闭：对应应用未启动且未纳入内存盘的缓存项仅在界面隐藏，配置与手动设置完整保留；应用启动后自动重新展示")
-                    Text("桌面空间面板可拖动、可缩放；仅点击本软件窗口内容才置顶，其它软件被激活/拖到前方立即置底，点按卡片临时置顶，空闲约 8 秒自动回落桌面层。「显示未检测到目录」「显示未运行应用的缓存项」只做显示过滤：隐藏时配置与手动设置完整保留，条件恢复后自动重新展示。")
+                    Text("桌面空间面板可拖动、可缩放；主窗口恒为普通层：只有点按本软件主窗口才由系统激活带到前面，点按其它软件绝不把本软件顶到上层，其它软件窗口被激活/拖到前方时本软件保持回落；点按桌面卡片临时置顶，空闲约 8 秒自动回落桌面层。「显示未检测到目录」「显示未运行应用的缓存项」只做显示过滤：隐藏时配置与手动设置完整保留，条件恢复后自动重新展示。")
                         .font(.caption).foregroundColor(cSub)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("当前状态：桌面面板\(showDesktopWidget ? "显示" : "隐藏") · 未检测到目录\(showMissingDirs ? "显示" : "隐藏") · 未运行应用缓存\(showInactiveApps ? "显示" : "隐藏")")

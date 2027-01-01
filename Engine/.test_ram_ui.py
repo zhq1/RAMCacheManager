@@ -7278,60 +7278,88 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         self.assertIn("phys_today_write_mib", out)
 
 
-    def test_u190_window_level_click_to_raise_other_app_to_lower_decision_matrix(self):
-        """U190：窗口层级决策矩阵 2x2 + 外部点击判据逐点，禁止只测首个。"""
+    def test_u190_window_level_decision_matrix_no_geometry_raise(self):
+        """U190：主窗口置前决策矩阵 2x2 + 点击归属按事件派发目标而非坐标，逐项断言。"""
         core = read(SRC)
         app = read(os.path.join(SOURCES, "App", "AppDelegate.swift"))
-        # 判据函数与决策函数存在，且自检覆盖组合数逐项列全
-        for needle in ("func shouldLowerOwnWindowsForOutsideClick(",
-                       "func ownWindowLevelRaised(",
-                       "ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false)",
-                       "ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: false)",
-                       "ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: true)",
-                       "ownWindowLevelRaised(ownWindowHit: false, otherAppActivated: true)",
+        # 新决策函数与 4 组合逐项列全（真实编译二进制由 u158 的 panel 自检执行校验）
+        for needle in ("func shouldBringMainWindowToFront(ownAppEvent: Bool, otherAppActivated: Bool) -> Bool",
+                       "shouldBringMainWindowToFront(ownAppEvent: true, otherAppActivated: false)",
+                       "shouldBringMainWindowToFront(ownAppEvent: false, otherAppActivated: false)",
+                       "shouldBringMainWindowToFront(ownAppEvent: true, otherAppActivated: true)",
+                       "shouldBringMainWindowToFront(ownAppEvent: false, otherAppActivated: true)",
+                       "AppDelegate.mainWindowLevel == NSWindow.Level.normal",
                        "SELFTEST_FAIL_PANEL level_decision",
-                       "SELFTEST_FAIL_PANEL outside_lower"):
+                       "mainwin_normal=1"):
             self.assertIn(needle, core, needle)
-        # 外部点击判据 5 个逐点：主窗口内/面板内/状态栏内/空白处/屏幕外
-        seg = core[core.index("    // 外部交互判据逐点"):core.index("    // 层级决策逐组合")]
-        self.assertEqual(seg.count("shouldLowerOwnWindowsForOutsideClick("), 5, seg)
-        self.assertEqual(seg.count("NSPoint(x:"), 5, seg)
+        # 旧的按坐标判自身点击 + 升浮动层实现必须彻底移除
+        for gone in ("func shouldLowerOwnWindowsForOutsideClick(", "func ownWindowLevelRaised(",
+                     "func raiseOwnWindowsForInteraction(", "static var raisedWindowLevel",
+                     "SELFTEST_FAIL_PANEL outside_lower", "handleOutsideInteraction(clickPoint:"):
+            self.assertNotIn(gone, core + app, "旧逻辑未移除: " + gone)
+        # 全局监视器只收到其它 App/系统的点击 ⇒ 只走外部处理；本地监视器 ⇒ 按事件所属窗口判定
+        mon = app[app.index("private func installOutsideClickMonitors()"):app.index("/// 其它应用被激活")]
+        self.assertIn("NSEvent.addGlobalMonitorForEvents", mon)
+        self.assertIn("self?.handleExternalClick(clickPoint: NSEvent.mouseLocation)", mon)
+        self.assertIn("self?.handleOwnClick(event)", mon)
+        self.assertNotIn("shouldBringMainWindowToFront", mon)
+        ext = app[app.index("private func handleExternalClick("):app.index("/// 本 App 自身点击")]
+        self.assertIn("lowerOwnWindowsForOtherApp()", ext)
+        self.assertIn("handlePeekAutoHide(clickPoint: pt)", ext)
+        self.assertNotIn("shouldBringMainWindowToFront", ext, "外部点击绝不置前/抬升主窗口")
+        self.assertNotIn("level =", ext)
+        self.assertNotIn("frame", ext, "外部点击判定不得依赖点击坐标")
+        own = app[app.index("private func handleOwnClick("):app.index("private func isPointOnStatusItem(")]
+        self.assertIn("event.window != nil && event.window === window", own)
+        self.assertIn("event.window != nil && event.window === panel", own)
+        self.assertIn("shouldBringMainWindowToFront(ownAppEvent: true, otherAppActivated: false)", own)
+        self.assertIn("window?.orderFront(nil)", own)
+        self.assertNotIn("level =", own, "自身点击只做正常顺序置前，不改变层级")
+        # 层级常量恒为普通层：本文件绝不出现 fallback/floating 赋值给主窗口
+        for bad in ("w.level = .floating", "window?.level =", "NSWindow.Level(rawValue: NSWindow.Level.floating"):
+            self.assertNotIn(bad, app, bad)
 
-    def test_u191_main_window_no_longer_permanently_floating(self):
-        """U191：主窗口默认普通层；其它应用激活/外部点击置底；本软件内容点击置顶。"""
+    def test_u191_main_window_always_normal_only_own_click_brings_front(self):
+        """U191：主窗口恒普通层；只有点本软件窗口由系统激活置前；其它软件点击/激活只置底。"""
         app = read(os.path.join(SOURCES, "App", "AppDelegate.swift"))
-        # 旧永久置顶实现必须移除
-        self.assertNotIn("NSWindow.Level.floating.rawValue + 1)\n", app.split("setupMainWindow()")[0][-200:])
+        self.assertIn("static let mainWindowLevel: NSWindow.Level = .normal", app)
+        self.assertNotIn("raisedWindowLevel", app)
         setup = app[app.index("    private func setupMainWindow()"):app.index("    func windowWillClose")]
-        self.assertIn("w.level = .normal", setup)
-        self.assertNotIn("w.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)", setup)
-        # 三级联：workspace 激活监听 / 置底 helper / 置顶 helper / 清理 observer
+        self.assertIn("w.level = Self.mainWindowLevel", setup)
+        self.assertNotIn("w.level = .floating", setup)
+        # 三级联：workspace 激活监听 / 外部点击置底 / 自身点击置前（不升层）/ 清理 observer
         for needle in ("private var otherAppActivateObserver: Any?",
                        "installOtherAppActivateObserver()",
                        "NSWorkspace.didActivateApplicationNotification",
                        "NSWorkspace.applicationUserInfoKey",
                        "app.processIdentifier != ProcessInfo.processInfo.processIdentifier",
                        "private func lowerOwnWindowsForOtherApp()",
-                       "if let w = window, w.level != .normal { w.level = .normal }",
+                       "if let w = window, w.level != Self.mainWindowLevel { w.level = Self.mainWindowLevel }",
                        "panel?.lowerToDesktopLayer()",
-                       "private func raiseOwnWindowsForInteraction()",
-                       "guard ownWindowLevelRaised(ownWindowHit: true, otherAppActivated: false) else { return }",
-                       "if let w = window, w.level != Self.raisedWindowLevel { w.level = Self.raisedWindowLevel }",
-                       "NSWorkspace.shared.notificationCenter.removeObserver(o)",
-                       "handleOutsideInteraction(clickPoint: pt)"):
+                       "private func handleExternalClick(clickPoint pt: NSPoint)",
+                       "private func handleOwnClick(_ event: NSEvent)",
+                       "private func isPointOnStatusItem(_ pt: NSPoint)",
+                       "private func handlePeekAutoHide(clickPoint pt: NSPoint)",
+                       "NSWorkspace.shared.notificationCenter.removeObserver(o)"):
             self.assertIn(needle, app, needle)
-        # 手动唤起主窗口也走同一提升口径，不绕过层级仲裁
+        # 手动唤起主窗口也保持普通层，不绕过层级策略
         show = app[app.index("    @objc private func showWindow()"):app.index("    @objc private func toggleDesktopWidget()")]
-        self.assertIn("Self.raisedWindowLevel", show)
+        self.assertIn("if let w = window, w.level != Self.mainWindowLevel { w.level = Self.mainWindowLevel }", show)
+        self.assertIn("window?.makeKeyAndOrderFront(nil)", show)
+        self.assertIn("NSApp.activate(ignoringOtherApps: true)", show)
+        self.assertNotIn("floating", show)
 
-    def test_u192_window_layer_copy_declares_other_app_auto_lower(self):
-        """U192：设置页文案逐处声明新层级语义，两处实例都覆盖。"""
+    def test_u192_window_layer_copy_declares_new_level_semantics(self):
+        """U192：设置页文案逐处声明新层级语义（主窗口恒普通层、只有点本软件窗口才置前、点其它软件不顶上）。"""
         view = read(os.path.join(SOURCES, "Views", "ContentView.swift"))
         hits = [ln for ln in view.splitlines()
-                if ("其它软件窗口被激活/拖到前方" in ln or "其它软件被激活/拖到前方" in ln)]
+                if ("主窗口恒为普通层" in ln and "点按其它软件绝不把本软件顶到上层" in ln)]
         self.assertGreaterEqual(len(hits), 2, hits)
         self.assertTrue(any(".help(" in ln for ln in hits), hits)
         self.assertTrue(any("Text(" in ln for ln in hits), hits)
+        joined = "\n".join(hits)
+        self.assertIn("只有点按本软件主窗口才由系统激活带到前面", joined)
+        self.assertNotIn("仅点击本软件窗口内容才置顶", view)
 
 
     def test_u193_collect_volumes_includes_volatile_logs_ram_disk(self):
