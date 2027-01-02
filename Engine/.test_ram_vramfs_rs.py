@@ -750,8 +750,8 @@ class ProtocolTests(BaseCase):
         self.assertEqual(st, 0)
         _a, o = post_attr(b, o)
         rtmax, rtpref, rtmult, wtmax, wtpref, wtmult, dtpref, maxfsize, tprop, fprop, flags = struct.unpack_from(">7IQ3I", b, o)
-        # 最大传输 256KiB（独立于 64KiB chunk）：顺序吞吐接近 DMA 上限且混合负载最优
-        self.assertEqual((rtmax, rtpref, wtmax, wtpref), (262144, 262144, 262144, 262144))
+        # 最大传输默认 1MiB：减少 RPC 往返/OpenCL 等待开销，顺序读写可冲 ~0.9-1.0 GiB/s
+        self.assertEqual((rtmax, rtpref, wtmax, wtpref), (1048576, 1048576, 1048576, 1048576))
         self.assertEqual((rtmult, wtmult, dtpref), (4096, 4096, 16384))
         self.assertEqual((tprop, fprop, flags), (0, 1000000, 0x1A))
         self.assertEqual(o + 48, len(b))
@@ -1253,7 +1253,7 @@ class FsInfoConfigTests(unittest.TestCase):
         vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "1"})
         self.assertEqual((vals[0], vals[3]), (4096, 4096))
         vals = self._fsinfo({"WB_VRAM_NFS_MAX_IO_KIB": "not-a-number"})
-        self.assertEqual((vals[0], vals[3]), (262144, 262144))
+        self.assertEqual((vals[0], vals[3]), (1048576, 1048576))
 
 
 class VramBackendTests(unittest.TestCase):
@@ -1528,6 +1528,41 @@ class DaemonBackendTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_d04_mount_sizes_prefer_1mib_and_fallback(self):
+        """D04：挂载优先 1MiB（冲 GB/s），逐级回退；stale_reason 按实际挂载尺寸判定。"""
+        from unittest import mock
+        dmod, d, tmp = self._daemon()
+        import shutil
+        try:
+            old = os.environ.pop("WB_VRAM_NFS_RSIZE_KIB", None)
+            try:
+                self.assertEqual(d.mount_sizes(), (
+                    "rsize=1048576,wsize=1048576",
+                    "rsize=524288,wsize=524288",
+                    "rsize=262144,wsize=262144",
+                    "rsize=131072,wsize=131072",
+                ))
+                os.environ["WB_VRAM_NFS_RSIZE_KIB"] = "256"
+                self.assertEqual(d.mount_sizes()[0], "rsize=262144,wsize=262144")
+                os.environ["WB_VRAM_NFS_RSIZE_KIB"] = "4096"
+                self.assertEqual(d.mount_sizes()[0], "rsize=4194304,wsize=4194304")
+                os.environ["WB_VRAM_NFS_RSIZE_KIB"] = "bad"
+                self.assertEqual(d.mount_sizes()[0], "rsize=1048576,wsize=1048576")
+            finally:
+                if old is not None:
+                    os.environ["WB_VRAM_NFS_RSIZE_KIB"] = old
+                else:
+                    os.environ.pop("WB_VRAM_NFS_RSIZE_KIB", None)
+            d.mount_io_bytes = 1048576
+            with mock.patch.object(d, "binary_fingerprint", return_value=""):
+                d.mount_opts_signature = lambda: "rsize=1048576,wsize=1048576"
+                self.assertEqual(d.stale_reason(), "")
+                d.mount_opts_signature = lambda: "rsize=262144,wsize=262144"
+                self.assertIn("mount_opts", d.stale_reason())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class ReadPipelineAndZeroTests(unittest.TestCase):
     """Z01–Z04：有序读流水线（O1）与写锁外补零（O2）回归。"""
 
@@ -1614,8 +1649,12 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
                 srcs.append(f.read())
         server_src, store_src, nfs_src, vfs_src = srcs
         self.assertIn('WB_VRAM_READ_PIPELINE', server_src)
-        self.assertIn('.clamp(1, 4)', server_src)
+        self.assertIn('.clamp(1, 8)', server_src)
+        self.assertIn('.unwrap_or(4)', server_src)
         self.assertIn('readable_now(fd)', server_src)
+        self.assertIn('ADAPTIVE_BATCH_MIN_READ', server_src)
+        self.assertIn('read_request_count(&first)', server_src)
+        self.assertIn('pub fn read_request_count', nfs_src)
         self.assertIn('WB_VRAM_READ_STAGE_MAX', store_src)
         self.assertIn('ReadStageLease', store_src)
         self.assertIn('impl Drop for ReadStageLease', store_src)
@@ -1639,6 +1678,14 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
                 st, got, _ = self._read_resp(r["body"])
                 self.assertEqual(st, 0)
                 self.assertEqual(got, data[off:off + cnt])
+            # 小读（<128KiB）走单发低延迟路径，连续多条仍保序且逐字节正确
+            xs = [nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(i * 4096) + V.p32(4096)) for i in range(4)]
+            for i, x in enumerate(xs):
+                r = nfs.recv_reply()
+                self.assertEqual(r["xid"], x)
+                st, got, _ = self._read_resp(r["body"])
+                self.assertEqual(st, 0)
+                self.assertEqual(got, data[i * 4096:(i + 1) * 4096])
         finally:
             nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
 

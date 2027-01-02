@@ -929,15 +929,16 @@ impl Store {
     }
     /// NFS FSINFO 向客户端声明的单次 RPC 最大读写尺寸。
     ///
-    /// 历史实现用 chunk_bytes(64KiB) 作为上限，导致 macOS NFS 客户端把大块读写
-    /// 拆成 4 倍数量的小 RPC（32MiB 顺序读写吞吐仅 ~140-300MiB/s，远低于 DMA 上限）。
-    /// 实测 256KiB 综合最优：顺序读写 ~500-700MiB/s（接近 512KiB/1MiB 表现），
-    /// 同时编译混合负载（小文件+大产物）与 4K 随机读的客户端预取放大最小
-    /// （macOS 每个页入会按 rsize 预取，rsize 越大随机/小文件开销越高）；
-    /// 64KiB→256KiB 顺序吞吐提升 ~2-3 倍，混合负载耗时下降 ~20-35%。
-    /// 可用 WB_VRAM_NFS_MAX_IO_KIB 调整，夹在 [4KiB, 4MiB]。
+    /// 历史实现用 chunk_bytes(64KiB) 或 256KiB 作为上限，导致 macOS NFS 客户端把大块读写
+    /// 拆成过多小 RPC：单 RPC 的 TCP/OpenCL 往返与等待开销成为主瓶颈。
+    /// 本机实测（R9 M370X，64MiB 原始 NFS，批深度 4~8）：
+    ///   256KiB 读 ~0.31-0.49 GiB/s、写 ~0.27-0.40 GiB/s；
+    ///   512KiB 读 ~0.55-0.69 GiB/s、写 ~0.63-0.64 GiB/s；
+    ///   1MiB   读 ~0.81-0.92 GiB/s、写 ~0.90 GiB/s。
+    /// 因此默认提升到 1MiB 以冲击 GB/s 级吞吐；小文件/随机负载可按需用
+    /// `WB_VRAM_NFS_MAX_IO_KIB=256` 回退。范围仍夹在 [4KiB, 4MiB]。
     pub fn max_io_bytes(&self) -> usize {
-        let kib = env_usize("WB_VRAM_NFS_MAX_IO_KIB", 256);
+        let kib = env_usize("WB_VRAM_NFS_MAX_IO_KIB", 1024);
         kib.saturating_mul(1024).clamp(4096, 4 << 20)
     }
 

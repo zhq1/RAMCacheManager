@@ -84,6 +84,19 @@ pub fn is_nfs_v3_read(data: &[u8]) -> bool {
     matches!(parse_rpc_call(data), Some(c) if c.prog == PROG_NFS && c.vers == 3 && c.proc == 6)
 }
 
+/// 解析 NFSv3 READ 请求的 count（args = fh + offset u64 + count u32），供服务端按
+/// 单次请求大小自适应决定批量深度：大块顺序读批量摊薄握手/等待开销，小块随机读单发保低延迟。
+pub fn read_request_count(data: &[u8]) -> Option<u32> {
+    let call = parse_rpc_call(data)?;
+    if call.prog != PROG_NFS || call.vers != 3 || call.proc != 6 {
+        return None;
+    }
+    let args = call.args;
+    let ln = be_u32(args, 0)? as usize;
+    let off = 4 + ln + pad4(ln) + 8;
+    be_u32(args, off)
+}
+
 /// 给已生成的 NFS 过程响应填充 28B RPC 记录/回复头（与 build_reply 一致）。
 pub(crate) fn frame_reply(xid: u32, accept_stat: u32, out: &mut Vec<u8>) {
     out[4..8].copy_from_slice(&xid.to_be_bytes());

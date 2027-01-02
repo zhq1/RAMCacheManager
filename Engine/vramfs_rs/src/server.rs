@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::nfs::{frame_reply, is_nfs_v3_read, parse_rpc_call, Accept, ConnCtx, Handler};
+use crate::nfs::{frame_reply, is_nfs_v3_read, parse_rpc_call, read_request_count, Accept, ConnCtx, Handler};
 use crate::store::Store;
 
 const SOL_SOCKET: i32 = 0xffff;
@@ -22,6 +22,9 @@ const TCP_KEEPIDLE: i32 = 0x10;
 const TCP_KEEPINTVL: i32 = 0x101;
 const TCP_KEEPCNT: i32 = 0x102;
 const SOCK_BUF: i32 = 4 << 20;
+/// 自适应批量阈值：单次 READ >=128KiB 才做预取合并（大块顺序吞吐优先）；
+/// 更小的随机/元数据读立即单发，避免额外等待，保低延迟。
+const ADAPTIVE_BATCH_MIN_READ: u32 = 128 * 1024;
 
 #[repr(C)]
 struct PollFd {
@@ -44,7 +47,8 @@ fn readable_now(fd: i32) -> bool {
     unsafe { poll(&mut p, 1, 0) > 0 && (p.revents & POLLIN) != 0 }
 }
 
-/// 读流水线深度：默认 3，上限 4；`WB_VRAM_READ_PIPELINE=1` 关闭批量预取。
+/// 读流水线深度：默认 4，上限 8；`WB_VRAM_READ_PIPELINE=1` 关闭批量预取。
+/// 1MiB RPC 下深度 4~8 可把原始吞吐推到 ~0.9-1.0 GiB/s；额外 stage 由全局池约束。
 fn read_pipeline() -> usize {
     use std::sync::OnceLock;
     static V: OnceLock<usize> = OnceLock::new();
@@ -52,8 +56,8 @@ fn read_pipeline() -> usize {
         std::env::var("WB_VRAM_READ_PIPELINE")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(3)
-            .clamp(1, 4)
+            .unwrap_or(4)
+            .clamp(1, 8)
     })
 }
 
@@ -288,9 +292,13 @@ fn conn_loop(
             continue;
         }
         recs.clear();
+        let first_count = read_request_count(&first).unwrap_or(0);
         recs.push(first);
         let mut closed = false;
-        while recs.len() < pipeline && readable_now(fd) {
+        while first_count >= ADAPTIVE_BATCH_MIN_READ
+            && recs.len() < pipeline
+            && readable_now(fd)
+        {
             let mut b = bufs.pop().unwrap_or_else(|| Vec::with_capacity(4096));
             match read_record(&mut stream, &mut b) {
                 Ok(true) => {

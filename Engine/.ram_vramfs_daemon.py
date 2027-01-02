@@ -244,6 +244,8 @@ class VramfsDaemon(object):
         # 迟滞状态（last_quota_change / shrink_streak / growth_streak）统一保存在 self.auto_state
         self.mount_error = ""
         self.last_error = ""
+        # 本次成功挂载的 rsize/wsize 字节数（用于 stale_reason 判定漂移；0=尚未挂载，回退旧口径）
+        self.mount_io_bytes = 0
         self.device_info = {}
         self.last_probe = 0.0
         self.stopping = False
@@ -300,12 +302,31 @@ class VramfsDaemon(object):
         sig = self.mount_opts_signature()
         if sig:
             opts = dict(x.split("=", 1) for x in sig.split(",") if "=" in x)
-            want = "262144"
+            want = str(int(getattr(self, "mount_io_bytes", 0) or 262144))
             for k in ("rsize", "wsize"):
                 v = opts.get(k)
                 if v and v != want:
                     return "mount_opts(%s)" % sig
         return ""
+
+    def mount_io_kib(self):
+        """期望的 rsize/wsize（KiB）：默认 1024（1MiB，冲击 GB/s 级吞吐），可用
+        `WB_VRAM_NFS_RSIZE_KIB` 覆盖；夹在 [64, 4096]。"""
+        raw = os.environ.get("WB_VRAM_NFS_RSIZE_KIB", "1024")
+        try:
+            v = int(str(raw).strip())
+        except Exception:
+            v = 1024
+        return max(64, min(4096, v))
+
+    def mount_sizes(self):
+        """挂载 rsize/wsize 候选：优先期望值（默认 1MiB），逐级回退到 512/256/128KiB。"""
+        prefer = self.mount_io_kib()
+        vals = [prefer]
+        for v in (1024, 512, 256, 128):
+            if 64 <= v < prefer and v not in vals:
+                vals.append(v)
+        return tuple("rsize=%d,wsize=%d" % (v * 1024, v * 1024) for v in vals)
 
     def _mount_idle(self):
         """卷内除易失 `_logs/` 外无打开文件句柄才允许自动重启/重挂。
@@ -361,13 +382,12 @@ class VramfsDaemon(object):
             base_fmt = ("vers=3,proto=tcp,mountport=%d,port=%d,%s,"
                         "hard,timeo=100,retrans=5,"
                         "noatime,nodiratime,actimeo=2")
-            # 实测 256KiB rsize/wsize 综合最优：顺序写 ~700MiB/s、读 ~490MiB/s
-            #（较旧 64KiB 上限提升 ~2-2.6 倍），且编译混合负载（100 小文件+3x8MiB 产物）
-            # 耗时较 64KiB/512KiB/1MiB 更低；rsize 越大 macOS 客户端按 rsize 页预取的
-            # 4K 随机读/小文件放大越重（1MiB 时随机 IOPS 减半、小文件慢 ~2 倍）。
-            # 若内核拒绝则回退 512KiB 保证可挂载。
+            # 传输尺寸：2027-01-02 原始 NFS 基准（64MiB、批深度 4~8）显示 1MiB 将
+            # 顺序读写从 ~0.3-0.5 GiB/s 提升到 ~0.8-0.9 GiB/s（256K→1M RPC 数减 4 倍，
+            # 单次 TCP/OpenCL 等待开销摊薄）。默认优先 1MiB，内核或客户端拒绝则逐级
+            # 回退 512KiB/256KiB/128KiB；如更重视 4K 随机/小文件可设 WB_VRAM_NFS_RSIZE_KIB=256。
             if self.use_rust():
-                sizes = ("rsize=262144,wsize=262144", "rsize=524288,wsize=524288")
+                sizes = self.mount_sizes()
             else:
                 sizes = ("rsize=262144,wsize=262144",)
             last_err = ""
@@ -384,6 +404,10 @@ class VramfsDaemon(object):
                     if self.is_mounted():
                         self.mount_error = ""
                         self.mount_lockmode = lockmode
+                        try:
+                            self.mount_io_bytes = int(sz.split(",")[0].split("=")[1])
+                        except Exception:
+                            self.mount_io_bytes = 0
                         self.log("显存卷已挂载 rsize/wsize=%s %s" % (sz.split(",")[0].split("=")[1], lockmode))
                         return True
                     last_err = "mount_nfs 返回成功但挂载点未出现"
