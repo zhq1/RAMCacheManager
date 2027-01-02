@@ -2507,5 +2507,14 @@ class TestLearnedInitialCapacity(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_s01_daemon_cpu_baseline(self):
+        """S01：守护 TICK 默认 10s；单轮仅调用一次 exact_running_map（省进程快照开销）。"""
+        src = open(SOCIAL_PY, encoding="utf-8").read()
+        self.assertIn('TICK = int(os.environ.get("WB_SOCIAL_TICK", "10"))', src)
+        body = src[src.index("def daemon():"):]
+        self.assertEqual(body.count("exact_running_map("), 1,
+                         "每轮守护只应做一次进程快照，按需挂载复用结果")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -62,7 +62,7 @@ SUSPENDED_PATH = os.environ.get("WB_SOCIAL_SUSPENDED",
 ARCHIVE_PARENT = os.environ.get("WB_SOCIAL_ARCHIVE", os.path.join(RAM_HOME, "归档"))
 MIN_BYTES = int(os.environ.get("WB_SOCIAL_MIN_BYTES", str(256 * 1024)))
 MAX_INTERVAL = int(os.environ.get("WB_SOCIAL_MAX_INTERVAL", "30"))
-TICK = int(os.environ.get("WB_SOCIAL_TICK", "5"))
+TICK = int(os.environ.get("WB_SOCIAL_TICK", "10"))
 CLEAN_INTERVAL = int(os.environ.get("WB_SOCIAL_CLEAN_INTERVAL", "300"))
 MOUNT_NAME = ".wx_ramdisk"
 # 显存分层托管根：社交 cache/log 与可重建图片可由 .ram_vram_tier.py 迁至显存卷，
@@ -3668,6 +3668,7 @@ def daemon():
             # 清理历史/测试遗留的未知 suspended 键，避免污染真实运行态判断
             prune_suspended({r["key"] for r in rs})
             exact_run = exact_running_map(rs)
+            # 单轮只做一次进程快照（_proc_map 约 0.26s），同轮后续按需挂载复用同一结果；
             # 已释放身份再次精确运行：按精确多进程判据恢复挂载，避免反复重建振荡
             for r in rs:
                 if r["key"] in _SOCIAL_SUSPENDED and exact_run.get(r["key"]):
@@ -3767,7 +3768,6 @@ def daemon():
             candidates = [r for r in rs if not mounted(r["mount"])
                           and r["key"] not in _SOCIAL_SUSPENDED]
             if candidates:
-                exact_run = exact_running_map(rs)
                 for r in candidates:
                     if exact_run.get(r["key"]):
                         if time.time() - _LIVE_DETACH_AT.get(r["key"], 0) < LIVE_DETACH_COOLDOWN_SEC:

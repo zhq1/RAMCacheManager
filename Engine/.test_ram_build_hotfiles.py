@@ -914,6 +914,50 @@ class BuildHotfilesV2Tests(unittest.TestCase):
         self.assertFalse(os.path.exists(orphan), "孤儿副本应删除")
         self.assertTrue(os.path.exists(kept), "登记副本不得删")
 
+    def test_h34_orphan_gc_throttled_and_capped(self):
+        """H34：积压孤儿限量+冷却，避免 unlink 风暴打满单核；登记文件永不误删。"""
+        m = self.m
+        vr = os.path.join(self.home, "vram_gc")
+        os.makedirs(vr, exist_ok=True)
+        old = time.time() - m.ORPHAN_TTL_SEC - 1000
+        orphans = [os.path.join(vr, "orph-%d" % i) for i in range(5)]
+        for p in orphans:
+            with open(p, "wb") as f:
+                f.write(b"x" * 16)
+            os.utime(p, (old, old))
+        kept = os.path.join(vr, "kept-0")
+        with open(kept, "wb") as f:
+            f.write(b"y" * 16)
+        os.utime(kept, (old, old))
+        art = os.path.join(self.build, "kept_h34.o")
+        baseline = art + ".wb_baseline"
+        with open(baseline, "wb") as f:
+            f.write(b"y" * 16)
+        os.symlink(kept, art)
+        rec = {"writes": 3, "last_write": time.time(), "vram": kept, "layer": "vram",
+               "baseline": baseline, "size": 16,
+               "mtime_ns": os.stat(art).st_mtime_ns, "sig": m._sig(os.stat(art))}
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"files": {art: rec}}, f)
+        saved = (m.ORPHAN_MAX_PER_TICK, m.ORPHAN_GC_INTERVAL_SEC)
+        m.ORPHAN_MAX_PER_TICK, m.ORPHAN_GC_INTERVAL_SEC = 2, 30.0
+        try:
+            with mock.patch.object(m, "vram_root", return_value=vr), \
+                 mock.patch.object(m, "vram_active", return_value=True), \
+                 mock.patch.object(m, "discover_build_dirs", return_value=[]):
+                r1 = m.tick(now=100000.0, home=self.home, state_file=self.state, gc_orphans=True)
+                self.assertEqual(r1["orphans_removed"], 2, "单轮最多删 2 个")
+                r2 = m.tick(now=100010.0, home=self.home, state_file=self.state, gc_orphans=True)
+                self.assertEqual(r2["orphans_removed"], 0, "冷却期内不得再删")
+                r3 = m.tick(now=100040.0, home=self.home, state_file=self.state, gc_orphans=True)
+                self.assertEqual(r3["orphans_removed"], 2, "冷却结束后再删 2 个")
+                r4 = m.tick(now=100070.0, home=self.home, state_file=self.state, gc_orphans=True)
+                self.assertGreaterEqual(r4["orphans_removed"], 1, "冷却结束后清空剩余孤儿")
+        finally:
+            m.ORPHAN_MAX_PER_TICK, m.ORPHAN_GC_INTERVAL_SEC = saved
+        self.assertEqual([p for p in orphans if os.path.exists(p)], [])
+        self.assertTrue(os.path.exists(kept), "登记副本不得误删")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

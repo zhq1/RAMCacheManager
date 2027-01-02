@@ -83,6 +83,8 @@ EXEC_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",  # Mach-O 64/32
                b"MZ")                                     # PE
 MAX_STATE_RECORDS = int(os.environ.get("WB_BUILD_HOT_MAX_RECORDS", "6000"))
 ORPHAN_TTL_SEC = float(os.environ.get("WB_BUILD_HOT_ORPHAN_TTL", "21600"))
+ORPHAN_MAX_PER_TICK = int(os.environ.get("WB_BUILD_HOT_ORPHAN_MAX_PER_TICK", "200"))
+ORPHAN_GC_INTERVAL_SEC = float(os.environ.get("WB_BUILD_HOT_ORPHAN_GC_INTERVAL", "30"))
 SKIP_NAMES = frozenset((".git", ".Trash", ".TemporaryItems", ".fseventsd",
                         "node_modules", "Library", "Applications", "Desktop",
                         "Documents", "Downloads", "Movies", "Music", "Pictures"))
@@ -1370,9 +1372,13 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             dirty = True
 
     # 3c) 孤儿显存副本回收：显存卷内不在任何登记记录里、且超过 ORPHAN_TTL_SEC 无写入的
-    # 文件（中断/账实分离遗留）→ 删除释放显存，避免长占配额且无自愈路径。
+    # 文件（中断/账实分离遗留）→ 删除释放显存。积压期限量+冷却，避免 unlink 风暴打满单核。
     orphans = 0
-    if not dry_run and gc_orphans and ORPHAN_TTL_SEC > 0:
+    last_gc = float(state.get("last_orphan_gc") or 0.0)
+    if (not dry_run and gc_orphans and ORPHAN_TTL_SEC > 0
+            and ORPHAN_MAX_PER_TICK > 0 and now - last_gc >= ORPHAN_GC_INTERVAL_SEC):
+        state["last_orphan_gc"] = now
+        dirty = True
         vr = vram_root()
         try:
             registered = set()
@@ -1395,8 +1401,12 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
                                 continue
                             os.unlink(p)
                             orphans += 1
+                            if orphans >= ORPHAN_MAX_PER_TICK:
+                                break
                         except OSError:
                             continue
+                    if orphans >= ORPHAN_MAX_PER_TICK:
+                        break
         except Exception as e:
             errors.append(("orphan_gc", repr(e)))
 

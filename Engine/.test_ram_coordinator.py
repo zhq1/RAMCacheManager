@@ -338,6 +338,20 @@ class CoordTests(unittest.TestCase):
         self.assertFalse(m.load_guard_skip(100, 0), "阈值<=0 关闭")
         self.assertFalse(m.load_guard_skip(None, 16), "非法输入不抛")
 
+    def test_c15_hot_tick_interval_adaptive(self):
+        """空闲降到低频省 CPU；活跃编译维持高频；异常输入不抛。"""
+        m = self.m
+        self.assertEqual(m.hot_tick_interval(["/tmp/proj/build"]), 8.0)
+        self.assertEqual(m.hot_tick_interval([]), 30.0)
+        self.assertEqual(m.hot_tick_interval([]), 30.0)
+        self.assertEqual(m.hot_tick_interval(["r"], 8.0, 30.0), 8.0)
+        self.assertEqual(m.hot_tick_interval([], 8.0, 4.0), 8.0, "低频不得小于高频")
+        self.assertEqual(m.hot_tick_interval([], "bad", 30.0), 30.0, "非法输入回退默认值")
+        self.assertEqual(m.hot_tick_interval(["r"], "bad", "bad"), 8.0)
+        src = open(m.__file__, encoding="utf-8").read()
+        self.assertIn("active_build_roots(", src, "daemon 需实时判定活跃编译")
+        self.assertIn("hot_tick_interval(", src, "daemon 需按活跃度切换间隔")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

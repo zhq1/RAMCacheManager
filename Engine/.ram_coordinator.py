@@ -537,6 +537,18 @@ def load_guard_skip(load1, threshold=None):
         return False
 
 
+def hot_tick_interval(active_roots, busy_interval=8.0, idle_interval=30.0):
+    """编译热文件调度间隔：有活跃编译根用高频（默认 8s），空闲降到低频（默认 30s）省 CPU。"""
+    try:
+        busy = float(busy_interval)
+        idle = float(idle_interval)
+    except (TypeError, ValueError):
+        busy, idle = 8.0, 30.0
+    if idle < busy:
+        idle = busy
+    return busy if active_roots else idle
+
+
 def daemon(interval=60):
     """守护：每 15s 快速清回收站（删除即释放），每 interval 秒做一轮完整协同调度。"""
     running = [True]
@@ -545,11 +557,13 @@ def daemon(interval=60):
     last_full = 0.0
     last_purge = 0.0
     last_hot = 0.0
+    last_hot_check = 0.0
     last_browser = 0.0
     last_vlog = 0.0
     last_pg = 0.0
     hot_roots = []
     hot_interval = max(4.0, float(os.environ.get("WB_BUILD_HOT_INTERVAL", "8")))
+    hot_idle_interval = max(hot_interval, float(os.environ.get("WB_BUILD_HOT_IDLE_INTERVAL", "30")))
     browser_interval = max(8.0, float(os.environ.get("WB_BROWSER_CACHE_INTERVAL", "20")))
     vlog_interval = max(10.0, float(os.environ.get("WB_VRAM_LOGS_INTERVAL", "30")))
     pg_interval = max(60.0, float(os.environ.get("WB_PATH_GUARD_INTERVAL", "600")))
@@ -602,14 +616,18 @@ def daemon(interval=60):
                 except Exception as e:
                     sys.stderr.write("[coordinator] vram_tier: %s\n" % e)
             last_full = now
-        # 编译热文件差异化：比整轮调度更密（默认 15s），编译进行中及时把热写文件接进显存/内存盘
-        if os.environ.get("WB_RAM_VRAM_TIER", "1") != "0" and now - last_hot >= hot_interval:
+        # 编译热文件差异化：活跃编译每 8s 接入显存，空闲降到 30s（活跃度每 8s 检查一次）
+        if (os.environ.get("WB_RAM_VRAM_TIER", "1") != "0"
+                and now - last_hot_check >= hot_interval):
+            last_hot_check = now
             try:
                 _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
-                _hot_mod.tick(now=now, extra_roots=hot_roots, gc_orphans=True)
+                _active = hot_roots or _hot_mod.active_build_roots(_hot_mod.discover_build_dirs())
+                if now - last_hot >= hot_tick_interval(_active, hot_interval, hot_idle_interval):
+                    _hot_mod.tick(now=now, extra_roots=hot_roots, gc_orphans=True)
+                    last_hot = now
             except Exception as e:
                 sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
-            last_hot = now
         # 浏览器/Chromium 内核高速缓存 → 内存盘（非显存）：最多 20s 一轮，新缓存快速接管
         if now - last_browser >= browser_interval:
             try:
