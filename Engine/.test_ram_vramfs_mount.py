@@ -41,6 +41,7 @@ class MountTests(unittest.TestCase):
         self.assertIn("locallocks", opts[0])
         self.assertIn("rsize=1048576", opts[0])
         self.assertIn("wsize=1048576", opts[0])
+        self.assertIn("readahead=16", opts[0])
         self.assertEqual(self.d.mount_io_bytes, 1048576)
         self.assertEqual(self.d.mount_lockmode, "locallocks")
 
@@ -111,10 +112,12 @@ class MountTests(unittest.TestCase):
             self.assertIn("nobrowse", o)
             self.assertIn("actimeo=5", o)
             self.assertIn("locallocks", o)
+            self.assertNotIn("readahead", o)  # 小文件挂载不加预读（随机读纯浪费）
         t_big, o_big = nfs[3]
         self.assertTrue(t_big.endswith("/_build_hot"))
         self.assertIn("rsize=1048576", o_big)
         self.assertIn("actimeo=2", o_big)
+        self.assertIn("readahead=16", o_big)
         self.assertEqual(self.d.small_mount_state["_social"]["rsize"], 262144)
         self.assertEqual(self.d.small_mount_state["_logs"]["rsize"], 262144)
         self.assertEqual(self.d.build_mount_state["_build_hot"]["rsize"], 1048576)
@@ -240,6 +243,7 @@ class MountTests(unittest.TestCase):
         self.assertIn("actimeo=2", o)
         self.assertIn("nobrowse", o)
         self.assertIn("locallocks", o)
+        self.assertIn("readahead=16", o)
         self.assertEqual(self.d.build_mount_state["_build_hot"]["rsize"], 1048576)
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "mnt", "_build_hot")))
 

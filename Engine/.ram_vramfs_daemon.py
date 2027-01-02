@@ -374,6 +374,25 @@ class VramfsDaemon(object):
         return tuple("rsize=%d,wsize=%d" % (v * 1024, v * 1024) for v in vals)
 
     # ---------- small (dual-mount) helpers ----------
+    def readahead(self):
+        """主挂载/编译热文件挂载的客户端预读块数（每块 = rsize）：默认 16。
+
+        macOS NFS 客户端 buffered 顺序读靠预读并行发在途 READ；单挂载单连接
+        串行下，加大 readahead 是绕过单流串行的唯一现实手段（16×1MiB=16MiB 在途，
+        服务端读流水线批量消化）。可用 `WB_VRAM_NFS_READAHEAD` 覆盖，夹在 [0, 64]，
+        0 = 不带该参数（客户端默认）。小文件分流挂载不加（随机/小文件预读纯浪费）。
+        """
+        raw = os.environ.get("WB_VRAM_NFS_READAHEAD", "16")
+        try:
+            v = int(str(raw).strip())
+        except Exception:
+            v = 16
+        return max(0, min(64, v))
+
+    def _readahead_opt(self):
+        v = self.readahead()
+        return ("readahead=%d" % v) if v > 0 else ""
+
     def small_io_kib(self):
         """小文件挂载点的 rsize/wsize（KiB）：默认 256（4K 小文件/元数据最优），
         可用 `WB_VRAM_SMALL_RSIZE_KIB` 覆盖；夹在 [64, 4096]。"""
@@ -562,6 +581,9 @@ class VramfsDaemon(object):
             base = base_fmt % (self.mount_port, self.nfs_port, lockmode)
             for sz in self.mount_sizes():
                 opts = base + "," + sz
+                ra = self._readahead_opt()
+                if ra:
+                    opts += "," + ra
                 try:
                     r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", target],
                                        capture_output=True, text=True, timeout=25)
@@ -686,6 +708,9 @@ class VramfsDaemon(object):
                 base = base_fmt % (self.mount_port, self.nfs_port, lockmode)
                 for sz in sizes:
                     opts = base + "," + sz
+                    ra = self._readahead_opt()
+                    if ra:
+                        opts += "," + ra
                     r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", self.mount_point],
                                        capture_output=True, text=True, timeout=25)
                     if r.returncode != 0:

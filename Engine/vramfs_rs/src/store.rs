@@ -207,7 +207,7 @@ impl Store {
 
         let cl = Arc::new(ClCtx::new(&dev, slab_bytes)?);
         let max_slots = (limit / chunk_bytes).max(1);
-        let wb_max = env_usize("WB_VRAM_WRITE_STAGES", 12).clamp(2, 32);
+        let wb_max = env_usize("WB_VRAM_WRITE_STAGES", 16).clamp(2, 32);
         let (tx, rx) = mpsc::channel::<Completion>();
         let store = Arc::new(Store {
             chunk: chunk_bytes,
