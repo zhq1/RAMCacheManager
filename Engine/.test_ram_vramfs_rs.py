@@ -1647,8 +1647,8 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
 
     def test_z04_vram_pipelined_read_and_sparse_zero(self):
         """Z04：显存后端 4 条 READ 流水线 + O2 锁外补零（稀疏部分写读回零）。"""
-        r = subprocess.run([BIN, "--probe"], capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
+        devs = VramBackendTests._probe(self)
+        if not devs:
             self.skipTest("no discrete OpenCL GPU")
         tmp, srv, mount, nfs, root = self._start(
             "vram", 128, 96, {"WB_VRAM_READ_PIPELINE": "4", "WB_VRAM_READ_STAGE_MAX": "2"})
