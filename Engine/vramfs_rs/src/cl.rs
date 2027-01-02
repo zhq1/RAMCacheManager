@@ -329,6 +329,23 @@ impl ClCtx {
         Ok(())
     }
 
+    /// 一次等待多个事件（同 in-order 队列，一次等待即全部完成），并释放全部 event 句柄。
+    pub fn wait_events(&self, evs: &[ClEvent]) -> Result<(), String> {
+        if evs.is_empty() {
+            return Ok(());
+        }
+        let rc = unsafe { clWaitForEvents(evs.len() as u32, evs.as_ptr()) };
+        for &ev in evs {
+            if !ev.is_null() {
+                unsafe { clReleaseEvent(ev) };
+            }
+        }
+        if rc != CL_SUCCESS {
+            return Err(format!("clWaitForEvents failed: {}", rc));
+        }
+        Ok(())
+    }
+
     pub fn write_sync(&self, mem: ClMem, offset: usize, len: usize, src: *const u8) -> Result<(), String> {
         let ev = self.write_async(mem, offset, len, src)?;
         self.wait_event(ev)

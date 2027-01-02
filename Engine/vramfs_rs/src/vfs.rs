@@ -566,16 +566,24 @@ impl VfsInner {
                 }
                 let slot_id = match n.chunks[idx] {
                     Some(s) => s,
-                    None => match store.alloc_slot() {
-                        Ok(s) => {
-                            n.chunks[idx] = Some(s);
-                            allocs.push((idx, s));
-                            s
+                    None => {
+                        // 同文件前一块作为分配提示：顺序增长时保持槽位连续（单次 DMA）
+                        let prev = if idx > 0 {
+                            n.chunks.get(idx - 1).and_then(|c| *c)
+                        } else {
+                            None
+                        };
+                        match store.alloc_slot_near(prev) {
+                            Ok(s) => {
+                                n.chunks[idx] = Some(s);
+                                allocs.push((idx, s));
+                                s
+                            }
+                            Err(_) => {
+                                return Err(WriteErr::NoSpace);
+                            }
                         }
-                        Err(_) => {
-                            return Err(WriteErr::NoSpace);
-                        }
-                    },
+                    }
                 };
                 let (handle, was_valid) = match store.pin_write(slot_id) {
                     Some(x) => x,

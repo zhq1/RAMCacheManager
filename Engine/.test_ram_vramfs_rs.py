@@ -1644,10 +1644,10 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
     def test_z02_pipeline_disabled_stage_cap_and_contract(self):
         """Z02：pipeline=1 / stage 池=1 自动降级正确；源码有界性与零新增线程契约。"""
         srcs = []
-        for rel in ("server.rs", "store.rs", "nfs.rs", "vfs.rs"):
+        for rel in ("server.rs", "store.rs", "nfs.rs", "vfs.rs", "cl.rs"):
             with open(os.path.join(HERE, "vramfs_rs", "src", rel), encoding="utf-8") as f:
                 srcs.append(f.read())
-        server_src, store_src, nfs_src, vfs_src = srcs
+        server_src, store_src, nfs_src, vfs_src, cl_src = srcs
         self.assertIn('WB_VRAM_READ_PIPELINE', server_src)
         self.assertIn('.clamp(1, 8)', server_src)
         self.assertIn('.unwrap_or(4)', server_src)
@@ -1664,6 +1664,13 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
         self.assertNotIn('zero_slot_range', bw)
         self.assertIn('zeros.push(ZeroTask', bw)
         self.assertIn('apply_zeros', nfs_src)
+        # 分配局部性：顺序文件相邻槽优先 + 其它 slab 回退
+        self.assertIn('fn alloc_slot_near', store_src)
+        self.assertIn('Self::mark_slot_used', store_src)
+        self.assertIn('alloc_slot_near(prev)', vfs_src)
+        self.assertIn('n.chunks.get(idx - 1)', vfs_src)
+        self.assertIn('fn wait_events', cl_src)
+        self.assertIn('cl.wait_events', store_src)
 
         tmp, srv, mount, nfs, root = self._start(
             "host", 16, 16, {"WB_VRAM_READ_PIPELINE": "1", "WB_VRAM_READ_STAGE_MAX": "1"})
@@ -1746,6 +1753,27 @@ class ReadPipelineAndZeroTests(unittest.TestCase):
                 st, got, _ = self._read_resp(rep["body"])
                 self.assertEqual(st, 0)
                 self.assertEqual(got, exp)
+        finally:
+            nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+    def test_z05_interleaved_writes_keep_locality_and_correctness(self):
+        """Z05：两文件 64KiB 交替写仍逐字节正确，且分配局部性契约生效（alloc_slot_near）。"""
+        tmp, srv, mount, nfs, root = self._start("host", 16, 16, {})
+        try:
+            fa = self._create(nfs, root, b"a.bin")
+            fb = self._create(nfs, root, b"b.bin")
+            blk = 64 * 1024
+            da = bytes((i * 7) & 0xFF for i in range(blk))
+            db = bytes((i * 11 + 3) & 0xFF for i in range(blk))
+            for i in range(8):
+                self._write(nfs, fa, i * blk, da)
+                self._write(nfs, fb, i * blk, db)
+            for fh, pat, name in ((fa, da, "a"), (fb, db, "b")):
+                r = nfs.call(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(8 * blk))
+                st, got, _ = self._read_resp(r)
+                self.assertEqual(st, 0, name)
+                self.assertEqual(got, pat * 8, name)
         finally:
             nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
 

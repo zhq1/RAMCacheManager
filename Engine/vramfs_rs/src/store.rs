@@ -207,7 +207,7 @@ impl Store {
 
         let cl = Arc::new(ClCtx::new(&dev, slab_bytes)?);
         let max_slots = (limit / chunk_bytes).max(1);
-        let wb_max = env_usize("WB_VRAM_WRITE_STAGES", 6);
+        let wb_max = env_usize("WB_VRAM_WRITE_STAGES", 12).clamp(2, 32);
         let (tx, rx) = mpsc::channel::<Completion>();
         let store = Arc::new(Store {
             chunk: chunk_bytes,
@@ -308,22 +308,73 @@ impl Store {
     }
 
     pub fn alloc_slot(self: &Arc<Self>) -> Result<u64, ()> {
+        self.alloc_slot_near(None)
+    }
+
+    fn mark_slot_used(m: &mut Meta, si: usize, pos: usize) {
+        if let Some(v) = m.slab_free.get_mut(si) {
+            if pos < v.len() {
+                v[pos] = false;
+            }
+            if !v.iter().any(|&f| f) {
+                m.open_slabs.retain(|&x| x != si);
+            } else if !m.open_slabs.contains(&si) {
+                m.open_slabs.push(si);
+            }
+        }
+    }
+
+    /// 分配槽并优先保持同文件内块连续：
+    /// 1) 紧邻前一块 `prev` 的下一个槽空闲则直接用（顺序文件在 slab 内连续 → 单次 DMA）；
+    /// 2) `prev` 相邻槽被占/已满时改选其它空闲 slab，不在 `prev` 所在 slab 内插空；
+    /// 3) 无 `prev`（新文件首块）或仍无可用则沿用全局 open slab 打包；最后新建 slab。
+    pub fn alloc_slot_near(self: &Arc<Self>, prev: Option<u64>) -> Result<u64, ()> {
         let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         if m.used >= m.max_slots {
             return Err(());
         }
-        let (slab_idx, slot_idx) = loop {
-            if let Some(&si) = m.open_slabs.last() {
-                if let Some(pos) = m.slab_free[si].iter().position(|&f| f) {
-                    m.slab_free[si][pos] = false;
-                    if !m.slab_free[si].iter().any(|&f| f) {
-                        m.open_slabs.pop();
-                    }
-                    break (si, pos);
-                } else {
-                    m.open_slabs.pop();
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut prev_slab: Option<usize> = None;
+        if let Some(pid) = prev {
+            if let Some(info) = m.slots.get(&pid) {
+                let psi = info.slab_idx;
+                prev_slab = Some(psi);
+                let next = info.slot_idx + 1;
+                if next < self.slots_per_slab
+                    && m.slab_free.get(psi).map(|v| v[next]).unwrap_or(false)
+                {
+                    chosen = Some((psi, next));
                 }
-            } else {
+            }
+        }
+        if chosen.is_none() && prev_slab.is_some() {
+            let psi = prev_slab.unwrap();
+            for &si in m.open_slabs.iter().rev() {
+                if si == psi {
+                    continue;
+                }
+                if let Some(v) = m.slab_free.get(si) {
+                    if let Some(pos) = v.iter().position(|&f| f) {
+                        chosen = Some((si, pos));
+                        break;
+                    }
+                }
+            }
+        }
+        if chosen.is_none() && prev_slab.is_none() {
+            while let Some(&si) = m.open_slabs.last() {
+                if let Some(v) = m.slab_free.get(si) {
+                    if let Some(pos) = v.iter().position(|&f| f) {
+                        chosen = Some((si, pos));
+                        break;
+                    }
+                }
+                m.open_slabs.pop();
+            }
+        }
+        let (slab_idx, slot_idx) = match chosen {
+            Some(x) => x,
+            None => {
                 let slab = match self.create_slab() {
                     Ok(s) => s,
                     Err(_) => return Err(()),
@@ -332,8 +383,10 @@ impl Store {
                 m.slab_free.push(vec![true; self.slots_per_slab]);
                 let idx = m.slabs.len() - 1;
                 m.open_slabs.push(idx);
+                (idx, 0)
             }
         };
+        Self::mark_slot_used(&mut m, slab_idx, slot_idx);
         let id = m.next_id;
         m.next_id += 1;
         m.slots.insert(id, SlotInfo { slab_idx, slot_idx, refs: 0, pending_free: false, valid: false });
@@ -711,18 +764,8 @@ impl Store {
                 i = j;
             }
         }
-        // 全部事件都要 wait + release，避免中途失败泄露 OpenCL event
-        let mut first_err = None;
-        for ev in events {
-            if let Err(e) = cl.wait_event(ev) {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
+        // 一次等待全部事件（in-order 队列），并统一 release 所有 event 句柄
+        cl.wait_events(&events)?;
         for (idx, sptr, off, len) in copies {
             unsafe { ptr::copy_nonoverlapping(sptr, items[idx].dst.add(off), len) };
         }
