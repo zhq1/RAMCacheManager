@@ -251,6 +251,11 @@ class VramfsDaemon(object):
         # 元数据/小文件 RPC 不再与大数据 RPC 抢同一连接；路径不变，软链 target 无需改。
         self.small_mount_state = {}  # name -> {"rsize": int, "lockmode": str}
         self._small_mounted_cache = {}  # name -> (ts, bool)，1s TTL
+        # 大文件并行挂载：_build_hot（编译热文件）覆盖挂载为独立 1MiB 连接——
+        # 尺寸与主挂载相同，目的是独立 TCP 连接/服务线程（编译期大数据流与
+        # 其它流量互不阻塞），而非尺寸分流。
+        self.build_mount_state = {}  # name -> {"rsize": int, "lockmode": str}
+        self._big_mounted_cache = {}  # name -> (ts, bool)，1s TTL
         self.device_info = {}
         self.last_probe = 0.0
         self.stopping = False
@@ -336,6 +341,17 @@ class VramfsDaemon(object):
                 v = sopts.get(k)
                 if v and v != want_small:
                     return "mount_opts_small(%s:%s)" % (sub, ssig)
+        # 编译热文件并行挂载：期望与主挂载实际尺寸一致
+        want_big = str(int(getattr(self, "mount_io_bytes", 0) or self.mount_io_kib() * 1024))
+        for sub in self.big_mount_names():
+            bsig = self.build_mount_opts_signature(sub)
+            if not bsig:
+                continue
+            bopts = dict(x.split("=", 1) for x in bsig.split(",") if "=" in x)
+            for k in ("rsize", "wsize"):
+                v = bopts.get(k)
+                if v and v != want_big:
+                    return "mount_opts_big(%s:%s)" % (sub, bsig)
         return ""
 
     def mount_io_kib(self):
@@ -482,6 +498,121 @@ class VramfsDaemon(object):
         for sub in reversed(self.small_mount_names()):
             self.unmount_small(sub)
 
+    # ---------- build (parallel big-file) helpers ----------
+    def big_mount_names(self):
+        """需要独立 1MiB 并行连接的大文件目录；`WB_VRAM_BIG_MOUNTS` 可覆盖，
+        设为 0/off/空 关闭。默认 `_build_hot`（编译热文件按需灌注目录）。"""
+        raw = os.environ.get("WB_VRAM_BIG_MOUNTS", "_build_hot").strip()
+        if not raw or raw.lower() in ("0", "off", "none", "false"):
+            return []
+        return [x.strip().strip("/") for x in raw.split(",") if x.strip().strip("/")]
+
+    def big_mount_point(self, sub):
+        return os.path.join(self.mount_point, sub)
+
+    def is_big_mounted(self, sub):
+        cache = getattr(self, "_big_mounted_cache", None)
+        if cache is None:
+            cache = self._big_mounted_cache = {}
+        now = time.time()
+        ent = cache.get(sub)
+        if ent is not None and now - ent[0] < 1.0:
+            return ent[1]
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout
+        except Exception:
+            return False
+        ok = (" on %s (nfs" % self.big_mount_point(sub)) in out
+        cache[sub] = (now, ok)
+        return ok
+
+    def build_mount_opts_signature(self, sub):
+        """解析编译热文件并行挂载行里的 rsize/wsize（若已挂载）；未挂载返回空串。"""
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout or ""
+        except Exception:
+            return ""
+        for line in out.splitlines():
+            if (" on %s (nfs" % self.big_mount_point(sub)) in line:
+                import re as _re
+                opts = _re.findall(r"(rsize|wsize)=([0-9]+)", line)
+                return ",".join("%s=%s" % (k, v) for k, v in opts)
+        return ""
+
+    def mount_big(self, sub):
+        """把大文件目录覆盖挂载为独立 1MiB 连接（尺寸同主挂载，回退序列一致）。
+
+        目的是编译期大数据流独占连接/服务线程，与主挂载流量并行；actimeo=2
+        与主挂载一致（cargo/rustc 依赖 mtime 判断增量，不能放大属性缓存）。
+        失败仅记录并返回 False，不影响主挂载。
+        """
+        target = self.big_mount_point(sub)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as e:
+            self.log("编译热文件挂载 %s 前置目录创建失败: %r" % (target, e))
+            return False
+        base_fmt = ("vers=3,proto=tcp,mountport=%d,port=%d,%s,"
+                    "hard,timeo=100,retrans=5,"
+                    "noatime,nodiratime,actimeo=2,nobrowse")
+        lockmodes = (self.mount_lockmode,) if getattr(self, "mount_lockmode", "") in ("locallocks", "nolocks") \
+            else ("locallocks", "nolocks")
+        last_err = ""
+        for lockmode in lockmodes:
+            base = base_fmt % (self.mount_port, self.nfs_port, lockmode)
+            for sz in self.mount_sizes():
+                opts = base + "," + sz
+                try:
+                    r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", target],
+                                       capture_output=True, text=True, timeout=25)
+                except Exception as e:
+                    last_err = repr(e)
+                    continue
+                if r.returncode != 0:
+                    last_err = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
+                    continue
+                time.sleep(0.15)
+                self._big_mounted_cache.pop(sub, None)
+                if self.is_big_mounted(sub):
+                    try:
+                        rsize = int(sz.split(",")[0].split("=")[1])
+                    except Exception:
+                        rsize = 0
+                    self.build_mount_state[sub] = {"rsize": rsize, "lockmode": lockmode}
+                    self.log("编译热文件挂载已建立 %s rsize/wsize=%d %s（独立并行连接）"
+                             % (target, rsize // 1024, lockmode))
+                    return True
+                last_err = "mount_nfs 返回成功但挂载点未出现"
+        self.log("编译热文件挂载失败（不影响主挂载）%s: %s" % (target, last_err))
+        return False
+
+    def unmount_big(self, sub):
+        target = self.big_mount_point(sub)
+        if not self.is_big_mounted(sub):
+            self.build_mount_state.pop(sub, None)
+            return True
+        for cmd in (["/sbin/umount", "-f", target],
+                    ["/usr/sbin/diskutil", "unmount", "force", target]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            self._big_mounted_cache.pop(sub, None)
+            if not self.is_big_mounted(sub):
+                self.build_mount_state.pop(sub, None)
+                return True
+        return False
+
+    def mount_big_all(self):
+        for sub in self.big_mount_names():
+            if not self.is_big_mounted(sub):
+                self.mount_big(sub)
+
+    def unmount_big_all(self):
+        for sub in reversed(self.big_mount_names()):
+            self.unmount_big(sub)
+
     def _mount_idle(self):
         """卷内除易失 `_logs/` 外无打开文件句柄才允许自动重启/重挂。
 
@@ -509,7 +640,8 @@ class VramfsDaemon(object):
         return (" on %s (nfs" % self.mount_point) in out
 
     def unmount(self):
-        # 先卸分流子挂载（叠在主挂载之上），否则主挂载 umount 会因子挂载 EBUSY
+        # 先卸叠加子挂载（分流 + 并行），否则主挂载 umount 会因子挂载 EBUSY
+        self.unmount_big_all()
         self.unmount_small_all()
         if not self.is_mounted():
             return True
@@ -526,8 +658,9 @@ class VramfsDaemon(object):
 
     def mount(self):
         if self.is_mounted():
-            # 主挂载已在（如上一进程遗留）：补齐缺失的小文件分流挂载后返回
+            # 主挂载已在（如上一进程遗留）：补齐缺失的分流/并行挂载后返回
             self.mount_small_all()
+            self.mount_big_all()
             return True
         try:
             os.makedirs(self.mount_point, exist_ok=True)
@@ -567,8 +700,9 @@ class VramfsDaemon(object):
                         except Exception:
                             self.mount_io_bytes = 0
                         self.log("显存卷已挂载 rsize/wsize=%s %s" % (sz.split(",")[0].split("=")[1], lockmode))
-                        # 主挂载就绪后建立小文件分流挂载（_social/_logs → 256KiB 独立连接）
+                        # 主挂载就绪后建立子挂载：小文件分流（256KiB）+ 编译热文件并行（1MiB）
                         self.mount_small_all()
+                        self.mount_big_all()
                         return True
                     last_err = "mount_nfs 返回成功但挂载点未出现"
             self.mount_error = last_err
@@ -876,6 +1010,11 @@ class VramfsDaemon(object):
                               "rsize": int(self.small_mount_state.get(sub, {}).get("rsize") or 0),
                               "mounted": self.is_small_mounted(sub)}
                              for sub in self.small_mount_names()],
+            "build_mounts": [{"sub": sub,
+                              "point": self.big_mount_point(sub),
+                              "rsize": int(self.build_mount_state.get(sub, {}).get("rsize") or 0),
+                              "mounted": self.is_big_mounted(sub)}
+                             for sub in self.big_mount_names()],
             "auto": auto, "manual_mib": manual,
             "quota_mib": (int(self.quota_mib or stats.get("quota_mib") or 0) if enabled else 0),
             "hard_limit_mib": hard,
