@@ -37,9 +37,27 @@ class MountTests(unittest.TestCase):
              mock.patch.object(D.time, "sleep"):
             self.assertTrue(self.d.mount())
         self.assertIn("locallocks", opts[0])
-        self.assertIn("rsize=262144", opts[0])
-        self.assertIn("wsize=262144", opts[0])
+        self.assertIn("rsize=1048576", opts[0])
+        self.assertIn("wsize=1048576", opts[0])
+        self.assertEqual(self.d.mount_io_bytes, 1048576)
         self.assertEqual(self.d.mount_lockmode, "locallocks")
+
+    def test_m03_fallback_size_when_1mib_rejected(self):
+        """M03：1MiB 被内核拒绝时按 512/256/128KiB 逐级回退，并记录实际挂载尺寸。"""
+        opts = []
+        def fake_run(cmd, **kw):
+            o = cmd[cmd.index("-o") + 1]
+            opts.append(o)
+            rc = 1 if "rsize=1048576" in o else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "bad rsize" if rc else "")
+        with mock.patch.object(self.d, "is_mounted", side_effect=[False, True]), \
+             mock.patch.object(self.d, "use_rust", return_value=True), \
+             mock.patch.object(D.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(D.time, "sleep"):
+            self.assertTrue(self.d.mount())
+        self.assertTrue(any("rsize=1048576" in o for o in opts))
+        self.assertIn("rsize=524288", opts[-1])
+        self.assertEqual(self.d.mount_io_bytes, 524288)
 
     def test_m02_fallback_to_nolocks(self):
         opts = []
