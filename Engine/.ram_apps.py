@@ -47,7 +47,42 @@ ARCHIVE_PARENT = os.environ.get("WB_RAM_APPS_ARCHIVE", os.path.join(RAM_HOME, "�
 STATE = os.environ.get("WB_RAM_APPS_STATE", os.path.join(RAM_HOME, "日志", "ram_apps.state"))
 LOG = os.environ.get("WB_RAM_APPS_LOG", os.path.join(RAM_HOME, "日志", "ram_apps.log"))
 PROJECTS_SETTINGS = os.environ.get("WB_RAM_PROJECTS_SETTINGS", os.path.join(RAM_HOME, "projects.json"))
-GO_CACHE_RAM = os.environ.get("WB_RAM_GOCACHE", os.path.join(MNT, "Dev/go-build"))
+
+
+def _go_cache_ram():
+    """GOCACHE 默认目标：显存卷 gocache-local 优先（独享配额+守护驱逐白名单），
+    显存未挂载再退回内存盘 Dev/go-build。可用 WB_RAM_GOCACHE 覆盖。"""
+    vram = (os.environ.get("WB_VRAM_MNT") or os.environ.get("WB_RAM_VRAM_MNT")
+            or "/Volumes/RAMCacheVRAM")
+    if os.path.ismount(vram):
+        return os.path.join(vram, "gocache-local")
+    return os.path.join(MNT, "Dev/go-build")
+
+
+def _target_alive(path):
+    """目标是否落在活着的位置：/Volumes 路径看卷是否挂载，其余看目录存在（可写）。"""
+    if path.startswith("/Volumes/"):
+        vol = path.split("/", 3)[2]
+        return os.path.ismount(os.path.join("/Volumes", vol))
+    return os.path.isdir(path) or os.path.isdir(os.path.dirname(path))
+
+
+def _live_go_cache():
+    """env_block 输出目标：显式覆盖优先，其次按存活探测逐级回退；全死返回 None。"""
+    ov = os.environ.get("WB_RAM_GOCACHE")
+    if ov and _target_alive(ov):
+        return ov
+    for cand in (GO_CACHE_RAM,
+                 os.path.join((os.environ.get("WB_VRAM_MNT")
+                               or os.environ.get("WB_RAM_VRAM_MNT")
+                               or "/Volumes/RAMCacheVRAM"), "gocache-local"),
+                 os.path.join(MNT, "Dev/go-build")):
+        if cand and _target_alive(cand):
+            return cand
+    return None
+
+
+GO_CACHE_RAM = os.environ.get("WB_RAM_GOCACHE", "") or _go_cache_ram()
 ZSHRC = os.path.join(HOME, ".zshrc")
 # Go 官方 env 文件（go env -w 写这里，对所有终端/IDE/后台进程生效，不依赖 shell rc）
 GO_ENV = os.environ.get("WB_GO_ENV_FILE",
@@ -1229,8 +1264,11 @@ def rotate_volatile_logs(dry_run=False):
 
 
 def env_block():
+    tgt = _live_go_cache()
+    if not tgt:
+        return None
     return "\n".join((ENV_BEGIN,
-                      "export GOCACHE=\"%s\"" % GO_CACHE_RAM,
+                      "export GOCACHE=\"%s\"" % tgt,
                       ENV_END)) + "\n"
 
 
@@ -1255,7 +1293,20 @@ def sync_env(install=True):
             out.append(line)
     body = "\n".join(out).rstrip("\n")
     if install:
-        body = (body + "\n\n" if body else "") + env_block().rstrip("\n")
+        blk = env_block()
+        if blk is None:
+            # 目标卷全部未挂载：宁可不写，也不留下死路径（否则 shell/IDE 拿到失效目录）。
+            log("sync_env: GOCACHE 目标卷未挂载，跳过写入避免死路径")
+        else:
+            # 遮蔽治理：受管块之外用户自写的 GOCACHE= 行（zsh 后赋值生效）会覆盖受管值，
+            # 且历史值可能是死卷路径（如旧 ChromeRAMCache）。注释掉保证受管块生效；
+            # WB_RAM_ENV_SHADOW=0 可关闭。已注释行不重复处理，幂等。
+            if os.environ.get("WB_RAM_ENV_SHADOW", "1") != "0":
+                body = "\n".join(
+                    (("# WB_RAM_GOCACHE_OFF %s " % time.strftime("%Y-%m-%d")) + ln
+                     if re.match(r'^\s*(export\s+)?GOCACHE=', ln) else ln)
+                    for ln in body.splitlines())
+            body = (body + "\n\n" if body else "") + blk.rstrip("\n")
     out = body + "\n"
     try:
         with open(ZSHRC, encoding="utf-8") as f:
@@ -1278,7 +1329,12 @@ def sync_go_env(install=True):
         s = ""
     kept = [ln for ln in s.splitlines() if not ln.strip().startswith("GOCACHE=")]
     if install:
-        kept.append("GOCACHE=%s" % GO_CACHE_RAM)
+        tgt = _live_go_cache()
+        if tgt:
+            kept.append("GOCACHE=%s" % tgt)
+        else:
+            # 目标卷未挂载时不写入死路径；GOCACHE 行保持移除状态（走 install=False 同样语义）。
+            log("sync_go_env: GOCACHE 目标卷未挂载，跳过写入避免死路径")
     out = ("\n".join(kept).rstrip("\n") + "\n") if kept else ""
     if out == s:
         return True
@@ -2883,7 +2939,9 @@ def main():
         print(json.dumps(sc.run(dry_run=a.dry_run) if sc else {"ok": False}, ensure_ascii=False))
         return 0
     if a.env:
-        print(env_block().strip())
+        blk = env_block()
+        print(blk.strip() if blk else
+              "# GOCACHE 目标卷未挂载（内存盘/显存卷均离线）：先执行 内存盘.command ensure 再取 env")
         return 0
     if a.daemon:
         return daemon()

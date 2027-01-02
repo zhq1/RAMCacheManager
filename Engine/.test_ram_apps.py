@@ -219,6 +219,8 @@ class TestRamAppsBehavior(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         base = self.tmp.name
         self.m = self.mod
+        # 隔离宿主可能设置的 GOCACHE 覆盖，保证 _live_go_cache 判定封闭
+        self._env_gocache = os.environ.pop("WB_RAM_GOCACHE", None)
         self.m.HOME = base
         self.m.RAM_ROOT = os.path.join(base, "ram_apps")
         self.m.BACK_ROOT = os.path.join(base, "backing")
@@ -246,6 +248,8 @@ class TestRamAppsBehavior(unittest.TestCase):
         self.m.TARGETS = [self.t]
 
     def tearDown(self):
+        if self._env_gocache is not None:
+            os.environ["WB_RAM_GOCACHE"] = self._env_gocache
         self.tmp.cleanup()
 
     def test_b01_migrate_flush_change_rollback(self):
@@ -409,6 +413,81 @@ class TestRamAppsBehavior(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(t["ram"], "a.log")), "guard 应回灌 RAM")
         finally:
             m.ensure_target = orig_ensure
+
+    def test_b11_env_sync_never_writes_dead_target(self):
+        """B11：目标卷未挂载时 sync_env/sync_go_env 不得写入死路径。"""
+        m = self.m
+        dead = "/Volumes/WB_FakeVol/go-build"  # 任何机器都不会挂载的假卷
+        saved = (m.GO_CACHE_RAM, m.MNT, os.environ.get("WB_VRAM_MNT"))
+        # 把回退链全部候选（覆盖值/显存卷/内存盘）都置死，确保"无活目标"
+        m.GO_CACHE_RAM = dead
+        m.MNT = "/Volumes/WB_FakeVol2"
+        os.environ["WB_VRAM_MNT"] = "/Volumes/WB_FakeVol"
+        try:
+            self.assertIsNone(m.env_block())
+            self.assertTrue(m.sync_env(True))
+            with open(m.ZSHRC, encoding="utf-8") as f:
+                self.assertNotIn(m.ENV_BEGIN, f.read())
+            self.assertTrue(m.sync_go_env(True))
+            if os.path.exists(m.GO_ENV):
+                with open(m.GO_ENV, encoding="utf-8") as f:
+                    self.assertNotIn("GOCACHE", f.read(), "目标死时不得写入 go env 文件")
+        finally:
+            m.GO_CACHE_RAM, m.MNT, env_vram = saved
+            if env_vram is None:
+                os.environ.pop("WB_VRAM_MNT", None)
+            else:
+                os.environ["WB_VRAM_MNT"] = env_vram
+
+    def test_b12_env_sync_shadows_user_gocache_lines(self):
+        """B12：受管块之外的用户 GOCACHE= 行（可能是死卷历史值）注释掉，保证受管块生效。"""
+        m = self.m
+        with open(m.ZSHRC, "w", encoding="utf-8") as f:
+            f.write('export GOCACHE="/Volumes/WB_FakeVol/go-build"\n')
+            f.write("export EDITOR=vim\n")
+        self.assertTrue(m.sync_env(True))
+        with open(m.ZSHRC, encoding="utf-8") as f:
+            s = f.read()
+        self.assertEqual(s.count(m.ENV_BEGIN), 1)
+        self.assertEqual(s.count("WB_RAM_GOCACHE_OFF"), 1, "用户死路径行应被注释一次")
+        self.assertEqual(s.count("\nexport GOCACHE="), 1, "全文件只允许受管块内 1 行生效")
+        self.assertIn("export EDITOR=vim", s, "无关行不得动")
+        self.assertTrue(m.sync_env(True), "二次写入必须幂等")
+        with open(m.ZSHRC, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("WB_RAM_GOCACHE_OFF"), 1)
+        # 撤销：块移除后注释行保留（只撤销受管值，不恢复死值）
+        self.assertTrue(m.sync_env(False))
+        with open(m.ZSHRC, encoding="utf-8") as f:
+            s2 = f.read()
+        self.assertNotIn(m.ENV_BEGIN, s2)
+        self.assertIn("WB_RAM_GOCACHE_OFF", s2)
+        for ln in s2.splitlines():
+            if "WB_FakeVol" in ln:
+                self.assertTrue(ln.lstrip().startswith("#"),
+                                "死路径只允许存在于注释行: %s" % ln)
+
+    def test_b13_go_env_dead_target_stripped_not_written(self):
+        """B13：go env 文件历史死值必须被移除而非保留/复写。"""
+        m = self.m
+        with open(m.GO_ENV, "w", encoding="utf-8") as f:
+            f.write("GOCACHE=/Volumes/WB_FakeVol/go-build\n")
+        self.assertTrue(m.sync_go_env(False))
+        with open(m.GO_ENV, encoding="utf-8") as f:
+            self.assertNotIn("GOCACHE", f.read())
+        saved = (m.GO_CACHE_RAM, m.MNT, os.environ.get("WB_VRAM_MNT"))
+        m.GO_CACHE_RAM = "/Volumes/WB_FakeVol/go-build"
+        m.MNT = "/Volumes/WB_FakeVol2"
+        os.environ["WB_VRAM_MNT"] = "/Volumes/WB_FakeVol"
+        try:
+            self.assertTrue(m.sync_go_env(True))
+            with open(m.GO_ENV, encoding="utf-8") as f:
+                self.assertNotIn("GOCACHE", f.read(), "目标死时不得写入")
+        finally:
+            m.GO_CACHE_RAM, m.MNT, env_vram = saved
+            if env_vram is None:
+                os.environ.pop("WB_VRAM_MNT", None)
+            else:
+                os.environ["WB_VRAM_MNT"] = env_vram
 
 
 class TestSensitiveLocalState(unittest.TestCase):

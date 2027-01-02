@@ -547,10 +547,12 @@ def daemon(interval=60):
     last_hot = 0.0
     last_browser = 0.0
     last_vlog = 0.0
+    last_pg = 0.0
     hot_roots = []
     hot_interval = max(4.0, float(os.environ.get("WB_BUILD_HOT_INTERVAL", "8")))
     browser_interval = max(8.0, float(os.environ.get("WB_BROWSER_CACHE_INTERVAL", "20")))
     vlog_interval = max(10.0, float(os.environ.get("WB_VRAM_LOGS_INTERVAL", "30")))
+    pg_interval = max(60.0, float(os.environ.get("WB_PATH_GUARD_INTERVAL", "600")))
     while running[0]:
         now = time.time()
         try:
@@ -624,6 +626,18 @@ def daemon(interval=60):
             except Exception as e:
                 sys.stderr.write("[coordinator] vram_logs: %s\n" % e)
             last_vlog = now
+        # 路径守卫：shell rc / Go env 里指向已消失卷的死路径自动迁移（备份+幂等，白名单变量）
+        if os.environ.get("WB_PATH_GUARD", "1") != "0" and now - last_pg >= pg_interval:
+            try:
+                _pg = _cached_mod("wb_path_guard", ".ram_path_guard.py")
+                _pg_rep = _pg.run_once()
+                if _pg_rep.get("fixed"):
+                    sys.stderr.write("[coordinator] path_guard fixed %d: %s\n" % (
+                        len(_pg_rep["fixed"]),
+                        "; ".join("%s->%s" % (f["var"], f["new"]) for f in _pg_rep["fixed"])))
+            except Exception as e:
+                sys.stderr.write("[coordinator] path_guard: %s\n" % e)
+            last_pg = now
         for _ in range(1):
             if not running[0]:
                 break
