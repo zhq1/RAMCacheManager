@@ -308,22 +308,20 @@ class VramfsDaemon(object):
         return ""
 
     def _mount_idle(self):
-        """卷内当前无任何打开文件句柄才允许自动重启/重挂，避免打断运行中任务。"""
-        try:
-            import importlib.util as _ilu
-            p = os.path.join(self.repo, "Engine", ".ram_lsof.py")
-            spec = _ilu.spec_from_file_location("wb_vd_lsof", p)
-            lf = _ilu.module_from_spec(spec)
-            spec.loader.exec_module(lf)
-            cnt = lf.count_under(self.mount_point)
-            if cnt >= 0:
-                return cnt == 0
-        except Exception:
-            pass
+        """卷内除易失 `_logs/` 外无打开文件句柄才允许自动重启/重挂。
+
+        `_logs/` 是本软件自身与日志守护持续写入的可重建日志；若把这些句柄计入占用，
+        每次二进制升级都会因自身日志而永远等待空闲，无法自动生效。
+        """
         try:
             r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", self.mount_point],
                                capture_output=True, text=True, timeout=8)
-            return len((r.stdout or "").splitlines()) <= 1
+            if r.returncode != 0:
+                return False
+            lines = (r.stdout or "").splitlines()
+            if not lines:
+                return True
+            return not any("/_logs/" not in l for l in lines[1:])
         except Exception:
             return False
 

@@ -1506,6 +1506,27 @@ class DaemonBackendTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_d03_mount_idle_ignores_self_logs_only(self):
+        """D03：显存卷空闲判定忽略软件自身 _logs 句柄，但其它路径占用仍阻止热重启。"""
+        from unittest import mock
+        dmod, d, tmp = self._daemon()
+        import shutil
+        hdr = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+        try:
+            with mock.patch.object(dmod.subprocess, "run") as run:
+                run.return_value = mock.MagicMock(
+                    returncode=0,
+                    stdout=hdr + "Electron 1 apple 42w REG 26,3 10 1 /Volumes/RAMCacheVRAM/_logs/a.log\n")
+                self.assertTrue(d._mount_idle())
+                run.return_value = mock.MagicMock(
+                    returncode=0,
+                    stdout=hdr + "WeChat 2 apple 5w REG 26,3 10 2 /Volumes/RAMCacheVRAM/_social/b.dat\n")
+                self.assertFalse(d._mount_idle())
+                run.return_value = mock.MagicMock(returncode=1, stdout="")
+                self.assertFalse(d._mount_idle())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class ReadPipelineAndZeroTests(unittest.TestCase):
     """Z01–Z04：有序读流水线（O1）与写锁外补零（O2）回归。"""
