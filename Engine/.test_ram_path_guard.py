@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD_PY = os.path.join(ROOT, "Engine", ".ram_path_guard.py")
@@ -139,6 +140,27 @@ class TestPathGuard(unittest.TestCase):
         self.assertEqual(len(rep["fixed"]), 1)
         self.assertIn("ts", rep)
         self.assertTrue(rep["scanned"])
+
+    def test_g8_fallback_migration_triggers_apps_cleanup(self):
+        """G8：显存离线 → GOCACHE 迁到内存盘回退目标时，立即触发回退清理；干跑/非回退不触发。"""
+        self.m.VRAM_MNT = DEAD  # 显存卷离线
+        ram = os.path.join(self.tmp.name, "ram")
+        os.makedirs(ram, exist_ok=True)
+        self.m.RAM_MNT = ram
+        cb = mock.Mock(return_value={"go-build": {"deleted_files": 2}})
+        self.write(self.rc, 'export GOCACHE="%s/go-build"\n' % DEAD)
+        rep = self.m.run_once(apps_clean=cb)
+        self.assertEqual(cb.call_count, 1, "迁到内存盘回退目标后应立刻收紧清理")
+        self.assertEqual(rep["fallback_clean"], cb.return_value)
+        self.assertIn(os.path.join(ram, "Dev", "go-build"), rep["fixed"][0]["new"])
+        # 幂等复跑不再触发
+        rep2 = self.m.run_once(apps_clean=cb)
+        self.assertEqual(cb.call_count, 1)
+        self.assertNotIn("fallback_clean", rep2)
+        # 干跑不触发
+        self.write(self.rc, 'export GOCACHE="%s/go-build"\n' % DEAD)
+        self.m.run_once(dry_run=True, apps_clean=cb)
+        self.assertEqual(cb.call_count, 1, "干跑不得触发真实清理")
 
 
 if __name__ == "__main__":

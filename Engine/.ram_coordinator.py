@@ -635,6 +635,10 @@ def daemon(interval=60):
                     sys.stderr.write("[coordinator] path_guard fixed %d: %s\n" % (
                         len(_pg_rep["fixed"]),
                         "; ".join("%s->%s" % (f["var"], f["new"]) for f in _pg_rep["fixed"])))
+                _gb = ((_pg_rep.get("fallback_clean") or {}).get("go-build") or {})
+                if _gb.get("deleted_files"):
+                    sys.stderr.write("[coordinator] path_guard fallback clean: %s\n" % json.dumps(
+                        _gb, ensure_ascii=False))
             except Exception as e:
                 sys.stderr.write("[coordinator] path_guard: %s\n" % e)
             last_pg = now

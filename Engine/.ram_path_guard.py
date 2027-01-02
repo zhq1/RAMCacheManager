@@ -179,14 +179,37 @@ def fix(findings, dry_run=False):
     return fixed, skipped, backups
 
 
-def run_once(dry_run=False, home=None):
-    """扫描+修复+写状态，返回报告 dict。幂等：修复后重复运行为零动作。"""
+def _apps_go_cache_cleanup():
+    """迁移到内存盘回退目标后立即收紧清理一次（延迟导入 apps，best-effort）。"""
+    try:
+        import importlib.util as _ilu
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ram_apps.py")
+        sp = _ilu.spec_from_file_location("wb_apps_guardclean", p)
+        m = _ilu.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m._go_cache_cleanup()
+    except Exception as e:
+        return {"error": repr(e)}
+
+
+def run_once(dry_run=False, home=None, apps_clean=None):
+    """扫描+修复+回退清理+写状态，返回报告 dict。幂等：修复后重复运行为零动作。"""
     paths = shell_files(home)
     findings = scan(paths)
     fixed, skipped, backups = fix(findings, dry_run=dry_run) if findings else ([], [], [])
     rep = {"ts": time.time(), "dry_run": bool(dry_run),
            "scanned": paths, "dead": findings,
            "fixed": fixed, "skipped": skipped, "backups": backups}
+    # 显存卷离线、GOCACHE 迁到内存盘回退目录时，立即做一次收紧清理，
+    # 避免下次编译直接写爆共享内存盘（120s 守护快检接棒后续清理）。
+    if not dry_run and fixed and any(
+            f["var"] == "GOCACHE" and f["new"].startswith(RAM_MNT.rstrip("/") + "/")
+            for f in fixed):
+        cb = apps_clean if apps_clean is not None else _apps_go_cache_cleanup
+        try:
+            rep["fallback_clean"] = cb()
+        except Exception as e:
+            rep["fallback_clean"] = {"error": repr(e)}
     if not dry_run:
         try:
             os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)

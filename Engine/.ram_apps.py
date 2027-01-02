@@ -83,6 +83,54 @@ def _live_go_cache():
 
 
 GO_CACHE_RAM = os.environ.get("WB_RAM_GOCACHE", "") or _go_cache_ram()
+# 显存离线回退内存盘时的自动清理阈值：共享内存盘仅 ~88MiB，回退缓存必须收紧
+GO_CACHE_VRAM_CAP_MIB = float(os.environ.get("WB_RAM_GOCACHE_VRAM_CAP_MIB", "384"))
+GO_CACHE_VRAM_TTL_H = float(os.environ.get("WB_RAM_GOCACHE_VRAM_TTL_H", "24"))
+GO_CACHE_FALLBACK_CAP_MIB = float(os.environ.get("WB_RAM_GOCACHE_FALLBACK_CAP_MIB", "24"))
+GO_CACHE_FALLBACK_TTL_H = float(os.environ.get("WB_RAM_GOCACHE_FALLBACK_TTL_H", "6"))
+GO_CACHE_FALLBACK_VOL_RATIO = float(os.environ.get("WB_RAM_GOCACHE_FALLBACK_VOL_RATIO", "0.30"))
+GO_CACHE_FALLBACK_FREE_RATIO = float(os.environ.get("WB_RAM_GOCACHE_FALLBACK_FREE_RATIO", "0.25"))
+
+
+def _is_go_cache_fallback(path):
+    """GOCACHE 是否落在内存盘回退目录（显存卷离线后的 Dev/go-build）。"""
+    try:
+        mnt = os.path.abspath(MNT)
+        p = os.path.abspath(path)
+        return p == mnt or p.startswith(mnt + os.sep)
+    except Exception:
+        return False
+
+
+def _go_cache_cleanup(dry_run=False):
+    """GOCACHE 自动清理：显存在线用宽限额度；显存离线回退内存盘时按卷容量
+    动态压缩上限 + 老化清理 + 低可用水位提前释放，防止写爆共享内存盘。"""
+    p = _live_go_cache()
+    if not p or not os.path.isdir(p):
+        return {}
+    fallback = _is_go_cache_fallback(p)
+    age_h = GO_CACHE_FALLBACK_TTL_H if fallback else GO_CACHE_VRAM_TTL_H
+    cap = GO_CACHE_FALLBACK_CAP_MIB if fallback else GO_CACHE_VRAM_CAP_MIB
+    need_free = 0.0
+    if fallback:
+        try:
+            st = os.statvfs(p)
+            total = st.f_blocks * st.f_frsize / 1048576.0
+            free = st.f_bavail * st.f_frsize / 1048576.0
+            cap = min(GO_CACHE_FALLBACK_CAP_MIB, max(4.0, total * GO_CACHE_FALLBACK_VOL_RATIO))
+            if total > 0 and free / total < GO_CACHE_FALLBACK_FREE_RATIO:
+                need_free = max(1.0, total * GO_CACHE_FALLBACK_FREE_RATIO - free + 2.0)
+                age_h = min(age_h, 2.0)
+        except OSError:
+            cap = GO_CACHE_FALLBACK_CAP_MIB
+    d, mb = clean_target({"ram": p, "max_age_hours": age_h, "max_mib": cap},
+                         dry_run=dry_run, need_free_mib=need_free)
+    if d:
+        return {"go-build": {"deleted_files": d, "freed_mib": mb,
+                             "fallback": fallback, "cap_mib": round(cap, 1), "ttl_h": age_h}}
+    return {}
+
+
 ZSHRC = os.path.join(HOME, ".zshrc")
 # Go 官方 env 文件（go env -w 写这里，对所有终端/IDE/后台进程生效，不依赖 shell rc）
 GO_ENV = os.environ.get("WB_GO_ENV_FILE",
@@ -1145,12 +1193,9 @@ def clean_all(dry_run=False, only_names=None):
         d, mb = clean_target(t, dry_run=dry_run)
         if d:
             res[t["name"]] = {"deleted_files": d, "freed_mib": mb}
-    # go-build 增量缓存（不 symlink，单独按容量/老化清理）
-    if (not only_names or "go-build" in only_names) and os.path.isdir(GO_CACHE_RAM):
-        tmp_t = {"ram": GO_CACHE_RAM, "max_age_hours": 24.0, "max_mib": 384}
-        d, mb = clean_target(tmp_t, dry_run=dry_run)
-        if d:
-            res["go-build"] = {"deleted_files": d, "freed_mib": mb}
+    # go-build 增量缓存（动态判定显存/内存盘回退，按卷容量+老化自动清理）
+    if not only_names or "go-build" in only_names:
+        res.update(_go_cache_cleanup(dry_run=dry_run))
     if not only_names:
         res.update(_clean_auto_clean_identities(acfg, dry_run=dry_run))
     return res
@@ -1201,6 +1246,10 @@ def smart_clean_all():
         if d:
             res[t["name"]] = {"deleted_files": d, "freed_mib": mb,
                               "hotspot": t["key"] in hot_rank}
+    gc = _go_cache_cleanup()
+    if gc:
+        res.update(gc)
+        log("SMART_CLEAN_GOCACHE %s" % json.dumps(gc, ensure_ascii=False))
     if res:
         log("SMART_CLEAN level=%s age=%.1fh factor=%.2f hotspot=%s %s"
             % (level, age_h, cap_factor, sorted(hot_rank), json.dumps(res, ensure_ascii=False)))
@@ -2820,6 +2869,15 @@ def daemon():
                     rotate_volatile_logs()
                 except Exception as e:
                     log("VOLATILE_ROTATE_ERR %r" % e)
+            # 显存离线回退内存盘时，回退缓存每 120s 收紧清理（共享内存盘余量仅 ~40MiB）
+            if now - last_volatile >= 120:
+                try:
+                    if _is_go_cache_fallback(_live_go_cache() or ""):
+                        _gc = _go_cache_cleanup()
+                        if _gc:
+                            log("GOCACHE_FALLBACK_CLEAN %s" % json.dumps(_gc, ensure_ascii=False))
+                except Exception as e:
+                    log("GOCACHE_CLEAN_ERR %r" % e)
             # 内核级 I/O 每 2s 采样（1s 循环粒度，不受 TICK=5 的重任务节流影响）
             if now - last_kernel >= KERNEL_INTERVAL:
                 kernel_tick()

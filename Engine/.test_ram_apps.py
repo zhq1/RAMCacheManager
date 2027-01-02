@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APPS_PY = os.path.join(ROOT, "Engine", ".ram_apps.py")
@@ -488,6 +489,112 @@ class TestRamAppsBehavior(unittest.TestCase):
                 os.environ.pop("WB_VRAM_MNT", None)
             else:
                 os.environ["WB_VRAM_MNT"] = env_vram
+
+    def _setup_fallback_cache(self, count=8, size=1048576, age_sec=0):
+        """构造显存离线、GOCACHE 回退内存盘的场景，返回 (m, 回退目录, 文件列表)。"""
+        m = self.m
+        ram = tempfile.mkdtemp(prefix="ramfb_", dir=self.tmp.name)
+        go = os.path.join(ram, "Dev", "go-build")
+        os.makedirs(go, exist_ok=True)
+        saved = (m.GO_CACHE_RAM, m.MNT, os.environ.get("WB_VRAM_MNT"),
+                 m.GO_CACHE_FALLBACK_CAP_MIB, m.GO_CACHE_FALLBACK_TTL_H)
+        m.GO_CACHE_RAM = "/Volumes/WB_FakeVol/gocache-local"  # 显存卷离线
+        m.MNT = ram
+        os.environ["WB_VRAM_MNT"] = "/Volumes/WB_FakeVol"
+        paths = []
+        past = time.time() - age_sec
+        for i in range(count):
+            p = os.path.join(go, "cache-%02d" % i)
+            with open(p, "wb") as f:
+                f.write(b"x" * size)
+            if age_sec:
+                os.utime(p, (past, past))
+            paths.append(p)
+        self.addCleanup(lambda: self._restore_fallback(saved))
+        return m, go, paths
+
+    def _restore_fallback(self, saved):
+        m = self.m
+        m.GO_CACHE_RAM, m.MNT, env_vram, cap, ttl = saved
+        if env_vram is None:
+            os.environ.pop("WB_VRAM_MNT", None)
+        else:
+            os.environ["WB_VRAM_MNT"] = env_vram
+        m.GO_CACHE_FALLBACK_CAP_MIB, m.GO_CACHE_FALLBACK_TTL_H = cap, ttl
+
+    def test_b14_fallback_go_cache_cleanup_cap_ttl_and_high_water(self):
+        """B14：显存离线回退内存盘 → 按动态上限/老化清理，低水位加码，干跑不删。"""
+        m, go, paths = self._setup_fallback_cache(count=8, age_sec=40000)
+        m.GO_CACHE_FALLBACK_TTL_H = 1000.0  # 隔离 TTL，单测容量上限
+        m.GO_CACHE_FALLBACK_CAP_MIB = 3.0
+        self.assertEqual(m._live_go_cache(), go)
+        self.assertTrue(m._is_go_cache_fallback(go))
+        dry = m._go_cache_cleanup(dry_run=True)
+        self.assertGreater(dry["go-build"]["deleted_files"], 0, "干跑应报告待删")
+        self.assertEqual(len([p for p in paths if os.path.exists(p)]), 8, "干跑不得真实删除")
+        res = m._go_cache_cleanup()
+        gb = res["go-build"]
+        self.assertTrue(gb["fallback"])
+        self.assertEqual(gb["cap_mib"], 3.0)
+        self.assertGreaterEqual(gb["deleted_files"], 5)
+        remain = [p for p in paths if os.path.exists(p)]
+        self.assertLessEqual(len(remain), 3, "回退缓存应压到动态上限内")
+        # 低可用水位（<25%）：额外释放，几乎清空回退缓存
+        m2, go2, paths2 = self._setup_fallback_cache(count=6, age_sec=40000)
+        m2.GO_CACHE_FALLBACK_TTL_H = 1000.0
+        m2.GO_CACHE_FALLBACK_CAP_MIB = 3.0
+        st = types.SimpleNamespace(f_blocks=88 * 1024, f_bavail=4 * 1024, f_frsize=1024)
+        with mock.patch("os.statvfs", return_value=st):
+            res2 = m2._go_cache_cleanup()
+        self.assertEqual(res2["go-build"]["deleted_files"], 6, "低水位应额外释放到安全线")
+        self.assertEqual([p for p in paths2 if os.path.exists(p)], [])
+
+    def test_b15_vram_online_no_fallback_cleanup(self):
+        """B15：显存在线目标不按内存盘回退阈值清理，新鲜缓存不动。"""
+        m = self.m
+        vram = os.path.join(self.tmp.name, "vram_online")
+        go = os.path.join(vram, "gocache-local")
+        os.makedirs(go, exist_ok=True)
+        saved = (m.GO_CACHE_RAM, m.MNT, os.environ.get("WB_VRAM_MNT"))
+        m.GO_CACHE_RAM = go
+        m.MNT = os.path.join(self.tmp.name, "ramfb2")
+        os.environ["WB_VRAM_MNT"] = vram
+        try:
+            self.assertEqual(m._live_go_cache(), go)
+            self.assertFalse(m._is_go_cache_fallback(go))
+            p = os.path.join(go, "fresh")
+            with open(p, "wb") as f:
+                f.write(b"x" * 4096)
+            self.assertEqual(m._go_cache_cleanup(), {}, "新鲜显存缓存不得清理")
+            self.assertTrue(os.path.exists(p))
+        finally:
+            m.GO_CACHE_RAM, m.MNT, env_vram = saved
+            if env_vram is None:
+                os.environ.pop("WB_VRAM_MNT", None)
+            else:
+                os.environ["WB_VRAM_MNT"] = env_vram
+
+    def test_b16_smart_and_manual_clean_include_fallback(self):
+        """B16：smart_clean_all 与 clean_all 都纳入回退缓存清理（此前完全遗漏）。"""
+        m, go, paths = self._setup_fallback_cache(count=6)
+        m.GO_CACHE_FALLBACK_TTL_H = 1000.0
+        m.GO_CACHE_FALLBACK_CAP_MIB = 2.0
+        saved_targets = m.TARGETS
+        m.TARGETS = []
+        try:
+            r1 = m.smart_clean_all()
+            self.assertIn("go-build", r1, "守护智能清理必须包含回退缓存")
+            self.assertTrue(r1["go-build"]["fallback"])
+            self.assertLessEqual(len([p for p in paths if os.path.exists(p)]), 2)
+            # 再灌入超出上限，验证手动 clean_all(only_names={'go-build'}) 也生效
+            for i in range(4):
+                with open(os.path.join(go, "manual-%d" % i), "wb") as f:
+                    f.write(b"x" * 1048576)
+            r2 = m.clean_all(only_names={"go-build"})
+            self.assertIn("go-build", r2)
+            self.assertLessEqual(len(os.listdir(go)), 2, "手动清理应同样收紧到上限")
+        finally:
+            m.TARGETS = saved_targets
 
 
 class TestSensitiveLocalState(unittest.TestCase):
