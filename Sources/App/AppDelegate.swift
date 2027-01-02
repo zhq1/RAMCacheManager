@@ -106,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onCleanAll: { [weak self] in self?.confirmCleanAll() },
             onOpenShared: { [weak self] in self?.openShared() },
             onRestart: { [weak self] in self?.restartPanel() },
+            onRestartAll: { [weak self] in self?.restartAll() },
             onQuit: { [weak self] in self?.userQuit() }
         )
         let w = NSWindow(
@@ -166,6 +167,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let restart = NSMenuItem(title: "重启面板", action: #selector(restartPanel), keyEquivalent: "r")
         restart.target = self
         menu.addItem(restart)
+        let restartAll = NSMenuItem(title: "重启所有（含显存盘）", action: #selector(restartAll), keyEquivalent: "")
+        restartAll.target = self
+        menu.addItem(restartAll)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "退出（停止全部守护）", action: #selector(quitApp), keyEquivalent: "q"))
         // 不赋给 statusItem.menu：否则左键会被系统菜单吞掉，无法触发图标点击
@@ -302,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onCleanAll: { [weak self] in self?.confirmCleanAll() },
             onOpenShared: { [weak self] in self?.openShared() },
             onRestart: { [weak self] in self?.restartPanel() },
+            onRestartAll: { [weak self] in self?.restartAll() },
             onQuit: { [weak self] in self?.userQuit() }
         )
         let size = restoreSize()
@@ -469,19 +474,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 假死/显示异常时一键重启：保存位置尺寸后退出；手动启动场景由 open -n 兜底。
+    /// 重启脚本：轮询等待旧 App 进程完全退出后再 `open -n` 拉起（最多等 60 秒）。
+    /// 旧实现固定等待 1.5 秒后检查旧进程，若退出流程里 stopAll/flush 耗时超过 1.5 秒，
+    /// 脚本会误判旧进程仍在并直接放弃重开，App 退出后不再回来。
+    static let relaunchScript = "n=0; while [ \"$n\" -lt 120 ] && /usr/bin/pgrep -f 'RAMCacheManager.app/Contents/MacOS/RAMCacheManager' >/dev/null 2>&1; do n=$((n+1)); sleep 0.5; done; /usr/bin/open -n \"$1\""
+
+    /// 启动等待旧进程退出后重新打开 App 的守护脚本（参数：App 路径）。
+    private func spawnRelaunchAfterExit() {
+        let appPath = Bundle.main.bundleURL.path
+        let proc = Process()
+        proc.launchPath = "/bin/sh"
+        proc.arguments = ["-c", Self.relaunchScript, "wb-relaunch", appPath]
+        try? proc.run()
+    }
+
+    /// 假死/显示异常时一键重启：保存位置尺寸后退出，等待旧进程完全退出后由延迟脚本重新 open -n。
     @objc func restartPanel() {
         let ud = UserDefaults.standard
         persistPanelFrameNow()
         ud.synchronize()
-        let appPath = Bundle.main.bundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
-        let script = "sleep 1.5; /usr/bin/pgrep -f 'RAMCacheManager.app/Contents/MacOS/RAMCacheManager' >/dev/null 2>&1 && exit 0; "
-            + "/usr/bin/open -n '\(appPath)'"
-        let proc = Process()
-        proc.launchPath = "/bin/sh"
-        proc.arguments = ["-c", script]
-        try? proc.run()
+        spawnRelaunchAfterExit()
         userQuit()
+    }
+
+    /// 重启所有（含显存盘）：先以管理员权限重启显存卷 root 守护（服务进程与挂载重建，
+    /// 清空显存卷易失缓存并短暂中断占用显存卷的程序），成功后重启面板与全部托管守护。
+    @objc func restartAll() {
+        let alert = NSAlert()
+        alert.messageText = "重启所有（含显存盘）？"
+        alert.informativeText = "将请求一次管理员授权重启显存卷守护：清空显存卷内易失缓存并短暂中断占用显存卷的程序，随后重启面板与全部托管守护。"
+        alert.addButton(withTitle: "重启所有")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        VramVolumeModel.shared.restartDaemon { [weak self] ok, msg in
+            if ok {
+                self?.restartPanel()
+            } else {
+                let a = NSAlert()
+                a.messageText = "显存卷未重启"
+                a.informativeText = msg
+                a.runModal()
+            }
+        }
     }
 
     @objc private func showWindow() {

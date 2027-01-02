@@ -342,6 +342,59 @@ final class VramVolumeModel: ObservableObject {
         }
     }
 
+    /// 重启所有（含显存盘）：以一次管理员授权 `launchctl kickstart -k system/local.wb.ram-vramfs`
+    /// 重启显存卷 root 守护（服务进程用最新二进制重建 + 重新挂载卷，清空卷内易失缓存）。
+    /// 完成后主线程回调 (ok, 说明)；失败不改动显存盘状态。
+    func restartDaemon(completion: @escaping (Bool, String) -> Void) {
+        guard !installing else {
+            completion(false, "显存卷守护正在更新中，请稍候")
+            return
+        }
+        installing = true
+        message = "正在请求管理员授权重启显存卷守护…"
+        let apple = "do shell script \"/bin/launchctl kickstart -k system/local.wb.ram-vramfs\" with administrator privileges"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", apple]
+            let pipe = Pipe()
+            p.standardError = pipe
+            p.standardOutput = pipe
+            var ok = false
+            var outText = ""
+            do {
+                try p.run()
+                p.waitUntilExit()
+                ok = p.terminationStatus == 0
+                let d = pipe.fileHandleForReading.readDataToEndOfFile()
+                outText = String(data: d, encoding: .utf8) ?? ""
+            } catch {
+                outText = "\(error)"
+            }
+            DispatchQueue.main.async {
+                self?.installing = false
+                let t = outText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if ok {
+                    self?.message = "显存卷守护已重启"
+                    completion(true, "显存卷守护已重启")
+                } else {
+                    let msg: String
+                    if t.contains("User canceled") || t.contains("用户取消") || t.contains("-128") {
+                        msg = "已取消授权：未重启显存卷守护"
+                    } else if t.contains("Brokered program policy check") || t.contains("policy check unavailable") {
+                        msg = "授权代理不可用：请在终端执行 sudo launchctl kickstart -k system/local.wb.ram-vramfs"
+                    } else {
+                        msg = "显存卷守护重启未完成：\(t.isEmpty ? "未知错误" : String(t.prefix(120)))"
+                    }
+                    self?.message = msg
+                    completion(false, msg)
+                }
+                self?.lastSignature = ""
+                self?.refresh()
+            }
+        }
+    }
+
     // MARK: - 状态读取
 
     private static func num(_ j: [String: Any], _ k: String) -> Double {

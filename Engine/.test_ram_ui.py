@@ -122,7 +122,7 @@ class TestRamUiContracts(RamUiTestBase):
         # L05 菜单栏图标辅助描述与 6 个菜单项逐项
         self.assertIn('accessibilityDescription: "内存盘"', ad)
         self.assertNotIn('"RAM Cache"', ad)
-        for title in ("显示主窗口", "关闭常驻桌面空间", "开启常驻桌面空间", "状态栏悬浮显示/隐藏", "重启面板", "退出（停止全部守护）"):
+        for title in ("显示主窗口", "关闭常驻桌面空间", "开启常驻桌面空间", "状态栏悬浮显示/隐藏", "重启面板", "重启所有（含显存盘）", "退出（停止全部守护）"):
             self.assertIn('"' + title + '"', ad)
         # 编译产物确认长文案落盘（Swift 短字符串内联优化，短串不以连续 UTF-8 落盘）
         with open(BIN, "rb") as f:
@@ -7454,6 +7454,52 @@ class TestVramVolumeIntegrationAndChromeHealContracts(unittest.TestCase):
         # help 文案：五类口径 + ⑤ 显存盘⇄盘说明
         self.assertIn("读写五类口径分开统计", core)
         self.assertIn("⑤ 显存盘 ⇄ 真实磁盘读写", core)
+
+    def test_u197_restart_panel_waits_exit_and_restart_all_includes_vram(self):
+        """U197：重启面板等旧进程退出后再 open（消除 1.5s 竞争）；新增重启所有（含显存盘）菜单/面板/设置入口与授权重启显存守护。"""
+        ad = read(os.path.join(SOURCES, "App", "AppDelegate.swift"))
+        core = read(SRC)
+        cv = read(CONTENTVIEW)
+        vv = read(os.path.join(SOURCES, "App", "VramVolume.swift"))
+        # 1) 重启脚本：轮询等待旧进程退出后再 open -n，删除固定 1.5s + pgrep 命中即退出的旧写法
+        for needle in ("static let relaunchScript",
+                       "while [ \\\"$n\\\" -lt 120 ]",
+                       "pgrep -f 'RAMCacheManager.app/Contents/MacOS/RAMCacheManager'",
+                       "sleep 0.5",
+                       "/usr/bin/open -n \\\"$1\\\"",
+                       "func spawnRelaunchAfterExit()",
+                       "\"wb-relaunch\", appPath"):
+            self.assertIn(needle, ad, needle)
+        self.assertNotIn("sleep 1.5", ad)
+        self.assertNotIn(">/dev/null 2>&1 && exit 0", ad)
+        panel = ad[ad.index("func restartPanel()"):ad.index("func restartAll()")]
+        self.assertIn("spawnRelaunchAfterExit()", panel)
+        self.assertIn("userQuit()", panel)
+        self.assertNotIn("/bin/sh", panel)
+        # 2) 重启所有：确认弹窗 + 管理员授权重启显存守护 + 成功后重启面板
+        allseg = ad[ad.index("func restartAll()"):ad.index("@objc private func showWindow()")]
+        for needle in ("重启所有（含显存盘）？", "NSAlert", "VramVolumeModel.shared.restartDaemon",
+                       "self?.restartPanel()", "显存卷未重启"):
+            self.assertIn(needle, allseg, needle)
+        self.assertIn('NSMenuItem(title: "重启所有（含显存盘）", action: #selector(restartAll)', ad)
+        self.assertEqual(ad.count("onRestartAll: { [weak self] in self?.restartAll() }"), 2,
+                         "主窗口与面板两处构造都必须注入 onRestartAll")
+        # 3) 显存守护重启：launchctl kickstart -k + 管理员授权，完成回调
+        rd = vv[vv.index("func restartDaemon(completion:"):vv.index("// MARK: - 状态读取")]
+        for needle in ('launchctl kickstart -k system/local.wb.ram-vramfs',
+                       "with administrator privileges", "/usr/bin/osascript",
+                       "guard !installing else", "completion(true", "completion(false",
+                       "已取消授权", "授权代理不可用"):
+            self.assertIn(needle, rd, needle)
+        # 4) 面板 pill、设置按钮与回调链
+        self.assertIn('pill("重启所有", tint: cRed, action: onRestartAll)', core)
+        self.assertIn("var onRestartAll: () -> Void", core)
+        for needle in ("var onRestartAll: () -> Void", "onRestartAll: @escaping () -> Void",
+                       "onRestartAll: onRestartAll", 'Button("重启所有")',
+                       'accessibilityIdentifier("restartAll")'):
+            self.assertIn(needle, cv, needle)
+        self.assertIn("panelRestart", cv)
+        self.assertIn("等旧进程完全退出再重新启动应用", cv)
 
 
 if __name__ == "__main__":

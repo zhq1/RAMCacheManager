@@ -10,16 +10,19 @@ struct ContentView: View {
     var onCleanAll: () -> Void
     var onOpenShared: () -> Void
     var onRestart: () -> Void
+    var onRestartAll: () -> Void
     var onQuit: () -> Void
 
     init(model: MonitorModel, showDesktopWidget: Bool,
          onCleanAll: @escaping () -> Void, onOpenShared: @escaping () -> Void,
-         onRestart: @escaping () -> Void, onQuit: @escaping () -> Void) {
+         onRestart: @escaping () -> Void, onRestartAll: @escaping () -> Void,
+         onQuit: @escaping () -> Void) {
         self.model = model
         self._showDesktopWidget = State(initialValue: showDesktopWidget)
         self.onCleanAll = onCleanAll
         self.onOpenShared = onOpenShared
         self.onRestart = onRestart
+        self.onRestartAll = onRestartAll
         self.onQuit = onQuit
     }
 
@@ -40,6 +43,7 @@ struct ContentView: View {
                 onCleanAll: onCleanAll,
                 onOpenShared: onOpenShared,
                 onRestart: onRestart,
+                onRestartAll: onRestartAll,
                 onQuit: onQuit
             )
             .tabItem { Label("状态", systemImage: "gauge.with.dots.needle.67percent") }
@@ -55,6 +59,7 @@ struct ContentView: View {
                 cache: model.cache,
                 showDesktopWidget: $showDesktopWidget,
                 onRestart: onRestart,
+                onRestartAll: onRestartAll,
                 onOpenShared: onOpenShared
             )
             .tabItem { Label("设置", systemImage: "gearshape") }
@@ -947,6 +952,7 @@ struct SettingsView: View {
     @State private var sliderGiB: Double = 4.0
     @State private var tierDebounce: DispatchWorkItem?
     var onRestart: () -> Void
+    var onRestartAll: () -> Void
     var onOpenShared: () -> Void
 
     private var smartRamSummaryText: String {
@@ -1237,7 +1243,13 @@ struct SettingsView: View {
                             onRestart()
                         }.buttonStyle(.bordered).tint(cGreen)
                             .accessibilityIdentifier("panelRestart")
-                            .help("保存桌面卡片位置尺寸后退出并重新启动应用（用于显示异常/假死时恢复）")
+                            .help("保存桌面卡片位置尺寸后退出，等旧进程完全退出再重新启动应用（用于显示异常/假死时恢复）")
+                        Button("重启所有") {
+                            settingsState.panelMessage = "正在重启显存盘与全部服务…"
+                            onRestartAll()
+                        }.buttonStyle(.bordered).tint(cRed)
+                            .accessibilityIdentifier("restartAll")
+                            .help("重启所有（含显存盘）：请求一次管理员授权重启显存卷守护（清空显存内易失缓存并短暂中断占用显存卷的程序），随后重启面板与全部托管守护")
                         Button("打开共享卷") {
                             settingsState.panelMessage = "正在打开共享内存卷…"
                             onOpenShared()

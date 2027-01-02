@@ -3509,6 +3509,7 @@ struct WidgetView: View {
     var onCleanAll: () -> Void
     var onOpenShared: () -> Void
     var onRestart: () -> Void
+    var onRestartAll: () -> Void
     var onQuit: () -> Void
 
     private var metrics: Metrics { model.metrics }
@@ -4172,6 +4173,7 @@ Text("显存盘数据来源：" + vramSrcText)
                 pill("打开共享卷", tint: cBlue, action: onOpenShared)
                 pill("打开内存盘", tint: cPurple, action: model.openPartitionRoot)
                 pill("重启面板", tint: cGreen, action: onRestart)
+                pill("重启所有", tint: cRed, action: onRestartAll)
                 pill("退出", tint: Color.white.opacity(0.25), action: onQuit)
                 Spacer(minLength: 22)
             }
