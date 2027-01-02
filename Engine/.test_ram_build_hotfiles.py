@@ -815,7 +815,7 @@ class BuildHotfilesV2Tests(unittest.TestCase):
 
 
     def test_h30_go_binary_magic_and_go_project_root(self):
-        """H30：Go 无后缀可执行二进制（Mach-O/ELF）被识别为产物；go.mod 项目根被发现。"""
+        """H30：无后缀可执行二进制（Mach-O/ELF）永不被嵌入（防正式二进制被链到易失显存）；go.mod 项目根被发现。"""
         m = self.m
         proj = os.path.join(self.home, "GoApp")
         os.makedirs(proj)
@@ -827,8 +827,14 @@ class BuildHotfilesV2Tests(unittest.TestCase):
         os.chmod(binary, 0o755)
         with open(os.path.join(proj, "notes"), "w", encoding="utf-8") as f:
             f.write("plain text")
-        self.assertTrue(m.is_build_artifact(binary, check_link=False))
+        self.assertFalse(m.is_build_artifact(binary, check_link=False),
+                         "可执行二进制不得嵌入（显存重启会变损坏软链）")
         self.assertFalse(m.is_build_artifact(os.path.join(proj, "notes"), check_link=False))
+        # 普通产物后缀仍允许
+        o = os.path.join(proj, "x.o")
+        with open(o, "wb") as f:
+            f.write(b"\x7fELF")
+        self.assertTrue(m.is_build_artifact(o, check_link=False))
         self.assertTrue(m._is_go_project_root(proj))
         self.assertFalse(m._is_go_project_root(self.home))
         with mock.patch.object(m, "discover_build_dirs", return_value=[proj]), \

@@ -606,7 +606,12 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
 
 
 def is_build_artifact(path, imp=None, check_link=True):
-    """仅允许可重建编译产物；源码/配置/数据库/凭据/PERSIST/READONLY 一律拒绝。"""
+    """仅允许可重建编译产物；源码/配置/数据库/凭据/PERSIST/READONLY 一律拒绝。
+
+    保护正式可执行二进制：无后缀可执行文件（如 `go build -o wb2api` 的发布产物、
+    `target/debug/<app>` 等）永不嵌入——一旦改为软链指向易失显存，显存重启即悬空，
+    会导致应用无法启动（真实故障：wb2api 曾被嵌入后显存重启变损坏软链）。
+    """
     low = os.path.abspath(path).replace("\\", "/").lower()
     if any(part in low for part in PROTECTED_PARTS):
         return False
@@ -614,16 +619,17 @@ def is_build_artifact(path, imp=None, check_link=True):
         return False
     if low.endswith(PROTECTED_SUFFIXES):
         return False
-    suffix_ok = low.endswith(ARTIFACT_SUFFIXES)
-    if not (suffix_ok or any(part in low for part in ARTIFACT_PARTS)):
-        # 无后缀可执行二进制（Go `go build -o app`、C `gcc -o app` 等）：按魔数识别，
-        # 仅读首 4 字节（非逐个打开嗅探全文件），且已先经过上述受保护路径/后缀一票否决。
+    # 无后缀可执行二进制（魔数 Mach-O/ELF/PE）→ 直接拒绝嵌入，留物理盘。
+    if os.path.basename(low).find(".") < 0:
         try:
             with open(path, "rb") as f:
-                if f.read(4) not in EXEC_MAGICS:
+                if f.read(4) in EXEC_MAGICS:
                     return False
         except OSError:
-            return False
+            pass
+    suffix_ok = low.endswith(ARTIFACT_SUFFIXES)
+    if not (suffix_ok or any(part in low for part in ARTIFACT_PARTS)):
+        return False
     if check_link and os.path.islink(path):
         return False
     # 不再逐个打开文件嗅探内容：构建目录内后缀白名单/构建路径特征已足够判定为可重建产物，
