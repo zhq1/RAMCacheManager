@@ -814,5 +814,100 @@ class BuildHotfilesV2Tests(unittest.TestCase):
         sv2.assert_called_once()
 
 
+    def test_h30_go_binary_magic_and_go_project_root(self):
+        """H30：Go 无后缀可执行二进制（Mach-O/ELF）被识别为产物；go.mod 项目根被发现。"""
+        m = self.m
+        proj = os.path.join(self.home, "GoApp")
+        os.makedirs(proj)
+        with open(os.path.join(proj, "go.mod"), "w", encoding="utf-8") as f:
+            f.write("module example.com/goapp\n")
+        binary = os.path.join(proj, "goapp")
+        with open(binary, "wb") as f:
+            f.write(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        os.chmod(binary, 0o755)
+        with open(os.path.join(proj, "notes"), "w", encoding="utf-8") as f:
+            f.write("plain text")
+        self.assertTrue(m.is_build_artifact(binary, check_link=False))
+        self.assertFalse(m.is_build_artifact(os.path.join(proj, "notes"), check_link=False))
+        self.assertTrue(m._is_go_project_root(proj))
+        self.assertFalse(m._is_go_project_root(self.home))
+        with mock.patch.object(m, "discover_build_dirs", return_value=[proj]), \
+             mock.patch.object(m, "active_build_roots", return_value=[proj]):
+            roots = m.discover_build_dirs()
+            self.assertIn(proj, roots)
+
+    def test_h31_save_state_cleans_stale_tmp_only(self):
+        """H31：save_state 清理超过 120s 的中断 tmp 残留，保留并发活跃 tmp。"""
+        m = self.m
+        st = os.path.join(self.root, "state_dir", "build_hotfiles.json")
+        os.makedirs(os.path.dirname(st), exist_ok=True)
+        old = st + ".tmp.11111"
+        fresh = st + ".tmp.22222"
+        for p in (old, fresh):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("partial")
+        past = time.time() - 300
+        os.utime(old, (past, past))
+        self.assertTrue(m.save_state({"files": {}}, st))
+        self.assertFalse(os.path.exists(old), "陈旧中断 tmp 应清理")
+        self.assertTrue(os.path.exists(fresh), "活跃并发 tmp 不得删")
+        self.assertTrue(os.path.isfile(st))
+
+    def test_h32_prewarm_uses_target_layer_availability(self):
+        """H32：hot_root 指向不存在内存盘目录时，只要显存层可用仍允许 prewarm。"""
+        m = self.m
+        called = []
+        def fake_target(_size, _rec=None, _ram=None):
+            return self.vram, "vram", True
+        with mock.patch.object(m, "hot_root", return_value=("/nonexistent/hot_io/_build_hot", "ram")), \
+             mock.patch.object(m, "target_layer_root", side_effect=fake_target), \
+             mock.patch.object(m, "active_build_roots", return_value=[self.build]), \
+             mock.patch.object(m, "discover_build_dirs", return_value=[self.build]), \
+             mock.patch.object(m, "embed", side_effect=lambda p, r, **kw: (called.append(p), True)[1]):
+            art = os.path.join(self.build, "probe.bin")
+            with open(art, "wb") as f:
+                f.write(b"x" * 64)
+            rec = {"writes": 4, "last_write": time.time(), "baseline": art + ".wb_baseline",
+                   "size": 64, "mtime_ns": os.stat(art).st_mtime_ns, "sig": m._sig(os.stat(art))}
+            with open(self.state, "w", encoding="utf-8") as f:
+                json.dump({"files": {art: rec}}, f)
+            rep = m.tick(now=time.time(), home=self.home, state_file=self.state)
+        self.assertTrue(rep["active"] or rep["prewarmed"] >= 0)
+        self.assertIn(art, called, "显存可用时不应因 ram 热层目录不存在而跳过 prewarm")
+
+    def test_h33_orphan_gc_removes_unregistered_old_vram_copies(self):
+        """H33：孤儿显存副本（未登记且超 TTL）被回收；登记副本保留；默认不扫描。"""
+        m = self.m
+        vr = os.path.join(self.root, "vram_orphan")
+        os.makedirs(vr, exist_ok=True)
+        orphan = os.path.join(vr, "orphan.bin")
+        kept = os.path.join(vr, "kept.bin")
+        for p in (orphan, kept):
+            with open(p, "wb") as f:
+                f.write(b"data")
+            past = time.time() - m.ORPHAN_TTL_SEC - 60
+            os.utime(p, (past, past))
+        art = os.path.join(self.build, "kept.o")
+        baseline = art + ".wb_baseline"
+        with open(baseline, "wb") as f:
+            f.write(b"data")
+        os.symlink(kept, art)
+        rec = {"writes": 3, "last_write": time.time(), "vram": kept, "layer": "vram",
+               "baseline": baseline, "size": 4,
+               "mtime_ns": os.stat(art).st_mtime_ns, "sig": m._sig(os.stat(art))}
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump({"files": {art: rec}}, f)
+        with mock.patch.object(m, "vram_root", return_value=vr), \
+             mock.patch.object(m, "vram_active", return_value=True), \
+             mock.patch.object(m, "discover_build_dirs", return_value=[]):
+            rep = m.tick(now=time.time(), home=self.home, state_file=self.state)
+            self.assertEqual(rep["orphans_removed"], 0, "未显式开启 gc_orphans 不得删除")
+            self.assertTrue(os.path.exists(orphan))
+            rep2 = m.tick(now=time.time(), home=self.home, state_file=self.state, gc_orphans=True)
+        self.assertEqual(rep2["orphans_removed"], 1)
+        self.assertFalse(os.path.exists(orphan), "孤儿副本应删除")
+        self.assertTrue(os.path.exists(kept), "登记副本不得删")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

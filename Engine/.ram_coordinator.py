@@ -604,7 +604,7 @@ def daemon(interval=60):
         if os.environ.get("WB_RAM_VRAM_TIER", "1") != "0" and now - last_hot >= hot_interval:
             try:
                 _hot_mod = _cached_mod("wb_build_hotfiles", ".ram_build_hotfiles.py")
-                _hot_mod.tick(now=now, extra_roots=hot_roots)
+                _hot_mod.tick(now=now, extra_roots=hot_roots, gc_orphans=True)
             except Exception as e:
                 sys.stderr.write("[coordinator] build_hotfiles: %s\n" % e)
             last_hot = now

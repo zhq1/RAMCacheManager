@@ -29,6 +29,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 
@@ -41,7 +42,7 @@ RAM_HOME = os.environ.get("WB_RAM_HOME", os.path.join(HOME, "Library", "Applicat
 HOT_WRITE_COUNT = int(os.environ.get("WB_BUILD_HOT_WRITES", "2"))
 HOT_WINDOW_SEC = float(os.environ.get("WB_BUILD_HOT_WINDOW", "900"))
 HOT_RECENT_SEC = float(os.environ.get("WB_BUILD_HOT_RECENT", "180"))
-HOT_RECENT_MIN_MIB = float(os.environ.get("WB_BUILD_HOT_RECENT_MIN_MIB", "4"))
+HOT_RECENT_MIN_MIB = float(os.environ.get("WB_BUILD_HOT_RECENT_MIN_MIB", "1"))
 IDLE_FLUSH_SEC = float(os.environ.get("WB_BUILD_IDLE_FLUSH", "1800"))
 ACTIVE_WINDOW_SEC = 120.0
 # 显存限额与单轮限额（防 NFS 全局锁长时占用）
@@ -73,7 +74,15 @@ LARGE_COLD_MIN_MIB = 128.0      # 「读写小且体积大」下限：大体积�
 # 通用构建输出目录名与项目根名（不含任何用户名/程序名）
 PROJ_ROOTS = ("WorkBuddy", "Projects", "Developer", "code", "src", "workspace")
 BUILD_DIR_NAMES = ("target", "build", "dist", "deriveddata", "DerivedData",
-                   ".next", ".turbo", "out", "incremental", "deps", "__pycache__")
+                   ".next", ".turbo", "out", "incremental", "deps", "__pycache__",
+                   # Go / 通用原生编译输出目录（go build -o bin/、go cache、pkg/）
+                   "bin", "pkg", "go-build")
+# 无后缀可执行二进制魔数（Go/Cargo/C 直接 go build -o app / gcc -o app 的产物）
+EXEC_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",  # Mach-O 64/32
+               b"\x7fELF",                                # ELF
+               b"MZ")                                     # PE
+MAX_STATE_RECORDS = int(os.environ.get("WB_BUILD_HOT_MAX_RECORDS", "6000"))
+ORPHAN_TTL_SEC = float(os.environ.get("WB_BUILD_HOT_ORPHAN_TTL", "21600"))
 SKIP_NAMES = frozenset((".git", ".Trash", ".TemporaryItems", ".fseventsd",
                         "node_modules", "Library", "Applications", "Desktop",
                         "Documents", "Downloads", "Movies", "Music", "Pictures"))
@@ -490,7 +499,24 @@ def load_state(path=None):
 def save_state(d, path=None):
     p = path or state_path()
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+        dp = os.path.dirname(p)
+        os.makedirs(dp, exist_ok=True)
+        # 清理历史进程中断残留的 tmp.<pid>（>120s 未改动，避免误删并发进程的活跃写）：
+        # 否则 hot_io 这种 8MiB 小卷会被数 MB 残留堆积写满，导致状态永久无法落盘。
+        prefix = os.path.basename(p) + ".tmp."
+        now_t = time.time()
+        try:
+            for name in os.listdir(dp):
+                if not name.startswith(prefix):
+                    continue
+                fp = os.path.join(dp, name)
+                try:
+                    if now_t - os.path.getmtime(fp) > 120.0:
+                        os.unlink(fp)
+                except OSError:
+                    pass
+        except OSError:
+            pass
         tmp = p + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False)
@@ -501,6 +527,23 @@ def save_state(d, path=None):
 
 
 _DISCOVER_CACHE = {}
+
+
+def _is_go_project_root(path):
+    """Go 项目根：含 go.mod 且根下存在无后缀可执行二进制（go build 默认输出形态）。"""
+    try:
+        if not os.path.isfile(os.path.join(path, "go.mod")):
+            return False
+        with os.scandir(path) as it:
+            for e in it:
+                if (e.is_file(follow_symlinks=False) and "." not in e.name
+                        and os.access(e.path, os.X_OK)):
+                    with open(e.path, "rb") as f:
+                        if f.read(4) in EXEC_MAGICS:
+                            return True
+    except OSError:
+        pass
+    return False
 
 
 def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
@@ -552,7 +595,7 @@ def discover_build_dirs(home=None, extra_roots=None, max_depth=7, max_dirs=64):
             for cp, cd in subdirs:
                 if cd >= max_depth:
                     continue
-                if os.path.basename(cp) in BUILD_DIR_NAMES and cp not in seen:
+                if (os.path.basename(cp) in BUILD_DIR_NAMES or _is_go_project_root(cp)) and cp not in seen:
                     seen.add(cp)
                     out.append(cp)
                 stack.append((cp, cd))
@@ -573,7 +616,14 @@ def is_build_artifact(path, imp=None, check_link=True):
         return False
     suffix_ok = low.endswith(ARTIFACT_SUFFIXES)
     if not (suffix_ok or any(part in low for part in ARTIFACT_PARTS)):
-        return False
+        # 无后缀可执行二进制（Go `go build -o app`、C `gcc -o app` 等）：按魔数识别，
+        # 仅读首 4 字节（非逐个打开嗅探全文件），且已先经过上述受保护路径/后缀一票否决。
+        try:
+            with open(path, "rb") as f:
+                if f.read(4) not in EXEC_MAGICS:
+                    return False
+        except OSError:
+            return False
     if check_link and os.path.islink(path):
         return False
     # 不再逐个打开文件嗅探内容：构建目录内后缀白名单/构建路径特征已足够判定为可重建产物，
@@ -1056,7 +1106,8 @@ def _refresh_embedded(rec, target, now):
 
 
 def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state_file=None,
-         imp=None, max_scan_files=12000, ram_volumes=None, active_roots=None):
+         imp=None, max_scan_files=12000, ram_volumes=None, active_roots=None,
+         gc_orphans=False):
     """一轮文件级差异化调度。返回摘要 dict。绝不抛出。"""
     now = time.time() if now is None else now
     explicit_vroot = vroot is not None
@@ -1070,6 +1121,9 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
     dirty = False
     imp = imp if imp is not None else _importance()
     active = hot_active(vroot, layer)
+    # 实际目标层由 target_layer_root() 决定（优先显存）；hot_root() 选中的内存盘热层
+    # 目录可能不存在，不能用它判断整体可用性，否则 prewarm 通道会被误关。
+    target_available = active if explicit_vroot else target_layer_root(0.0, None, ram_volumes)[2]
     actions = []
     errors = []
     tick_files = 0
@@ -1191,7 +1245,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
         active_roots = [os.path.abspath(r) for r in active_roots if r]
     seen = set()
     prewarm_n = 0
-    if active and active_roots:
+    if target_available and active_roots:
         try:
             pre_cands = []
             for path, rec in files.items():
@@ -1300,6 +1354,46 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             files.pop(path, None)
             dirty = True
 
+    # 3b) 状态记录上限治理：防止 hot_io 等小卷被状态文件自身写满（账实分离根因之一）。
+    if len(files) > MAX_STATE_RECORDS:
+        stale = [(float(r.get("last_write") or 0), k) for k, r in files.items()
+                 if isinstance(r, dict) and not r.get("vram")]
+        stale.sort()
+        for _lw, k in stale[:len(files) - MAX_STATE_RECORDS]:
+            files.pop(k, None)
+            dirty = True
+
+    # 3c) 孤儿显存副本回收：显存卷内不在任何登记记录里、且超过 ORPHAN_TTL_SEC 无写入的
+    # 文件（中断/账实分离遗留）→ 删除释放显存，避免长占配额且无自愈路径。
+    orphans = 0
+    if not dry_run and gc_orphans and ORPHAN_TTL_SEC > 0:
+        vr = vram_root()
+        try:
+            registered = set()
+            for rec in files.values():
+                if isinstance(rec, dict) and rec.get("vram"):
+                    registered.add(os.path.realpath(rec["vram"]))
+            vroot_real = os.path.realpath(vr)
+            if os.path.isdir(vroot_real) and vram_active(vr):
+                now_t = time.time()
+                for dp, _dns, fns in os.walk(vroot_real, followlinks=False):
+                    for fn in fns:
+                        p = os.path.join(dp, fn)
+                        try:
+                            st = os.lstat(p)
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            if now_t - st.st_mtime < ORPHAN_TTL_SEC:
+                                continue
+                            if os.path.realpath(p) in registered:
+                                continue
+                            os.unlink(p)
+                            orphans += 1
+                        except OSError:
+                            continue
+        except Exception as e:
+            errors.append(("orphan_gc", repr(e)))
+
     hot_count = count["ram"] + count["vram"]
     hot_used = used["ram"] + used["vram"]
     prewarmed = prewarm_n
@@ -1310,6 +1404,7 @@ def tick(now=None, dry_run=False, home=None, extra_roots=None, vroot=None, state
             "layers": {"ram": {"files": count["ram"], "mib": round(used["ram"], 2)},
                        "vram": {"files": count["vram"], "mib": round(used["vram"], 2)}},
             "hot_files": hot_count, "hot_mib": round(hot_used, 2),
+            "orphans_removed": orphans,
             "scanned": scanned, "actions": actions,
             "errors": errors, "state": st_path}
 

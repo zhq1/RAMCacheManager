@@ -8,7 +8,7 @@ options:
 settings:
   base:
     PRODUCT_NAME: RAMCacheManager
-    MARKETING_VERSION: "2.2.0"
+    MARKETING_VERSION: "2.3.0"
     CURRENT_PROJECT_VERSION: "4"
     SWIFT_VERSION: "5.7"
     MACOSX_DEPLOYMENT_TARGET: "12.0"

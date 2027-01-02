@@ -558,6 +558,7 @@ cmd_ui() {
       cp "$REPO/Sources/App/Info.plist" "$app/Contents/Info.plist"
       mkdir -p "$app/Contents/Resources"
       cp "$REPO/Resources/daemon_manifest.json" "$app/Contents/Resources/daemon_manifest.json"
+      cp "$REPO/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
       if command -v swiftc >/dev/null 2>&1; then
         local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/wb-ram-ui.XXXXXX")"
         if swiftc -O -framework Cocoa -framework SwiftUI \

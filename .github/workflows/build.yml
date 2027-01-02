@@ -73,6 +73,7 @@ jobs:
           cp Sources/App/Info.plist "$APP/Contents/Info.plist"
           mkdir -p "$APP/Contents/Resources"
           cp Resources/daemon_manifest.json "$APP/Contents/Resources/daemon_manifest.json"
+          cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           SRC=(Sources/App/*.swift Sources/Views/*.swift)
           swiftc -O -target x86_64-apple-macos12.0 -framework Cocoa -framework SwiftUI "${SRC[@]}" -o build/RAMCacheManager_x86_64
           swiftc -O -target arm64-apple-macos12.0 -framework Cocoa -framework SwiftUI "${SRC[@]}" -o build/RAMCacheManager_arm64
