@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -132,12 +133,15 @@ class Rpc(object):
             out += c
         return bytes(out)
 
-    def call_raw(self, prog, vers, proc, args=b"", rpcvers=2, mtype=0, xid=None):
+    def send_raw(self, prog, vers, proc, args=b"", rpcvers=2, mtype=0, xid=None):
         self.xid += 1
         xid = self.xid if xid is None else xid
         body = struct.pack(">6I", xid, mtype, rpcvers, prog, vers, proc)
         body += V.p32(0) + V.p32(0) + V.p32(0) + V.p32(0) + args
         self.s.sendall(struct.pack(">I", 0x80000000 | len(body)) + body)
+        return xid
+
+    def recv_reply(self):
         hdr = self._recvn(4)
         ln = struct.unpack(">I", hdr)[0] & 0x7FFFFFFF
         buf = self._recvn(ln)
@@ -150,6 +154,10 @@ class Rpc(object):
             "body": buf[24:],
             "rest": buf,
         }
+
+    def call_raw(self, prog, vers, proc, args=b"", rpcvers=2, mtype=0, xid=None):
+        self.send_raw(prog, vers, proc, args, rpcvers, mtype, xid)
+        return self.recv_reply()
 
     def call(self, prog, vers, proc, args=b""):
         r = self.call_raw(prog, vers, proc, args)
@@ -1497,6 +1505,181 @@ class DaemonBackendTests(unittest.TestCase):
                 self.assertFalse(d._pid_alive(os.getpid(), None))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ReadPipelineAndZeroTests(unittest.TestCase):
+    """Z01–Z04：有序读流水线（O1）与写锁外补零（O2）回归。"""
+
+    @staticmethod
+    def _read_resp(body):
+        st, o = V.u32(body, 0)
+        if st:
+            return st, b"", False
+        fa, o = V.u32(body, o)
+        if fa:
+            _, o = parse_fattr(body, o)
+        cnt, o = V.u32(body, o)
+        eof, o = V.u32(body, o)
+        data, o = V.uopaque(body, o)
+        assert cnt == len(data) and o == len(body), "read resp layout"
+        return 0, data, bool(eof)
+
+    @staticmethod
+    def _start(store, size_mib, quota_mib, env=None):
+        tmp = tempfile.mkdtemp(prefix="vramfs_rs_pipe_")
+        quota = os.path.join(tmp, "quota.txt")
+        stats = os.path.join(tmp, "stats.json")
+        with open(quota, "w") as f:
+            f.write("%d\n" % quota_mib)
+        srv = ServerProc([
+            "--serve", "--store", store, "--size-mib", str(size_mib),
+            "--port", "0", "--mount-port", "0",
+            "--quota-file", quota, "--stats-file", stats,
+        ], env=env)
+        mount = Rpc(srv.ports["mount"], timeout=30)
+        nfs = Rpc(srv.ports["nfs"], timeout=30)
+        b = mount.call(PROG_MOUNT, 3, 1, V.pstr(b"/"))
+        st, o = V.u32(b, 0)
+        assert st == 0
+        root, o = V.uopaque(b, o)
+        return tmp, srv, mount, nfs, root
+
+    @staticmethod
+    def _create(nfs, root, name):
+        b = nfs.call(PROG_NFS, 3, 8, V.pop_(root) + V.pstr(name) + V.p32(0) + sattr())
+        st, o = V.u32(b, 0)
+        assert st == 0, st
+        fh, o = V.uopaque(b, o)
+        return fh
+
+    @staticmethod
+    def _write(nfs, fh, off, data):
+        b = nfs.call(PROG_NFS, 3, 7, V.pop_(fh) + V.p64(off) + V.p32(len(data)) + V.p32(0) + V.pop_(data))
+        assert struct.unpack_from(">I", b, 0)[0] == 0, b.hex()
+
+    def test_z01_pipelined_read_batch_order_and_barrier(self):
+        """Z01：4 条连续 READ 批量预取保序、逐字节一致；WRITE 屏障后读获新值。"""
+        tmp, srv, mount, nfs, root = self._start("host", 16, 16, {"WB_VRAM_READ_PIPELINE": "4"})
+        try:
+            fh = self._create(nfs, root, b"batch.bin")
+            chunk = 256 * 1024
+            chunks = [bytes([0xA1 + i]) * chunk for i in range(4)]
+            self._write(nfs, fh, 0, b"".join(chunks))
+            xids = []
+            for i in range(4):
+                xids.append(nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(i * chunk) + V.p32(chunk), xid=100 + i))
+            replies = [nfs.recv_reply() for _ in range(4)]
+            self.assertEqual([r["xid"] for r in replies], xids)
+            for i, r in enumerate(replies):
+                self.assertEqual(r["reply_stat"], 0)
+                st, data, _eof = self._read_resp(r["body"])
+                self.assertEqual(st, 0)
+                self.assertEqual(data, chunks[i])
+            # 屏障：WRITE 之后紧接 READ，必须看到新数据
+            self._write(nfs, fh, 0, b"Z" * 16)
+            x = nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(16))
+            r = nfs.recv_reply()
+            self.assertEqual(r["xid"], x)
+            st, data, _ = self._read_resp(r["body"])
+            self.assertEqual((st, data), (0, b"Z" * 16))
+        finally:
+            nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_z02_pipeline_disabled_stage_cap_and_contract(self):
+        """Z02：pipeline=1 / stage 池=1 自动降级正确；源码有界性与零新增线程契约。"""
+        srcs = []
+        for rel in ("server.rs", "store.rs", "nfs.rs", "vfs.rs"):
+            with open(os.path.join(HERE, "vramfs_rs", "src", rel), encoding="utf-8") as f:
+                srcs.append(f.read())
+        server_src, store_src, nfs_src, vfs_src = srcs
+        self.assertIn('WB_VRAM_READ_PIPELINE', server_src)
+        self.assertIn('.clamp(1, 4)', server_src)
+        self.assertIn('readable_now(fd)', server_src)
+        self.assertIn('WB_VRAM_READ_STAGE_MAX', store_src)
+        self.assertIn('ReadStageLease', store_src)
+        self.assertIn('impl Drop for ReadStageLease', store_src)
+        self.assertIn('execute_read_batch', nfs_src)
+        self.assertIn('active.len().min(1 + lease.len())', nfs_src)
+        bw = vfs_src[vfs_src.index('pub fn begin_io_write'):]
+        self.assertNotIn('zero_slot_range', bw)
+        self.assertIn('zeros.push(ZeroTask', bw)
+        self.assertIn('apply_zeros', nfs_src)
+
+        tmp, srv, mount, nfs, root = self._start(
+            "host", 16, 16, {"WB_VRAM_READ_PIPELINE": "1", "WB_VRAM_READ_STAGE_MAX": "1"})
+        try:
+            fh = self._create(nfs, root, b"single.bin")
+            data = bytes((i * 3) & 0xFF for i in range(512 * 1024))
+            self._write(nfs, fh, 0, data)
+            for off, cnt in ((0, 262144), (262144, 131072), (393216, 131072)):
+                nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(off) + V.p32(cnt))
+            for off, cnt in ((0, 262144), (262144, 131072), (393216, 131072)):
+                r = nfs.recv_reply()
+                st, got, _ = self._read_resp(r["body"])
+                self.assertEqual(st, 0)
+                self.assertEqual(got, data[off:off + cnt])
+        finally:
+            nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_z03_non_read_barrier_and_malformed_read(self):
+        """Z03：非 READ 请求屏障保序、畸形 READ 单点错误不杀服务。"""
+        tmp, srv, mount, nfs, root = self._start("host", 16, 16, {"WB_VRAM_READ_PIPELINE": "4"})
+        try:
+            fh = self._create(nfs, root, b"mix.bin")
+            part = bytes([0x5A]) * (256 * 1024)
+            self._write(nfs, fh, 0, part)
+            x1 = nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(1024))
+            x2 = nfs.send_raw(PROG_NFS, 3, 1, V.pop_(fh))
+            x3 = nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(1024) + V.p32(1024))
+            r1, r2, r3 = nfs.recv_reply(), nfs.recv_reply(), nfs.recv_reply()
+            self.assertEqual([r1["xid"], r2["xid"], r3["xid"]], [x1, x2, x3])
+            self.assertEqual(self._read_resp(r1["body"])[1], part[:1024])
+            self.assertEqual(self._read_resp(r3["body"])[1], part[1024:2048])
+            # 畸形 READ 参数：错误码返回，后续请求正常
+            xb = nfs.send_raw(PROG_NFS, 3, 6, b"\x00\x01")
+            xv = nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(64))
+            rb, rv = nfs.recv_reply(), nfs.recv_reply()
+            self.assertEqual([rb["xid"], rv["xid"]], [xb, xv])
+            self.assertNotEqual(struct.unpack_from(">I", rb["body"], 0)[0], 0)
+            self.assertEqual(self._read_resp(rv["body"])[1], part[:64])
+        finally:
+            nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_z04_vram_pipelined_read_and_sparse_zero(self):
+        """Z04：显存后端 4 条 READ 流水线 + O2 锁外补零（稀疏部分写读回零）。"""
+        r = subprocess.run([BIN, "--probe"], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            self.skipTest("no discrete OpenCL GPU")
+        tmp, srv, mount, nfs, root = self._start(
+            "vram", 128, 96, {"WB_VRAM_READ_PIPELINE": "4", "WB_VRAM_READ_STAGE_MAX": "2"})
+        try:
+            fh = self._create(nfs, root, b"sparse.bin")
+            p1 = bytes((i * 5 + 1) & 0xFF for i in range(4096))
+            p2 = bytes((i * 7 + 3) & 0xFF for i in range(4096))
+            self._write(nfs, fh, 100, p1)
+            self._write(nfs, fh, 65536 + 50, p2)
+            st, got, _ = self._read_resp(nfs.call(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(0) + V.p32(8192)))
+            self.assertEqual(st, 0)
+            self.assertEqual(got[:100], b"\x00" * 100)
+            self.assertEqual(got[100:100 + 4096], p1)
+            self.assertEqual(got[100 + 4096:8192], b"\x00" * (8192 - 100 - 4096))
+            # 4 条跨块/稀疏 READ 批量预取
+            offs = [0, 65536, 69632, 65536 + 50]
+            xids = [nfs.send_raw(PROG_NFS, 3, 6, V.pop_(fh) + V.p64(off) + V.p32(4096)) for off in offs]
+            replies = [nfs.recv_reply() for _ in offs]
+            self.assertEqual([x["xid"] for x in replies], xids)
+            expected = [
+                b"\x00" * 100 + p1[:3996],
+                b"\x00" * 50 + p2[:4046],
+                p2[4046:],
+                p2,
+            ]
+            for rep, exp in zip(replies, expected):
+                st, got, _ = self._read_resp(rep["body"])
+                self.assertEqual(st, 0)
+                self.assertEqual(got, exp)
+        finally:
+            nfs.close(); mount.close(); srv.stop(); shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

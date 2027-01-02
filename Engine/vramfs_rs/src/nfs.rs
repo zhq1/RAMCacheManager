@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::cl::Stage;
-use crate::store::Store;
+use crate::store::{ReadBatchItem, ReadPiece, Slab, Store};
 use crate::vfs::{Kind, Sattr, Vfs, VfsInner, WriteErr};
 use crate::xdr::{pad4, put_opaque, put_u32, put_u64, Reader};
 
@@ -69,6 +69,31 @@ pub struct RpcCall<'a> {
     pub proc: u32,
     pub args: &'a [u8],
     pub cred: Cred,
+}
+
+struct ReadOutcome {
+    status: u32,
+    attr: Vec<u8>,
+    plan: Vec<ReadPiece>,
+    total: u32,
+    eof: u32,
+}
+
+/// 仅 NFSv3 READ（proc=6）可进入有序读流水线；其余过程作为屏障保持顺序语义。
+pub fn is_nfs_v3_read(data: &[u8]) -> bool {
+    matches!(parse_rpc_call(data), Some(c) if c.prog == PROG_NFS && c.vers == 3 && c.proc == 6)
+}
+
+/// 给已生成的 NFS 过程响应填充 28B RPC 记录/回复头（与 build_reply 一致）。
+pub(crate) fn frame_reply(xid: u32, accept_stat: u32, out: &mut Vec<u8>) {
+    out[4..8].copy_from_slice(&xid.to_be_bytes());
+    out[8..12].copy_from_slice(&1u32.to_be_bytes());
+    out[12..16].copy_from_slice(&0u32.to_be_bytes());
+    out[16..20].copy_from_slice(&0u32.to_be_bytes());
+    out[20..24].copy_from_slice(&0u32.to_be_bytes());
+    out[24..28].copy_from_slice(&accept_stat.to_be_bytes());
+    let total = (out.len() - 4) as u32;
+    out[0..4].copy_from_slice(&(0x8000_0000u32 | total).to_be_bytes());
 }
 
 fn be_u32(buf: &[u8], off: usize) -> Option<u32> {
@@ -852,57 +877,18 @@ impl Handler {
 
     fn read_data_inner(&self, args: &[u8], ctx: &mut ConnCtx, out: &mut Vec<u8>) -> Result<(), ()> {
         let store = &self.vfs.store;
-        let mut r = Reader::new(args);
-        let fh = r.opaque().map_err(|_| ())?;
-        let roff = r.u64().map_err(|_| ())?;
-        let count = r.u32().map_err(|_| ())? as u64;
-        let ino_opt = fh_ino(fh);
-        let (plan, total, attr, size) = {
-            let v = self.vfs.read();
-            let ino = match ino_opt.filter(|i| v.nodes.contains_key(i)) {
-                Some(i) => i,
-                None => {
-                    put_u32(out, NFSERR_NOENT);
-                    v.post_attr(store, None, out);
-                    return Ok(());
-                }
-            };
-            let kind = match v.nodes.get(&ino) {
-                Some(n) => n.kind,
-                None => {
-                    put_u32(out, NFSERR_NOENT);
-                    v.post_attr(store, None, out);
-                    return Ok(());
-                }
-            };
-            if kind != Kind::File {
-                put_u32(out, NFSERR_ISDIR);
-                v.post_attr(store, Some(ino), out);
-                return Ok(());
-            }
-            let cnt = count.min(1 << 22);
-            v.begin_io_read(store, ino, roff, cnt)
-        };
-        put_u32(out, NFS_OK);
-        out.extend_from_slice(&attr);
-        put_u32(out, total as u32);
-        put_u32(out, if roff + total >= size { 1 } else { 0 });
-        put_u32(out, total as u32);
-        let data_start = out.len();
-        let total_usize = total as usize;
+        let o = self.plan_read(args)?;
+        let data_start = Self::write_read_header(out, &o);
+        let total_usize = o.total as usize;
         let pad = pad4(total_usize);
         out.reserve(total_usize + pad);
         if total_usize > 0 {
             let dst = unsafe { out.as_mut_ptr().add(data_start) };
             if store.read_direct() {
-                store
-                    .execute_read_into(&plan, dst, total_usize, None, true)
-                    .map_err(|_| ())?;
+                store.execute_read_into(&o.plan, dst, total_usize, None, true).map_err(|_| ())?;
             } else {
                 let stage = ctx.get_stage(store).map_err(|_| ())?;
-                store
-                    .execute_read_into(&plan, dst, total_usize, Some(stage), false)
-                    .map_err(|_| ())?;
+                store.execute_read_into(&o.plan, dst, total_usize, Some(stage), false).map_err(|_| ())?;
             }
         }
         // execute_read_into 已覆盖 0..total_usize 全部字节（空洞写 0），此处才提升长度
@@ -911,6 +897,158 @@ impl Handler {
             out.extend_from_slice(&[0u8; 3][..pad]);
         }
         Ok(())
+    }
+
+    /// 锁内规划单个 READ（只持读锁规划，不执行 DMA），供顺序与批量路径共用。
+    fn plan_read(&self, args: &[u8]) -> Result<ReadOutcome, ()> {
+        let store = &self.vfs.store;
+        let mut r = Reader::new(args);
+        let fh = r.opaque().map_err(|_| ())?;
+        let roff = r.u64().map_err(|_| ())?;
+        let count = r.u32().map_err(|_| ())? as u64;
+        let ino_opt = fh_ino(fh);
+        let v = self.vfs.read();
+        let ino = match ino_opt.filter(|i| v.nodes.contains_key(i)) {
+            Some(i) => i,
+            None => return Ok(Self::read_err(&v, store, NFSERR_NOENT, None)),
+        };
+        let kind = match v.nodes.get(&ino) {
+            Some(n) => n.kind,
+            None => return Ok(Self::read_err(&v, store, NFSERR_NOENT, None)),
+        };
+        if kind != Kind::File {
+            return Ok(Self::read_err(&v, store, NFSERR_ISDIR, Some(ino)));
+        }
+        let cnt = count.min(1 << 22);
+        let (plan, total, attr, size) = v.begin_io_read(store, ino, roff, cnt);
+        Ok(ReadOutcome {
+            status: NFS_OK,
+            attr,
+            plan,
+            total: total as u32,
+            eof: if roff + total >= size { 1 } else { 0 },
+        })
+    }
+
+    fn read_err(v: &VfsInner, store: &Store, status: u32, ino: Option<u64>) -> ReadOutcome {
+        let mut attr = Vec::with_capacity(88);
+        v.post_attr(store, ino, &mut attr);
+        ReadOutcome { status, attr, plan: Vec::new(), total: 0, eof: 0 }
+    }
+
+    /// 在 28B RPC 头之后写入 NFSv3 READ 响应固定头，返回数据区起始偏移。
+    fn write_read_header(out: &mut Vec<u8>, o: &ReadOutcome) -> usize {
+        put_u32(out, o.status);
+        out.extend_from_slice(&o.attr);
+        put_u32(out, o.total);
+        put_u32(out, o.eof);
+        put_u32(out, o.total);
+        out.len()
+    }
+
+    /// 保序处理同连接连续的 NFSv3 READ：批量规划 + 有界 OpenCL 读 DMA 流水线。
+    /// 返回已处理条数；非 READ 或异常时返回前缀条数，剩余由调用方顺序处理。
+    pub fn handle_read_batch(
+        &self,
+        records: &[Vec<u8>],
+        ctx: &mut ConnCtx,
+        outs: &mut [Vec<u8>],
+    ) -> usize {
+        let n = records.len().min(outs.len());
+        if n == 0 {
+            return 0;
+        }
+        let store = &self.vfs.store;
+        let mut outcomes: Vec<ReadOutcome> = Vec::with_capacity(n);
+        for i in 0..n {
+            let call = match parse_rpc_call(&records[i]) {
+                Some(c) if c.prog == PROG_NFS && c.vers == 3 && c.proc == 6 => c,
+                _ => return i,
+            };
+            let o = match self.plan_read(call.args) {
+                Ok(o) => o,
+                Err(()) => return i,
+            };
+            outs[i].clear();
+            outs[i].extend_from_slice(&[0u8; 28]);
+            let _ = Self::write_read_header(&mut outs[i], &o);
+            outcomes.push(o);
+        }
+        let active: Vec<usize> = (0..n)
+            .filter(|&i| outcomes[i].status == NFS_OK && outcomes[i].total > 0)
+            .collect();
+        if active.len() > 1 {
+            // 第 0 项复用连接常驻 stage，其余从全局有界池租借；池不足时自动降级
+            let mut lease = store.acquire_read_stages(active.len() - 1);
+            let active_n = active.len().min(1 + lease.len());
+            let mut stages: Vec<&mut Stage> = Vec::with_capacity(active_n);
+            match ctx.get_stage(store) {
+                Ok(s) => stages.push(s),
+                Err(_) => return 0,
+            }
+            for s in lease.stages_mut().iter_mut().take(active_n - 1) {
+                stages.push(s);
+            }
+            let mut items: Vec<ReadBatchItem<'_>> = Vec::with_capacity(active_n);
+            for (st, &idx) in stages.into_iter().zip(active[..active_n].iter()) {
+                let o = &outcomes[idx];
+                let total = o.total as usize;
+                let data_start = 28 + 4 + o.attr.len() + 12;
+                let pad = pad4(total);
+                outs[idx].reserve(total + pad);
+                let dst = unsafe { outs[idx].as_mut_ptr().add(data_start) };
+                items.push(ReadBatchItem {
+                    plan: &o.plan,
+                    dst,
+                    total_len: total,
+                    stage: Some(st),
+                });
+            }
+            if let Err(e) = store.execute_read_batch(&mut items) {
+                eprintln!("[vramfs] batch read failed: {}", e);
+                return 0;
+            }
+            for &idx in &active[..active_n] {
+                let o = &outcomes[idx];
+                let total = o.total as usize;
+                let data_start = 28 + 4 + o.attr.len() + 12;
+                unsafe { outs[idx].set_len(data_start + total) };
+                let pad = pad4(total);
+                if pad > 0 {
+                    outs[idx].extend_from_slice(&[0u8; 3][..pad]);
+                }
+            }
+            return if active_n < active.len() { active[active_n] } else { n };
+        }
+        // 单请求或空读：逐条走既有路径
+        for i in 0..n {
+            let o = &outcomes[i];
+            let total = o.total as usize;
+            let data_start = 28 + 4 + o.attr.len() + 12;
+            let pad = pad4(total);
+            outs[i].reserve(total + pad);
+            if total > 0 {
+                let dst = unsafe { outs[i].as_mut_ptr().add(data_start) };
+                if store.read_direct() {
+                    if store.execute_read_into(&o.plan, dst, total, None, true).is_err() {
+                        return i;
+                    }
+                } else {
+                    let stage = match ctx.get_stage(store) {
+                        Ok(s) => s,
+                        Err(_) => return i,
+                    };
+                    if store.execute_read_into(&o.plan, dst, total, Some(stage), false).is_err() {
+                        return i;
+                    }
+                }
+            }
+            unsafe { outs[i].set_len(data_start + total) };
+            if pad > 0 {
+                outs[i].extend_from_slice(&[0u8; 3][..pad]);
+            }
+        }
+        n
     }
 
     fn commit_data(&self, args: &[u8], out: &mut Vec<u8>) {
@@ -978,7 +1116,7 @@ impl Handler {
         let opaque = r.opaque().map_err(|_| WriteErr::Io)?;
         let data = &opaque[..count.min(opaque.len())];
         let ino_raw = fh_ino(fh);
-        let (plan, wcc) = {
+        let (plan, wcc, zeros) = {
             let mut v = self.vfs.write();
             let ino = match ino_raw.filter(|i| v.nodes.contains_key(i)) {
                 Some(i) => i,
@@ -995,6 +1133,14 @@ impl Handler {
             }
             v.begin_io_write(store, ino, woff, data.len())?
         };
+        // 写锁外按序补零（早于后续写 DMA 入队，保证 in-order 队列一致性与旧路径等价）
+        if !zeros.is_empty() {
+            let tasks: Vec<(Arc<Slab>, usize, usize)> = zeros
+                .iter()
+                .map(|z| (Arc::clone(&z.slab), z.byte_off, z.len))
+                .collect();
+            store.apply_zeros(&tasks).map_err(|_| WriteErr::Io)?;
+        }
         if !data.is_empty() {
             if store.can_write_async(data.len()) {
                 store.submit_write_async(plan, data).map_err(|_| WriteErr::Io)?;

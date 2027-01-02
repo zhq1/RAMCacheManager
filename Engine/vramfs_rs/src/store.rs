@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
-use crate::cl::{pick_discrete_device, ClCtx, ClMem, Stage, CL_MEM_READ_WRITE};
+use crate::cl::{pick_discrete_device, ClCtx, ClEvent, ClMem, Stage, CL_MEM_READ_WRITE};
 
 pub struct Slab {
     cl: Option<Arc<ClCtx>>,
@@ -77,6 +77,34 @@ pub struct Store {
     wb_outstanding: AtomicUsize,
     wb_commit_mu: Mutex<()>,
     wb_commit_cv: Condvar,
+    // 读流水线有界共享 stage 池：跨连接复用，限制额外 pinned 主机内存总量（默认 ≤8MiB）
+    read_stage_idle: Mutex<Vec<Stage>>,
+    read_stage_total: AtomicUsize,
+    read_stage_max: usize,
+}
+
+/// 读流水线临时 stage 租约：离开作用域自动归还池中，不随连接数线性增长。
+pub struct ReadStageLease {
+    store: Option<Arc<Store>>,
+    stages: Vec<Stage>,
+}
+
+impl ReadStageLease {
+    pub fn len(&self) -> usize {
+        self.stages.len()
+    }
+    pub fn stages_mut(&mut self) -> &mut [Stage] {
+        &mut self.stages
+    }
+}
+
+impl Drop for ReadStageLease {
+    fn drop(&mut self) {
+        if let Some(s) = self.store.take() {
+            let mut idle = s.read_stage_idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.extend(self.stages.drain(..));
+        }
+    }
 }
 
 struct Completion {
@@ -116,6 +144,14 @@ pub struct ReadPiece {
     pub slot_off: usize,
     pub dst_off: usize,
     pub len: usize,
+}
+
+/// 批量读流水线中的单个请求：DMA 统一入队后再等待，隐藏单次 OpenCL 提交/等待延迟。
+pub struct ReadBatchItem<'a> {
+    pub plan: &'a [ReadPiece],
+    pub dst: *mut u8,
+    pub total_len: usize,
+    pub stage: Option<&'a mut Stage>,
 }
 
 pub struct WritePiece {
@@ -201,6 +237,9 @@ impl Store {
             wb_outstanding: AtomicUsize::new(0),
             wb_commit_mu: Mutex::new(()),
             wb_commit_cv: Condvar::new(),
+            read_stage_idle: Mutex::new(Vec::new()),
+            read_stage_total: AtomicUsize::new(0),
+            read_stage_max: env_usize("WB_VRAM_READ_STAGE_MAX", 8).min(16),
         });
         let weak = Arc::downgrade(&store);
         thread::Builder::new()
@@ -242,6 +281,9 @@ impl Store {
             wb_outstanding: AtomicUsize::new(0),
             wb_commit_mu: Mutex::new(()),
             wb_commit_cv: Condvar::new(),
+            read_stage_idle: Mutex::new(Vec::new()),
+            read_stage_total: AtomicUsize::new(0),
+            read_stage_max: env_usize("WB_VRAM_READ_STAGE_MAX", 8).min(16),
         })
     }
 
@@ -397,22 +439,34 @@ impl Store {
     }
 
     pub fn zero_slot_range(&self, handle: &SlotHandle, off: usize, len: usize) -> Result<(), String> {
+        self.zero_slot_by_slab(&handle.slab, handle.slot_idx * self.chunk + off, len)
+    }
+
+    /// 按 slab 内字节偏移补零（不依赖 SlotHandle，供锁外补零任务使用；调用方需持有对应槽 pin）。
+    pub fn zero_slot_by_slab(&self, slab: &Arc<Slab>, byte_off: usize, len: usize) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
-        let base = handle.slot_idx * self.chunk + off;
         match &self.cl {
-            Some(cl) => cl.enqueue_zero(handle.slab.mem as ClMem, base, len),
+            Some(cl) => cl.enqueue_zero(slab.mem as ClMem, byte_off, len),
             None => {
-                if let Some(host) = &handle.slab.host {
+                if let Some(host) = &slab.host {
                     let mut v = host.lock().unwrap_or_else(|e| e.into_inner());
-                    for b in &mut v[base..base + len] {
+                    for b in &mut v[byte_off..byte_off + len] {
                         *b = 0;
                     }
                 }
                 Ok(())
             }
         }
+    }
+
+    /// 锁外批量补零：按序提交到同一 in-order 队列，必须早于后续写 DMA 调用。
+    pub fn apply_zeros(&self, tasks: &[(Arc<Slab>, usize, usize)]) -> Result<(), String> {
+        for (slab, byte_off, len) in tasks {
+            self.zero_slot_by_slab(slab, *byte_off, *len)?;
+        }
+        Ok(())
     }
 
     pub fn new_stage(&self) -> Result<Stage, String> {
@@ -433,6 +487,34 @@ impl Store {
                     .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false)
             })
+    }
+
+    /// 读流水线租用额外 pinned stage（总量受 read_stage_max 限制，离开作用域自动归还）。
+    pub fn acquire_read_stages(self: &Arc<Self>, want: usize) -> ReadStageLease {
+        let mut stages = Vec::with_capacity(want.min(self.read_stage_max));
+        if want > 0 {
+            let mut idle = self.read_stage_idle.lock().unwrap_or_else(|e| e.into_inner());
+            while stages.len() < want {
+                if let Some(s) = idle.pop() {
+                    stages.push(s);
+                    continue;
+                }
+                if self.read_stage_total.load(Ordering::SeqCst) >= self.read_stage_max {
+                    break;
+                }
+                self.read_stage_total.fetch_add(1, Ordering::SeqCst);
+                drop(idle);
+                match self.new_stage() {
+                    Ok(s) => stages.push(s),
+                    Err(_) => {
+                        self.read_stage_total.fetch_sub(1, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                idle = self.read_stage_idle.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        ReadStageLease { store: Some(Arc::clone(self)), stages }
     }
 
     /// 将 `pieces` 按 `dst_off` 连续覆盖 `0..total_len` 写入 `dst`。
@@ -539,6 +621,112 @@ impl Store {
                 Ok(())
             }
         }
+    }
+
+    /// 批量读：多个请求的 OpenCL 读 DMA 一次性入队，再统一等待与回拷，
+    /// 用有界的 stage/事件数换取隐藏单次 enqueue+wait 延迟；返回前所有 dst 均初始化完成。
+    pub fn execute_read_batch(&self, items: &mut [ReadBatchItem<'_>]) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        for it in items.iter() {
+            let mut cur = 0usize;
+            for p in it.plan {
+                if p.dst_off != cur || p.dst_off.saturating_add(p.len) > it.total_len {
+                    return Err("invalid read plan".to_string());
+                }
+                cur += p.len;
+            }
+            if cur != it.total_len {
+                return Err("read plan incomplete".to_string());
+            }
+        }
+        let cl = match &self.cl {
+            None => {
+                for it in items.iter() {
+                    self.execute_read_into(it.plan, it.dst, it.total_len, None, false)?;
+                }
+                return Ok(());
+            }
+            Some(c) => c,
+        };
+        if self.read_direct() {
+            for it in items.iter() {
+                self.execute_read_into(it.plan, it.dst, it.total_len, None, true)?;
+            }
+            return Ok(());
+        }
+        let mut events: Vec<ClEvent> = Vec::new();
+        let mut copies: Vec<(usize, *const u8, usize, usize)> = Vec::new();
+        for (idx, it) in items.iter_mut().enumerate() {
+            let plan = it.plan;
+            let dst = it.dst;
+            let total_len = it.total_len;
+            let st = match it.stage.as_deref_mut() {
+                Some(s) => s,
+                None => return Err("read stage required".to_string()),
+            };
+            if total_len > 0 && st.len < self.slab_bytes {
+                return Err("stage too small".to_string());
+            }
+            let mut i = 0usize;
+            while i < plan.len() {
+                let p = &plan[i];
+                let h = match &p.handle {
+                    Some(h) => h,
+                    None => {
+                        unsafe { ptr::write_bytes(dst.add(p.dst_off), 0, p.len) };
+                        i += 1;
+                        continue;
+                    }
+                };
+                let run_start = h.slot_idx * self.chunk + p.slot_off;
+                let mut run_len = p.len;
+                let mut cur_end = run_start + p.len;
+                let run_dst_off = p.dst_off;
+                let mut j = i + 1;
+                while j < plan.len() {
+                    let q = &plan[j];
+                    let qh = match &q.handle {
+                        Some(qh) => qh,
+                        None => break,
+                    };
+                    if !Arc::ptr_eq(&h.slab, &qh.slab) {
+                        break;
+                    }
+                    let qmem = qh.slot_idx * self.chunk + q.slot_off;
+                    if qmem != cur_end || run_len + q.len > self.slab_bytes || q.dst_off != run_dst_off + run_len {
+                        break;
+                    }
+                    run_len += q.len;
+                    cur_end += q.len;
+                    j += 1;
+                }
+                if run_len > st.len {
+                    return Err("stage too small".to_string());
+                }
+                let ev = cl.read_async(h.slab.mem as ClMem, run_start, run_len, st.ptr)?;
+                events.push(ev);
+                copies.push((idx, st.ptr as *const u8, run_dst_off, run_len));
+                i = j;
+            }
+        }
+        // 全部事件都要 wait + release，避免中途失败泄露 OpenCL event
+        let mut first_err = None;
+        for ev in events {
+            if let Err(e) = cl.wait_event(ev) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        for (idx, sptr, off, len) in copies {
+            unsafe { ptr::copy_nonoverlapping(sptr, items[idx].dst.add(off), len) };
+        }
+        Ok(())
     }
 
     pub fn execute_read(

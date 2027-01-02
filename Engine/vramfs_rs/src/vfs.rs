@@ -5,7 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::store::{ReadPiece, Store, WritePiece};
+use crate::store::{ReadPiece, Slab, Store, WritePiece};
+
+/// 写锁外执行的 GPU 补零任务（对应槽已由 plan 中的 SlotHandle 固定，避免写锁内提交 OpenCL）。
+pub struct ZeroTask {
+    pub slab: Arc<Slab>,
+    pub byte_off: usize,
+    pub len: usize,
+}
 use crate::xdr::{put_opaque, put_u32, put_u64};
 
 pub type FTime = (u32, u32);
@@ -532,14 +539,15 @@ impl VfsInner {
         ino: u64,
         off: u64,
         len: usize,
-    ) -> Result<(Vec<WritePiece>, Vec<u8>), WriteErr> {
+    ) -> Result<(Vec<WritePiece>, Vec<u8>, Vec<ZeroTask>), WriteErr> {
         if len == 0 {
             let mut wcc = Vec::with_capacity(92);
             self.wcc(store, Some(ino), None, &mut wcc);
-            return Ok((Vec::new(), wcc));
+            return Ok((Vec::new(), wcc, Vec::new()));
         }
         let cb = store.chunk_bytes();
         let mut plan: Vec<WritePiece> = Vec::new();
+        let mut zeros: Vec<ZeroTask> = Vec::new();
         let mut allocs: Vec<(usize, u64)> = Vec::new();
         let orig_len = self.nodes.get(&ino).map(|n| n.chunks.len()).unwrap_or(0);
         let result: Result<(), WriteErr> = (|| {
@@ -574,10 +582,12 @@ impl VfsInner {
                     None => return Err(WriteErr::Io),
                 };
                 if !was_valid && !(coff == 0 && take == cb) {
-                    if store.zero_slot_range(&handle, 0, cb).is_err() {
-                        drop(handle);
-                        return Err(WriteErr::Io);
-                    }
+                    // 只记录补零任务，锁外在写 DMA 之前按序提交，缩短独占写锁持有时间
+                    zeros.push(ZeroTask {
+                        slab: Arc::clone(handle.slab()),
+                        byte_off: handle.slot_idx * cb,
+                        len: cb,
+                    });
                 }
                 plan.push(WritePiece { handle, slot_off: coff, src_off: i, len: take });
                 i += take;
@@ -607,6 +617,6 @@ impl VfsInner {
         self.counters.write_bytes.fetch_add(len as u64, Ordering::Relaxed);
         let mut wcc = Vec::with_capacity(92);
         self.wcc(store, Some(ino), None, &mut wcc);
-        Ok((plan, wcc))
+        Ok((plan, wcc, zeros))
     }
 }

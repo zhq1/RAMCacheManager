@@ -1,5 +1,6 @@
 //! NFSv3 TCP 服务端：线程级并发连接 + 每连接顺序处理（保留单连接请求顺序语义）。
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::nfs::{parse_rpc_call, Accept, ConnCtx, Handler};
+use crate::nfs::{frame_reply, is_nfs_v3_read, parse_rpc_call, Accept, ConnCtx, Handler};
 use crate::store::Store;
 
 const SOL_SOCKET: i32 = 0xffff;
@@ -22,10 +23,38 @@ const TCP_KEEPINTVL: i32 = 0x101;
 const TCP_KEEPCNT: i32 = 0x102;
 const SOCK_BUF: i32 = 4 << 20;
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const POLLIN: i16 = 0x0001;
+
 extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
     #[link_name = "read"]
     fn posix_read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+}
+
+/// 非阻塞探测 socket 是否已有可读数据；仅用于读流水线的有界预取，空闲时不产生轮询线程。
+fn readable_now(fd: i32) -> bool {
+    let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+    unsafe { poll(&mut p, 1, 0) > 0 && (p.revents & POLLIN) != 0 }
+}
+
+/// 读流水线深度：默认 3，上限 4；`WB_VRAM_READ_PIPELINE=1` 关闭批量预取。
+fn read_pipeline() -> usize {
+    use std::sync::OnceLock;
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WB_VRAM_READ_PIPELINE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 4)
+    })
 }
 
 /// 直接 recv 进 Vec 的 spare capacity，避免每次 RPC 先 memset 整块（256KiB）再覆盖写。
@@ -193,14 +222,7 @@ fn build_reply(
         Accept::ProgMismatch => 2,
         Accept::ProcUnavail => 3,
     };
-    out[4..8].copy_from_slice(&call.xid.to_be_bytes());
-    out[8..12].copy_from_slice(&1u32.to_be_bytes());
-    out[12..16].copy_from_slice(&0u32.to_be_bytes());
-    out[16..20].copy_from_slice(&0u32.to_be_bytes());
-    out[20..24].copy_from_slice(&0u32.to_be_bytes());
-    out[24..28].copy_from_slice(&accept_stat.to_be_bytes());
-    let total = (out.len() - 4) as u32;
-    out[0..4].copy_from_slice(&(0x8000_0000u32 | total).to_be_bytes());
+    frame_reply(call.xid, accept_stat, out);
     if verbose {
         eprintln!(
             "[vramfs] xid={} prog={} v{} proc={} args={}B -> {}B",
@@ -222,27 +244,127 @@ fn conn_loop(
     let _ = stream.set_nodelay(true);
     tune_socket(&stream);
     let mut ctx = ConnCtx::new();
-    let mut msg: Vec<u8> = Vec::with_capacity(4096);
-    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let pipeline = read_pipeline();
+    let mut bufs: Vec<Vec<u8>> = (0..pipeline + 1).map(|_| Vec::with_capacity(4096)).collect();
+    let mut outs: Vec<Vec<u8>> = (0..pipeline).map(|_| Vec::with_capacity(4096)).collect();
+    let mut recs: Vec<Vec<u8>> = Vec::with_capacity(pipeline);
+    let mut pending: VecDeque<Vec<u8>> = VecDeque::with_capacity(pipeline + 1);
+    let fd = stream.as_raw_fd();
     while running.load(Ordering::SeqCst) {
-        match read_record(&mut stream, &mut msg) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
+        let mut first = match pending.pop_front() {
+            Some(v) => v,
+            None => {
+                let mut b = bufs.pop().unwrap_or_else(|| Vec::with_capacity(4096));
+                match read_record(&mut stream, &mut b) {
+                    Ok(true) => b,
+                    Ok(false) => {
+                        bufs.push(b);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
+                        bufs.push(b);
+                        break;
+                    }
+                }
+            }
+        };
+        if !is_nfs_v3_read(&first) {
+            let t0 = Instant::now();
+            let ok = build_reply(&handler, &mut ctx, &first, &mut outs[0], verbose);
+            let dt = t0.elapsed();
+            if dt.as_secs_f64() >= 2.0 {
+                eprintln!("[vramfs] slow rpc {} {:.2}s len={}", tag, dt.as_secs_f64(), first.len());
+            }
+            first.clear();
+            bufs.push(first);
+            if !ok {
+                break;
+            }
+            if let Err(e) = stream.write_all(&outs[0]) {
                 eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
                 break;
             }
+            continue;
+        }
+        recs.clear();
+        recs.push(first);
+        let mut closed = false;
+        while recs.len() < pipeline && readable_now(fd) {
+            let mut b = bufs.pop().unwrap_or_else(|| Vec::with_capacity(4096));
+            match read_record(&mut stream, &mut b) {
+                Ok(true) => {
+                    if is_nfs_v3_read(&b) {
+                        recs.push(b);
+                    } else {
+                        // 非 READ 请求作为屏障，保留到下一轮顺序处理
+                        pending.push_back(b);
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    bufs.push(b);
+                    closed = true;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
+                    bufs.push(b);
+                    closed = true;
+                    break;
+                }
+            }
         }
         let t0 = Instant::now();
-        if !build_reply(&handler, &mut ctx, &msg, &mut out, verbose) {
-            break;
-        }
+        let n = handler.handle_read_batch(&recs, &mut ctx, &mut outs);
         let dt = t0.elapsed();
-        if dt.as_secs_f64() >= 2.0 {
-            eprintln!("[vramfs] slow rpc {} {:.2}s len={}", tag, dt.as_secs_f64(), msg.len());
+        if n == 0 {
+            // 畸形 READ 参数或 DMA 异常：降级逐条顺序处理，不关闭连接
+            for r in recs.iter() {
+                let t0 = Instant::now();
+                let ok = build_reply(&handler, &mut ctx, r, &mut outs[0], verbose);
+                let dt = t0.elapsed();
+                if dt.as_secs_f64() >= 2.0 {
+                    eprintln!("[vramfs] slow rpc {} {:.2}s len={}", tag, dt.as_secs_f64(), r.len());
+                }
+                if !ok {
+                    closed = true;
+                    break;
+                }
+                if let Err(e) = stream.write_all(&outs[0]) {
+                    eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
+                    closed = true;
+                    break;
+                }
+            }
+        } else {
+            if dt.as_secs_f64() >= 2.0 {
+                let sum: usize = recs[..n].iter().map(|r| r.len()).sum();
+                eprintln!("[vramfs] slow read batch {} {} {:.2}s n={} len={}", tag, addr, dt.as_secs_f64(), n, sum);
+            }
+            for i in 0..n {
+                if let Some(call) = parse_rpc_call(&recs[i]) {
+                    frame_reply(call.xid, 0, &mut outs[i]);
+                }
+                if let Err(e) = stream.write_all(&outs[i]) {
+                    eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
+                    closed = true;
+                    break;
+                }
+            }
         }
-        if let Err(e) = stream.write_all(&out) {
-            eprintln!("[vramfs] conn closed {} {}: {}", tag, addr, e);
+        // 未纳入本批的记录（stage 池降级）必须入队保留，不可丢弃；n==0 已全量顺序处理
+        let processed = if n == 0 { recs.len() } else { n };
+        if processed < recs.len() {
+            for r in recs.drain(processed..) {
+                pending.push_back(r);
+            }
+        }
+        for mut r in recs.drain(..) {
+            r.clear();
+            bufs.push(r);
+        }
+        if closed {
             break;
         }
     }
