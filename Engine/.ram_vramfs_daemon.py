@@ -246,6 +246,11 @@ class VramfsDaemon(object):
         self.last_error = ""
         # 本次成功挂载的 rsize/wsize 字节数（用于 stale_reason 判定漂移；0=尚未挂载，回退旧口径）
         self.mount_io_bytes = 0
+        # 多挂载分流：主挂载（大文件/通用，1MiB）之上，把小文件目录覆盖挂载为独立
+        # NFS 连接（256KiB）。每个挂载点 = 一条独立 TCP 连接 = 服务端一个处理线程，
+        # 元数据/小文件 RPC 不再与大数据 RPC 抢同一连接；路径不变，软链 target 无需改。
+        self.small_mount_state = {}  # name -> {"rsize": int, "lockmode": str}
+        self._small_mounted_cache = {}  # name -> (ts, bool)，1s TTL
         self.device_info = {}
         self.last_probe = 0.0
         self.stopping = False
@@ -293,6 +298,19 @@ class VramfsDaemon(object):
                 return ",".join("%s=%s" % (k, v) for k, v in opts)
         return ""
 
+    def small_mount_opts_signature(self, sub):
+        """解析分流挂载行里的 rsize/wsize（若已挂载）；未挂载返回空串。"""
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout or ""
+        except Exception:
+            return ""
+        for line in out.splitlines():
+            if (" on %s (nfs" % self.small_mount_point(sub)) in line:
+                import re as _re
+                opts = _re.findall(r"(rsize|wsize)=([0-9]+)", line)
+                return ",".join("%s=%s" % (k, v) for k, v in opts)
+        return ""
+
     def stale_reason(self):
         """返回需要重挂/重启的原因：二进制指纹变化或挂载传输尺寸与期望不符；正常返回空串。"""
         fp = self.binary_fingerprint()
@@ -307,6 +325,17 @@ class VramfsDaemon(object):
                 v = opts.get(k)
                 if v and v != want:
                     return "mount_opts(%s)" % sig
+        # 分流挂载：已挂载但 rsize/wsize 与当前期望不符（如 WB_VRAM_SMALL_RSIZE_KIB 调整）
+        want_small = str(self.small_io_kib() * 1024)
+        for sub in self.small_mount_names():
+            ssig = self.small_mount_opts_signature(sub)
+            if not ssig:
+                continue
+            sopts = dict(x.split("=", 1) for x in ssig.split(",") if "=" in x)
+            for k in ("rsize", "wsize"):
+                v = sopts.get(k)
+                if v and v != want_small:
+                    return "mount_opts_small(%s:%s)" % (sub, ssig)
         return ""
 
     def mount_io_kib(self):
@@ -327,6 +356,131 @@ class VramfsDaemon(object):
             if 64 <= v < prefer and v not in vals:
                 vals.append(v)
         return tuple("rsize=%d,wsize=%d" % (v * 1024, v * 1024) for v in vals)
+
+    # ---------- small (dual-mount) helpers ----------
+    def small_io_kib(self):
+        """小文件挂载点的 rsize/wsize（KiB）：默认 256（4K 小文件/元数据最优），
+        可用 `WB_VRAM_SMALL_RSIZE_KIB` 覆盖；夹在 [64, 4096]。"""
+        raw = os.environ.get("WB_VRAM_SMALL_RSIZE_KIB", "256")
+        try:
+            v = int(str(raw).strip())
+        except Exception:
+            v = 256
+        return max(64, min(4096, v))
+
+    def small_mount_names(self):
+        """需要独立 256KiB 连接的子目录列表；`WB_VRAM_SMALL_MOUNTS` 可覆盖，
+        设为 0/off/空 关闭分流（回退单挂载）。默认 `_social`（微信/QQ 小文件日志）
+        与 `_logs`（显存卷自身日志）。"""
+        raw = os.environ.get("WB_VRAM_SMALL_MOUNTS", "_social,_logs").strip()
+        if not raw or raw.lower() in ("0", "off", "none", "false"):
+            return []
+        names = [x.strip().strip("/") for x in raw.split(",") if x.strip().strip("/")]
+        return names
+
+    def small_mount_point(self, sub):
+        return os.path.join(self.mount_point, sub)
+
+    def small_sizes(self):
+        """小文件挂载尺寸候选：优先 256KiB，回退 128/64KiB。"""
+        prefer = self.small_io_kib()
+        vals = [prefer]
+        for v in (128, 64):
+            if 64 <= v < prefer and v not in vals:
+                vals.append(v)
+        return tuple("rsize=%d,wsize=%d" % (v * 1024, v * 1024) for v in vals)
+
+    def is_small_mounted(self, sub):
+        # 1s TTL 缓存：status 心跳/多挂载流程高频调用，避免反复 spawn /sbin/mount
+        cache = getattr(self, "_small_mounted_cache", None)
+        if cache is None:
+            cache = self._small_mounted_cache = {}
+        now = time.time()
+        ent = cache.get(sub)
+        if ent is not None and now - ent[0] < 1.0:
+            return ent[1]
+        try:
+            out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=6).stdout
+        except Exception:
+            return False
+        ok = (" on %s (nfs" % self.small_mount_point(sub)) in out
+        cache[sub] = (now, ok)
+        return ok
+
+    def mount_small(self, sub):
+        """把子目录覆盖挂载为独立 256KiB NFS 连接（小文件/元数据分流）。
+
+        要求主挂载已就绪（目录经主挂载创建）。失败仅记录并返回 False，
+        不影响主挂载（自动降级回单挂载）。成功返回 True。
+        """
+        target = self.small_mount_point(sub)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as e:
+            self.log("小文件挂载 %s 前置目录创建失败: %r" % (target, e))
+            return False
+        base_fmt = ("vers=3,proto=tcp,mountport=%d,port=%d,%s,"
+                    "hard,timeo=100,retrans=5,"
+                    "noatime,nodiratime,actimeo=5,nobrowse")
+        lockmodes = (self.mount_lockmode,) if getattr(self, "mount_lockmode", "") in ("locallocks", "nolocks") \
+            else ("locallocks", "nolocks")
+        last_err = ""
+        for lockmode in lockmodes:
+            base = base_fmt % (self.mount_port, self.nfs_port, lockmode)
+            for sz in self.small_sizes():
+                opts = base + "," + sz
+                try:
+                    r = subprocess.run(["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", target],
+                                       capture_output=True, text=True, timeout=25)
+                except Exception as e:
+                    last_err = repr(e)
+                    continue
+                if r.returncode != 0:
+                    last_err = (r.stderr or r.stdout or "mount_nfs rc=%d" % r.returncode).strip()[:200]
+                    continue
+                time.sleep(0.15)
+                self._small_mounted_cache.pop(sub, None)  # 挂载动作后失效缓存
+                if self.is_small_mounted(sub):
+                    try:
+                        rsize = int(sz.split(",")[0].split("=")[1])
+                    except Exception:
+                        rsize = 0
+                    self.small_mount_state[sub] = {"rsize": rsize, "lockmode": lockmode}
+                    self.log("小文件挂载已建立 %s rsize/wsize=%d %s（独立连接分流）"
+                             % (target, rsize // 1024, lockmode))
+                    return True
+                last_err = "mount_nfs 返回成功但挂载点未出现"
+        self.log("小文件挂载失败（不影响主挂载）%s: %s" % (target, last_err))
+        return False
+
+    def unmount_small(self, sub):
+        target = self.small_mount_point(sub)
+        if not self.is_small_mounted(sub):
+            self.small_mount_state.pop(sub, None)
+            return True
+        for cmd in (["/sbin/umount", "-f", target],
+                    ["/usr/sbin/diskutil", "unmount", "force", target]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            self._small_mounted_cache.pop(sub, None)  # 卸载动作后失效缓存
+            if not self.is_small_mounted(sub):
+                self.small_mount_state.pop(sub, None)
+                return True
+        return False
+
+    def mount_small_all(self):
+        """按序建立全部小文件分流挂载；已挂载的跳过（不重复 mount）。"""
+        for sub in self.small_mount_names():
+            if not self.is_small_mounted(sub):
+                self.mount_small(sub)
+
+    def unmount_small_all(self):
+        """逆序卸载全部分流挂载；失败不阻塞主挂载卸载（尽力而为）。"""
+        for sub in reversed(self.small_mount_names()):
+            self.unmount_small(sub)
 
     def _mount_idle(self):
         """卷内除易失 `_logs/` 外无打开文件句柄才允许自动重启/重挂。
@@ -355,6 +509,8 @@ class VramfsDaemon(object):
         return (" on %s (nfs" % self.mount_point) in out
 
     def unmount(self):
+        # 先卸分流子挂载（叠在主挂载之上），否则主挂载 umount 会因子挂载 EBUSY
+        self.unmount_small_all()
         if not self.is_mounted():
             return True
         for cmd in (["/sbin/umount", "-f", self.mount_point],
@@ -370,6 +526,8 @@ class VramfsDaemon(object):
 
     def mount(self):
         if self.is_mounted():
+            # 主挂载已在（如上一进程遗留）：补齐缺失的小文件分流挂载后返回
+            self.mount_small_all()
             return True
         try:
             os.makedirs(self.mount_point, exist_ok=True)
@@ -409,6 +567,8 @@ class VramfsDaemon(object):
                         except Exception:
                             self.mount_io_bytes = 0
                         self.log("显存卷已挂载 rsize/wsize=%s %s" % (sz.split(",")[0].split("=")[1], lockmode))
+                        # 主挂载就绪后建立小文件分流挂载（_social/_logs → 256KiB 独立连接）
+                        self.mount_small_all()
                         return True
                     last_err = "mount_nfs 返回成功但挂载点未出现"
             self.mount_error = last_err
@@ -711,6 +871,11 @@ class VramfsDaemon(object):
             "daemon": True, "version": 1,
             "enabled": bool(enabled), "mounted": bool(mounted),
             "mount_point": self.mount_point,
+            "small_mounts": [{"sub": sub,
+                              "point": self.small_mount_point(sub),
+                              "rsize": int(self.small_mount_state.get(sub, {}).get("rsize") or 0),
+                              "mounted": self.is_small_mounted(sub)}
+                             for sub in self.small_mount_names()],
             "auto": auto, "manual_mib": manual,
             "quota_mib": (int(self.quota_mib or stats.get("quota_mib") or 0) if enabled else 0),
             "hard_limit_mib": hard,
